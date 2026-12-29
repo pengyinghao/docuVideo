@@ -1,0 +1,23 @@
+[project]
+name = "docuvideo-sidecar"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10"]
+
+[project.scripts]
+docuvideo-engine = "docuvideo_sidecar.server:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["docuvideo_sidecar*"]
+
+[tool.pytest.ini_options]
+addopts = "--basetemp=.tmp/pytest"
+pythonpath = ["."]
+testpaths = ["tests"]

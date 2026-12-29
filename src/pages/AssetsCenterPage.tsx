@@ -1,0 +1,97 @@
+import * as React from 'react'
+import { Compass, FolderOpen } from 'lucide-react'
+import { Badge, Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui'
+import { SourceInputCards } from '@/components/features/assets/SourceInputCards'
+import { CandidateVideoCard } from '@/components/features/assets/CandidateVideoCard'
+import { CrawlTaskList } from '@/components/features/assets/CrawlTaskList'
+import type { CandidateVideoItem, CategoryItem, CrawlTaskItem } from '@/types/app'
+
+interface AssetsCenterPageProps {
+  candidates: CandidateVideoItem[]
+  crawlTasks: CrawlTaskItem[]
+  categories?: CategoryItem[]
+  onSearchKeyword: (keyword: string) => void
+  onParseUrl: (url: string) => void
+  onAddCandidateToPool: (candidateId: string) => void
+  onStartPoolCrawl: (id: string) => void
+  onRetryCrawl: (id: string) => void
+  onSendToWorkbench: (task: CrawlTaskItem) => void
+  onManualUpload: (id: string) => void
+  onDiscardTask: (id: string) => void
+  onRestoreTask: (id: string) => void
+  onChangeCollection: (id: string, collection: string, categoryId?: string) => void
+  onNotify: (msg: string) => void
+}
+
+export function AssetsCenterPage({
+  candidates,
+  crawlTasks,
+  categories = [],
+  onSearchKeyword,
+  onParseUrl,
+  onAddCandidateToPool,
+  onStartPoolCrawl,
+  onRetryCrawl,
+  onSendToWorkbench,
+  onManualUpload,
+  onDiscardTask,
+  onRestoreTask,
+  onChangeCollection,
+  onNotify,
+}: AssetsCenterPageProps) {
+  const [activeTab, setActiveTab] = React.useState('discover')
+
+  return (
+    <div className="mx-auto max-w-[1440px] space-y-5">
+      <div>
+        <h1 className="text-[30px] font-bold tracking-tight text-[#173342]">素材中心</h1>
+        <p className="mt-1 text-sm text-[#5a7280]">
+          发现并筛选 YouTube 长视频，仅获取纯视频画面加入素材池，不抓取源站字幕/文案
+        </p>
+      </div>
+
+      <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v ?? 'discover')} className="space-y-4">
+        <TabsList>
+          <TabsTrigger value="discover" className="px-4">
+            <Compass className="h-4 w-4" />
+            素材发现
+            <Badge variant="neutral" className="ml-1 px-1.5 py-0 text-[10px] tabular-nums">
+              {candidates.length}
+            </Badge>
+          </TabsTrigger>
+          <TabsTrigger value="pool" className="px-4">
+            <FolderOpen className="h-4 w-4" />
+            素材池
+            <Badge variant="default" className="ml-1 px-1.5 py-0 text-[10px] tabular-nums">
+              {crawlTasks.length}
+            </Badge>
+          </TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="discover" className="space-y-4">
+          <SourceInputCards onSearchKeyword={onSearchKeyword} onParseUrl={onParseUrl} />
+          <CandidateVideoCard
+            candidates={candidates}
+            onRefresh={() => onNotify('已刷新候选视频列表与去重状态')}
+            onAddToPool={onAddCandidateToPool}
+            onSwitchToPool={() => setActiveTab('pool')}
+          />
+        </TabsContent>
+
+        <TabsContent value="pool" className="space-y-4">
+          <CrawlTaskList
+            tasks={crawlTasks}
+            categories={categories}
+            onStartCrawl={onStartPoolCrawl}
+            onRetry={onRetryCrawl}
+            onSendToWorkbench={onSendToWorkbench}
+            onManualUpload={onManualUpload}
+            onDiscard={onDiscardTask}
+            onRestore={onRestoreTask}
+            onChangeCollection={onChangeCollection}
+          />
+        </TabsContent>
+      </Tabs>
+    </div>
+  )
+}

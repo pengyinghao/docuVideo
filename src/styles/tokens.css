@@ -1,0 +1,58 @@
+:root {
+  /* docuVideo mint design tokens */
+  --background: #eff7f3;
+  --foreground: #173342;
+  --card: #ffffff;
+  --card-foreground: #173342;
+  --popover: #ffffff;
+  --popover-foreground: #173342;
+  --primary: #0e9f8a;
+  --primary-hover: #0b6b5c;
+  --primary-foreground: #ffffff;
+  --secondary: #ddf3ec;
+  --secondary-foreground: #0b6b5c;
+  --muted: #f2f8f5;
+  --muted-foreground: #617981;
+  --accent: #e6f6f0;
+  --accent-foreground: #0b6b5c;
+  --destructive: #dc4c4c;
+  --destructive-foreground: #ffffff;
+  --border: #ddebe4;
+  --border-strong: #cde2d8;
+  --input: #d7e8e0;
+  --ring: #0e9f8a;
+
+  /* Extended semantic surface & ink tokens */
+  --surface-subtle: #f7fcfa;
+  --surface-divider: #edf5f1;
+  --ink-secondary: #46616e;
+  --ink-subtle: #7a929e;
+  --warning: #e7b84b;
+  --warning-soft: #fdf6e2;
+  --info: #2d7ff9;
+  --info-soft: #eaf2ff;
+  --danger-soft: #fff5f5;
+  --danger-border: #f2c6c6;
+  --danger-ink: #b33838;
+
+  /* Shadows & radius scale */
+  --shadow-card: 0 8px 24px rgba(14, 159, 138, 0.06);
+  --shadow-card-hover: 0 14px 34px rgba(14, 159, 138, 0.1);
+  --shadow-brand: 0 6px 16px rgba(14, 159, 138, 0.28);
+  --radius-card: 20px;
+  --radius-panel: 16px;
+
+  /* Control metrics (docuVideo mint theme) */
+  --control-height-sm: 24px;
+  --control-height: 32px;
+  --control-height-lg: 40px;
+  --control-radius-sm: 4px;
+  --control-radius: 6px;
+  --control-radius-lg: 8px;
+  --control-padding-inline-sm: 7px;
+  --control-padding-inline: 11px;
+  --control-padding-inline-lg: 11px;
+  --control-focus-shadow: 0 0 0 2px rgba(14, 159, 138, 0.22);
+  --control-error-shadow: 0 0 0 2px rgba(220, 76, 76, 0.16);
+  --control-warning-shadow: 0 0 0 2px rgba(231, 184, 75, 0.2);
+}

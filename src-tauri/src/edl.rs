@@ -1,0 +1,124 @@
+use crate::error::{AppError, AppResult};
+use crate::models::{EdlClip, EdlDocument, Material, SegmentStatus, WorkbenchSegment};
+use crate::repo::{build_edit_summary, intervals_overlap, Repository};
+use crate::time_util::now_iso8601;
+
+/// Validates segments and builds a pure EDL JSON document for `material_id`.
+///
+/// Rust owns EDL data storage and invariant checks; Python sidecar consumes this EDL
+/// to perform actual FFmpeg cutting/rendering/subtitle burn-in.
+///
+/// Enforces:
+/// - At least one kept clip exists
+/// - Every kept clip satisfies `0.0 <= src_in_sec < src_out_sec <= material.duration_sec`
+/// - No overlapping source intervals among kept clips on the same track
+pub fn build_edl_for_material(repo: &Repository, material_id: &str) -> AppResult<EdlDocument> {
+    let material = repo.get_material(material_id)?;
+    let segments = repo.list_workbench_segments(material_id)?;
+    validate_and_build_edl(&material, &segments)
+}
+
+/// Pure EDL validator & builder.
+pub fn validate_and_build_edl(
+    material: &Material,
+    segments: &[WorkbenchSegment],
+) -> AppResult<EdlDocument> {
+    let mut kept: Vec<&WorkbenchSegment> = segments
+        .iter()
+        .filter(|s| s.is_kept && s.status == SegmentStatus::Keep)
+        .collect();
+
+    if kept.is_empty() {
+        return Err(AppError::validation(format!(
+            "Material '{}' has no kept segments to build EDL",
+            material.id
+        )));
+    }
+
+    // Sort by explicit timeline_order ASC, then idx ASC
+    kept.sort_by_key(|s| (s.timeline_order, s.idx));
+
+    // Validate bounds for each kept clip
+    for seg in &kept {
+        if !seg.src_in_sec.is_finite() || !seg.src_out_sec.is_finite() {
+            return Err(AppError::validation(format!(
+                "Segment '{}' has non-finite trim boundaries",
+                seg.id
+            )));
+        }
+        if seg.src_in_sec < 0.0 {
+            return Err(AppError::validation(format!(
+                "Segment '{}' has negative srcInSec ({})",
+                seg.id, seg.src_in_sec
+            )));
+        }
+        if seg.src_in_sec >= seg.src_out_sec {
+            return Err(AppError::validation(format!(
+                "Segment '{}' has invalid range: srcInSec ({}) >= srcOutSec ({})",
+                seg.id, seg.src_in_sec, seg.src_out_sec
+            )));
+        }
+        if material.duration_sec > 0.0 && seg.src_out_sec > material.duration_sec + 1e-6 {
+            return Err(AppError::validation(format!(
+                "Segment '{}' srcOutSec ({}) exceeds material duration ({})",
+                seg.id, seg.src_out_sec, material.duration_sec
+            )));
+        }
+    }
+
+    // Validate no overlapping source ranges on the same track
+    for i in 0..kept.len() {
+        for j in (i + 1)..kept.len() {
+            let a = kept[i];
+            let b = kept[j];
+            if a.track == b.track
+                && intervals_overlap(a.src_in_sec, a.src_out_sec, b.src_in_sec, b.src_out_sec)
+            {
+                return Err(AppError::validation(format!(
+                    "Kept segments '{}' [{:.3}, {:.3}) and '{}' [{:.3}, {:.3}) overlap on track '{}'",
+                    a.id, a.src_in_sec, a.src_out_sec, b.id, b.src_in_sec, b.src_out_sec, a.track
+                )));
+            }
+        }
+    }
+
+    let summary = build_edit_summary(&material.id, material.duration_sec, segments);
+
+    let mut cursor = 0.0_f64;
+    let mut clips = Vec::with_capacity(kept.len());
+    for (i, seg) in kept.iter().enumerate() {
+        let dur = seg.src_out_sec - seg.src_in_sec;
+        let timeline_in = round_ms(cursor);
+        let timeline_out = round_ms(cursor + dur);
+        cursor += dur;
+
+        clips.push(EdlClip {
+            segment_id: seg.id.clone(),
+            order: (i as i32) + 1,
+            track: seg.track.clone(),
+            title: seg.title.clone(),
+            src_in_sec: seg.src_in_sec,
+            src_out_sec: seg.src_out_sec,
+            duration_sec: round_ms(dur),
+            timeline_in_sec: timeline_in,
+            timeline_out_sec: timeline_out,
+        });
+    }
+
+    Ok(EdlDocument {
+        version: "1.0".to_string(),
+        project_id: material.project_id.clone(),
+        material_id: material.id.clone(),
+        source_path: material.file_path.clone(),
+        original_duration_sec: summary.original_duration_sec,
+        edited_duration_sec: summary.edited_duration_sec,
+        deleted_duration_sec: summary.deleted_duration_sec,
+        compression_ratio: summary.compression_ratio,
+        clips,
+        generated_at: now_iso8601(),
+    })
+}
+
+fn round_ms(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}

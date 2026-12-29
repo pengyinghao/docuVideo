@@ -1,0 +1,89 @@
+import re
+
+from ..contracts import number
+from ..errors import SidecarError, require
+from .providers import infer_with_cancel
+
+TEMPLATES = {
+    "值得一提的是": "直接说出画面中有变化的对象和动作。",
+    "让我们一起": "用眼前的动作开场。",
+    "综上所述": "用画面中能确认的细节收尾。",
+    "由此可见": "说明画面可见的变化，推测另行标注。",
+    "总而言之": "删除总结词，保留一句有画面依据的信息。",
+}
+CONNECTORS = ("首先", "其次", "然后", "同时", "最后", "因此")
+SENTENCES = r"[^。！？!?；;\n]+[。！？!?；;]*"
+
+
+def suggest_replacement(phrase):
+    return TEMPLATES.get(phrase, "缩短这一句，使用具体主语和动作，保留能和画面对照的信息。")
+
+
+def speech_char_count(text):
+    # Each standalone digit is read as one spoken unit by default.
+    return sum(char.isalnum() for char in text)
+
+
+def de_ai_check(text):
+    require(isinstance(text, str), "Text must be a string")
+    hits = []
+    for phrase in (*TEMPLATES, *CONNECTORS):
+        matches = list(re.finditer(re.escape(phrase), text))
+        if phrase in TEMPLATES or len(matches) > 1:
+            hits.extend({"type": "template" if phrase in TEMPLATES else "connector",
+                         "text": match[0], "start": match.start(), "end": match.end(),
+                         "suggestion": suggest_replacement(phrase)} for match in matches)
+    for match in re.finditer(SENTENCES, text):
+        if speech_char_count(match[0]) > 25:
+            hits.append({"type": "longSentence", "text": match[0], "start": match.start(),
+                         "end": match.end(), "suggestion": suggest_replacement("")})
+    hits.sort(key=lambda hit: (hit["start"], hit["end"]))
+    return {"hits": hits, "needsReview": bool(hits)}
+
+
+def timing(text, duration, chars_per_sec=3.5, pause_sec=0):
+    number(duration, 0, 1e6, "duration")
+    number(chars_per_sec, 0.1, 30, "charsPerSec")
+    number(pause_sec, 0, duration, "pauseSec")
+    count = speech_char_count(text)
+    estimate = count / chars_per_sec + pause_sec
+    return {"charCount": count, "estimatedSec": round(estimate, 3),
+            "budgetChars": int((duration - pause_sec) * chars_per_sec),
+            "fits": estimate <= duration}
+
+
+def generate_script_candidates(segment, provider=None, *, confirmed=False, authorized_notes="",
+                               draft="", chars_per_sec=3.5, pause_sec=0, allow_fallback=True, cancel_event=None):
+    require(confirmed is True and segment.get("status") == "keep",
+            "Confirm a kept clip before drafting", "INVALID_TRANSITION")
+    require(isinstance(authorized_notes, str) and isinstance(draft, str), "Invalid script input")
+    duration = segment["srcOut"] - segment["srcIn"]
+    require(duration > 0, "Invalid segment duration")
+    payload = {key: segment[key] for key in ("srcIn", "srcOut", "sceneSummary") if key in segment}
+    payload.update({"authorizedNotes": authorized_notes, "draft": draft,
+                    "budgetChars": timing("", duration, chars_per_sec, pause_sec)["budgetChars"]})
+    error = None
+    candidates, model_version, routed_from = None, None, None
+    if provider:
+        try:
+            response = infer_with_cancel(provider, "script", payload, cancel_event)
+            candidates = response.get("candidates")
+            require(isinstance(candidates, list) and 0 < len(candidates) <= 10
+                    and all(isinstance(item, str) and item.strip() for item in candidates),
+                    "Invalid script response", "INFERENCE_UNAVAILABLE")
+            model_version = response.get("modelVersion")
+            routed_from = response.get("routedFrom")
+        except SidecarError as exc:
+            if exc.code == "CANCELLED" or not allow_fallback:
+                raise
+            candidates, error = None, exc.as_dict()
+    stub = candidates is None
+    if stub:
+        candidates = ["［占位：说出这一段画面中可确认的动作或变化。］"]
+    return {"segmentId": segment["id"], "stub": stub, "fallbackError": error,
+            "modelVersion": model_version or ("script-placeholder-v1" if stub else "local"),
+            **({"routedFrom": routed_from} if isinstance(routed_from, str) else {}),
+            "requiresApproval": True, "candidates": [
+                {"text": text, "deAi": de_ai_check(text),
+                 "timing": timing(text, duration, chars_per_sec, pause_sec)} for text in candidates
+            ]}

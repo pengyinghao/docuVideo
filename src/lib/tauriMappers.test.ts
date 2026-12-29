@@ -1,0 +1,356 @@
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  formatAppError,
+  formatSpeedLabel,
+  mapChaptersToSnapshotInputs,
+  mapEpisodeFromRust,
+  mapMaterialFromRust,
+  mapProjectFromRust,
+  mapSegmentsFromRust,
+  mapSettingsFromRust,
+  mapSettingsToRust,
+  mapTaskFromRust,
+  materialStatusToFrontend,
+  materialStatusToRust,
+  parseClockDurationSec,
+  parseSpeedString,
+  reasonTypeToFrontend,
+  reasonTypeToRust,
+} from './tauriMappers.ts'
+import type {
+  Episode,
+  Material,
+  RustAppSettings,
+  ScriptLine,
+  TaskRecord,
+  WorkbenchSegment,
+} from './tauriBindings.ts'
+import type { AppSettings } from '../types/app.ts'
+
+describe('tauriMappers enum conversions', () => {
+  it('maps waiting_upload <-> waiting-upload bidirectionally', () => {
+    assert.equal(materialStatusToFrontend('waiting_upload'), 'waiting-upload')
+    assert.equal(materialStatusToRust('waiting-upload'), 'waiting_upload')
+    assert.equal(materialStatusToFrontend('ready'), 'ready')
+    assert.equal(materialStatusToRust('crawling'), 'crawling')
+  })
+
+  it('maps no_info <-> noInfo bidirectionally', () => {
+    assert.equal(reasonTypeToFrontend('no_info'), 'noInfo')
+    assert.equal(reasonTypeToRust('noInfo'), 'no_info')
+    assert.equal(reasonTypeToFrontend('filler'), 'filler')
+    assert.equal(reasonTypeToRust('slow'), 'slow')
+  })
+
+  it('parses and formats durations and speed labels', () => {
+    assert.equal(parseClockDurationSec('20:00'), 1200)
+    assert.equal(parseClockDurationSec('01:04'), 64)
+    assert.equal(parseClockDurationSec('01:02:03'), 3723)
+    assert.equal(parseSpeedString('1.15×（紧凑）'), 1.15)
+    assert.equal(formatSpeedLabel(1.0), '1.0×（正常）')
+    assert.equal(formatSpeedLabel(0.9), '0.9×（舒缓）')
+    assert.equal(formatSpeedLabel(1.25), '1.25×（快节奏）')
+  })
+})
+
+describe('tauriMappers entity conversions', () => {
+  it('formats Rust AppError nicely', () => {
+    const msg = formatAppError(
+      { code: 'RIGHTS_BLOCKED', message: 'unknown rights' },
+      '导出失败'
+    )
+    assert.ok(msg.includes('导出失败'))
+    assert.ok(msg.includes('被权利门禁拦截'))
+    assert.ok(msg.includes('unknown rights'))
+
+    const budgetMsg = formatAppError(
+      { code: 'BUDGET_BLOCKED', message: 'budget exceeded' },
+      '入队失败'
+    )
+    assert.ok(budgetMsg.includes('超出预算上限'))
+  })
+
+  it('maps Rust Project to ProjectAccount', () => {
+    const out = mapProjectFromRust({
+      id: 'proj-batie',
+      name: '巴铁维修号',
+      groupName: 'favorite',
+      avatar: '/images/truck-banner.webp',
+      isFavorite: true,
+      budgetUsed: 1.24,
+      budgetLimit: 1.5,
+      createdAt: '',
+      updatedAt: '',
+    })
+    assert.equal(out.group, 'favorite')
+    assert.equal(out.budgetUsed, 1.24)
+  })
+
+  it('maps Rust Material with waiting_upload status and metadata', () => {
+    const mat: Material = {
+      id: 'mat-batie-29',
+      projectId: 'proj-batie',
+      categoryId: 'cat-truck',
+      episodeId: null,
+      sourceUrl: 'https://www.youtube.com/watch?v=demo',
+      title: '印度洋深海渔船检修实拍',
+      durationSec: 1330,
+      thumbnail: '/images/cat-docu.webp',
+      status: 'waiting_upload',
+      progress: 0,
+      errorMessage: '触发风控，等待手动上传',
+      rightsStatus: 'unknown',
+      fingerprint: null,
+      filePath: null,
+      metadata: { collection: '巴铁维修', viewsLabel: '15.8万 播放', videoOnly: true },
+      createdAt: '',
+      updatedAt: '',
+    }
+    const out = mapMaterialFromRust(mat)
+    assert.equal(out.status, 'waiting-upload')
+    assert.equal(out.duration, '22:10')
+    assert.equal(out.collection, '巴铁维修')
+    assert.equal(out.categoryId, 'cat-truck')
+    assert.equal(out.viewsLabel, '15.8万 播放')
+  })
+
+  it('maps Rust Episode with cover and publish metadata', () => {
+    const ep: Episode = {
+      id: 'ep-27',
+      projectId: 'proj-batie',
+      categoryId: 'cat-truck',
+      episodeNumber: 27,
+      numberLabel: '第27集',
+      title: '第27集 断轴重卡轮毂大修',
+      description: '重型卡车轮毂大修实录',
+      status: 'crawling',
+      duration: '01:04',
+      publishedAt: '--',
+      metricLabel: '--',
+      metricTrend: 'flat',
+      sparkline: [22, 26, 30],
+      thumbnail: '/demo/frames/ch-1.jpg',
+      materialId: 'mat-batie-27',
+      coverPath: '/images/ep-26.webp',
+      publishTitle: '断轴重卡山路抢修',
+      publishTags: ['巴铁维修', '第27集'],
+      aiDisclosure: true,
+      aiDisclosureText: '含 AI 辅助解说配音',
+      publishStatus: 'ready',
+      createdAt: '',
+      updatedAt: '',
+    }
+    const out = mapEpisodeFromRust(ep)
+    assert.equal(out.categoryId, 'cat-truck')
+    assert.equal(out.materialId, 'mat-batie-27')
+    assert.equal(out.coverPath, '/images/ep-26.webp')
+    assert.equal(out.publishTitle, '断轴重卡山路抢修')
+    assert.equal(out.publishTags?.length, 2)
+    assert.equal(out.aiDisclosure, true)
+    assert.equal(out.publishStatus, 'ready')
+  })
+
+  it('maps Rust WorkbenchSegments + Scripts and computes timelineStart tightly', () => {
+    const segs: WorkbenchSegment[] = [
+      {
+        id: 'ch-1',
+        projectId: 'proj-batie',
+        materialId: 'mat-batie-27',
+        idx: 1,
+        timelineOrder: 1,
+        track: 'video',
+        title: '开场悬念钩子',
+        startSec: 0,
+        endSec: 8,
+        srcInSec: 0,
+        srcOutSec: 8,
+        timeRange: '00:00-00:08',
+        durationSec: 8,
+        thumbnail: '/demo/frames/ch-1.jpg',
+        audioSrc: '/demo/narration/ch-1.m4a',
+        sceneSummary: '断轴检查',
+        reasonType: 'keep',
+        reason: '留存价值高',
+        confidence: 96,
+        estimatedSavedSec: 0,
+        aiSuggestedDelete: false,
+        isKept: true,
+        status: 'keep',
+        createdAt: '',
+        updatedAt: '',
+      },
+      {
+        id: 'ch-2',
+        projectId: 'proj-batie',
+        materialId: 'mat-batie-27',
+        idx: 2,
+        timelineOrder: 2,
+        track: 'video',
+        title: '围观空镜',
+        startSec: 8,
+        endSec: 16,
+        srcInSec: 8,
+        srcOutSec: 16,
+        timeRange: '00:08-00:16',
+        durationSec: 8,
+        thumbnail: '/demo/frames/ch-2.jpg',
+        audioSrc: '/demo/narration/ch-2.m4a',
+        sceneSummary: '空镜',
+        reasonType: 'no_info',
+        reason: '无信息',
+        confidence: 91,
+        estimatedSavedSec: 8,
+        aiSuggestedDelete: true,
+        isKept: false,
+        status: 'delete',
+        createdAt: '',
+        updatedAt: '',
+      },
+      {
+        id: 'ch-3',
+        projectId: 'proj-batie',
+        materialId: 'mat-batie-27',
+        idx: 3,
+        timelineOrder: 3,
+        track: 'video',
+        title: '轮毂拆解',
+        startSec: 16,
+        endSec: 26,
+        srcInSec: 16,
+        srcOutSec: 26,
+        timeRange: '00:16-00:26',
+        durationSec: 10,
+        thumbnail: '/demo/frames/ch-3.jpg',
+        audioSrc: '/demo/narration/ch-3.m4a',
+        sceneSummary: '喷枪加热',
+        reasonType: 'keep',
+        reason: '核心步骤',
+        confidence: 95,
+        estimatedSavedSec: 0,
+        aiSuggestedDelete: false,
+        isKept: true,
+        status: 'keep',
+        createdAt: '',
+        updatedAt: '',
+      },
+    ]
+    const scripts: ScriptLine[] = [
+      {
+        id: 'ws-1',
+        segmentId: 'ch-1',
+        idx: 1,
+        text: '首先，重卡断轴了。',
+        timeRange: '00:00 - 00:08',
+        charCount: 9,
+        targetSec: 8,
+        originalityScore: 93,
+        deAiFlags: ['首先'],
+        createdAt: '',
+        updatedAt: '',
+      },
+    ]
+
+    const chapters = mapSegmentsFromRust(segs, scripts)
+    assert.equal(chapters.length, 3)
+    assert.equal(chapters[0].timelineStart, 0)
+    assert.equal(chapters[0].scriptText, '首先，重卡断轴了。')
+    assert.equal(chapters[0].audioSrc, '/demo/narration/ch-1.m4a')
+    assert.equal(chapters[1].reasonType, 'noInfo')
+    assert.equal(chapters[1].status, 'delete')
+    assert.equal(chapters[2].timelineStart, 8) // Packed tightly after ch-1!
+
+    // Round-trip back to snapshot inputs
+    const snap = mapChaptersToSnapshotInputs(chapters)
+    assert.equal(snap[1].reasonType, 'no_info')
+    assert.equal(snap[2].timelineOrder, 3)
+    assert.equal(snap[0].srcInSec, 0)
+    assert.equal(snap[0].srcOutSec, 8)
+  })
+
+  it('maps Rust TaskRecord and Settings round-trip', () => {
+    const task: TaskRecord = {
+      id: 'task-27',
+      projectId: 'proj-batie',
+      materialId: 'mat-batie-27',
+      kind: 'analyze',
+      status: 'running',
+      stage: '画面分析',
+      progress: 68,
+      modelUsed: 'Qwen2.5-VL',
+      errorCode: null,
+      errorMessage: null,
+      attempt: 1,
+      idempotencyKey: null,
+      startedAt: null,
+      finishedAt: null,
+      payload: { episodeLabel: '第27集', projectLabel: '巴铁硬核维修', memoryGb: 6.8 },
+      createdAt: '',
+      updatedAt: '',
+    }
+    const mappedTask = mapTaskFromRust(task)
+    assert.equal(mappedTask.status, 'vision')
+    assert.equal(mappedTask.episodeLabel, '第27集')
+    assert.equal(mappedTask.memoryGb, 6.8)
+
+    const rustSettings: RustAppSettings = {
+      localInferenceUrl: 'http://127.0.0.1:11435',
+      localServicePort: 11435,
+      models: [
+        {
+          id: 'mdl-vlm',
+          name: 'Qwen2.5-VL',
+          role: 'VLM',
+          framework: 'MLX',
+          quantization: '4-bit',
+          sizeGb: 4.8,
+          memoryGb: 6.8,
+          status: 'ready',
+          purpose: '视觉理解',
+        },
+      ],
+      cloudApiEnabled: false,
+      defaultVoicePresetId: 'voice-docu-male',
+      defaultVoiceSpeed: 1.0,
+      defaultPauseLevel: 55,
+      defaultEmotionLevel: 60,
+      outputDir: '~/Movies/docuVideo/exports',
+      cacheDir: '~/Library/Caches/com.docuvideo.desktop',
+      sidecarBinaryPath: null,
+      ffmpegBinaryPath: null,
+      maxHeavyConcurrency: 1,
+      rightsGateEnabled: true,
+      episodeBudgetLimit: 1.5,
+      monthlyBudgetLimit: 50,
+    }
+    const baseUi: AppSettings = {
+      voiceProfile: '',
+      voiceSpeed: '1.0×（正常）',
+      defaultVoiceId: 'voice-docu-male',
+      defaultPauseLevel: 55,
+      defaultEmotionLevel: 60,
+      episodeBudgetLimit: 1.5,
+      monthlyBudgetLimit: 50,
+      monthlyBudgetUsed: 12.3,
+      apiConfigured: true,
+      cloudApiEnabled: false,
+      deviceProfile: 'Apple M3',
+      localServiceRunning: false,
+      localServicePort: 11435,
+      localModels: [],
+      ytQuality: '1080p（推荐）',
+      ytConcurrency: '1 路（推荐）',
+      ytManualFallback: true,
+      exportResolution: '1920 × 1080（跟随源视频 16:9）',
+      rightsGateEnabled: true,
+      cacheGb: 2.8,
+      cachePercent: 12,
+      modelCacheGb: 0,
+    }
+    const uiSettings = mapSettingsFromRust(rustSettings, baseUi, { sidecarRunning: true })
+    assert.equal(uiSettings.localServiceRunning, true)
+    assert.equal(uiSettings.modelCacheGb, 4.8)
+    const back = mapSettingsToRust({ ...uiSettings, voiceSpeed: '1.15×（紧凑）' }, rustSettings)
+    assert.equal(back.defaultVoiceSpeed, 1.15)
+  })
+})

@@ -1,0 +1,262 @@
+import json
+import math
+import sys
+from difflib import SequenceMatcher
+from importlib.util import find_spec
+import re
+from pathlib import Path
+from typing import Protocol
+
+from ..contracts import US, local_file, seconds_to_us
+from ..errors import SidecarError, require
+from ..media.edl import map_interval, source_to_output
+from ..runner import CommandFailed, ProcessRunner
+from .providers import provider_error
+from .script import speech_char_count
+
+
+class SubtitleProvider(Protocol):
+    def transcribe(self, path: Path, cancel_event=None) -> list[dict]: ...
+
+
+ASR_FILES = ("model.bin", "config.json", "tokenizer.json", "vocabulary.txt")
+
+
+def whisper_model_path(path, model):
+    if path:
+        return Path(path).expanduser()
+    if not model:
+        return None
+    hub = Path.home() / ".cache/huggingface/hub"
+    repo = hub / ("models--" + model.replace("/", "--"))
+    ref = repo / "refs/main"
+    if ref.is_file():
+        return repo / "snapshots" / ref.read_text().strip()
+    snapshots = sorted((repo / "snapshots").glob("*"))
+    return next((p for p in snapshots if whisper_files_present(p)), None)
+
+
+def whisper_files_present(model):
+    return bool(model and all((model / name).is_file() for name in ASR_FILES))
+
+
+class FasterWhisperProvider:
+    def __init__(self, model_path, model="", python=""):
+        self.model_path = whisper_model_path(model_path, model)
+        self.python = python or sys.executable
+
+    def ready(self):
+        return (whisper_files_present(self.model_path)
+                and (Path(self.python).is_file() if self.python != sys.executable
+                     else not getattr(sys, "frozen", False) and find_spec("faster_whisper") is not None))
+
+    def transcribe(self, path, cancel_event=None):
+        require(self.ready(), "Complete local faster-whisper weights and runtime required", "MODEL_MISSING")
+        try:
+            data = ProcessRunner()([self.python, "-m", "docuvideo_sidecar.asr_worker", str(self.model_path.resolve()),
+                                    str(local_file(path))], timeout=180, cancel_event=cancel_event,
+                                   missing_code="MODEL_MISSING")
+            return json.loads(data)
+        except CommandFailed as exc:
+            raise provider_error(exc.stderr) from exc
+        except (ValueError, OSError, MemoryError) as exc:
+            raise provider_error(exc) from exc
+        except SidecarError as exc:
+            if exc.code == "PROCESS_TIMEOUT":
+                raise SidecarError("INFERENCE_UNAVAILABLE", "ASR timed out") from exc
+            raise
+
+
+def force_align(_text, _path):
+    require(False, "No forced alignment model is configured", "NOT_IMPLEMENTED")
+
+
+def align_fallback(text, duration, *, output_start=0, max_duration=None):
+    require(isinstance(text, str), "Finalized script text required")
+    size = seconds_to_us(duration)
+    offset = seconds_to_us(output_start)
+    require(size > 0, "Audio duration must be positive")
+    if max_duration is not None:
+        require(size <= seconds_to_us(max_duration), "Voice audio exceeds its clip", "QUALITY_BLOCKED")
+    lines = []
+    for clause in re.findall(r"[^\n。！？!?；;，,]+[。！？!?；;，,]*", text):
+        clause = clause.strip()
+        lines.extend(clause[i:i + 25] for i in range(0, len(clause), 25))
+    lines = [line for line in lines if speech_char_count(line)]
+    weights = [speech_char_count(line) for line in lines]
+    total = sum(weights)
+    result, elapsed, start = [], 0, offset
+    for line, weight in zip(lines, weights):
+        elapsed += weight
+        end = offset + size * elapsed // total
+        require(end > start, "Audio duration cannot accommodate subtitle cues", "QUALITY_BLOCKED")
+        result.append({"start": start / US, "end": end / US, "text": line,
+                       "confidence": 0.35, "needsReview": True})
+        start = end
+    return result
+
+
+
+def normalized(text):
+    return "".join(char.lower() for char in text if char.isalnum())
+
+
+def sync_review(cues, asr_cues, output_start, anchored_cues=None):
+    """Measure the coarse timeline against exact ASR anchors or segment matches."""
+    remaining = iter(asr_cues)
+    errors = []
+    matched = 0
+    for index, cue in enumerate(cues):
+        asr = next(remaining, None)
+        anchored = anchored_cues[index] if anchored_cues else cue
+        if anchored.get("timingSource") == "asrAnchor":
+            reference = anchored
+        elif asr is not None and normalized(cue["text"]) == normalized(asr["text"]):
+            reference = {key: asr[key] + output_start for key in ("start", "end")}
+        else:
+            continue
+        matched += 1
+        boundaries = [round(abs(cue[key] - reference[key]) * 1000, 3) for key in ("start", "end")]
+        errors.extend(boundaries)
+        target = anchored_cues if anchored_cues is not None else cues
+        target[index] = anchored | {"asrBoundaryErrorsMs": boundaries}
+    errors.sort()
+    return {
+        "matchedCueCount": matched, "unmatchedCueCount": len(cues) - matched,
+        "p95Ms": errors[math.ceil(len(errors) * 0.95) - 1] if errors else None,
+        "maxErrorMs": errors[-1] if errors else None,
+        "hardThresholdExceeded": bool(errors and errors[-1] > 300),
+        "requiresManualReview": True, "reference": "durationWeightedBaseline",
+    }
+
+
+def anchor_to_asr(cues, transcription, offset, duration):
+    """Anchor exact finalized cue spans to monotonic ASR word boundaries."""
+    chars, bounds = [], []
+    for segment in transcription:
+        for word in segment.get("words") or [segment]:
+            text = normalized(word["text"])
+            if not text:
+                continue
+            start, end = word["start"], word["end"]
+            if not 0 <= start < end <= duration or (bounds and start < bounds[-1][1]):
+                continue
+            chars.extend(text)
+            bounds.extend((start + (end - start) * i / len(text),
+                           start + (end - start) * (i + 1) / len(text)) for i in range(len(text)))
+    texts = [normalized(cue["text"]) for cue in cues]
+    matcher = SequenceMatcher(None, "".join(texts), "".join(chars), autojunk=False)
+    mapping = {i + n: j + n for i, j, size in matcher.get_matching_blocks() for n in range(size)}
+    anchors = {}
+    cursor = 0
+    for i, text in enumerate(texts):
+        indices = [mapping.get(n) for n in range(cursor, cursor + len(text))]
+        cursor += len(text)
+        if not indices or None in indices or indices[-1] - indices[0] + 1 != len(indices):
+            continue
+        start, end = round(bounds[indices[0]][0] + offset, 6), round(bounds[indices[-1]][1] + offset, 6)
+        if end - start >= 0.001:
+            anchors[i] = cues[i] | {"start": start, "end": end, "confidence": 0.8,
+                                    "timingSource": "asrAnchor"}
+
+    # Leave enough room for any unrecognized finalized lines between anchors.
+    # If that is not possible, retain the original timeline for review.
+    fitted, previous, left = [], -1, offset
+    for index, anchor in [*anchors.items(), (len(cues), None)]:
+        right = anchor["start"] if anchor else offset + duration
+        gap = cues[previous + 1:index]
+        if right < left or right - left + 1e-9 < len(gap) * 0.002:
+            return 0
+        if gap:
+            weights = [speech_char_count(cue["text"]) for cue in gap]
+            available = right - left - len(gap) * 0.002
+            total = sum(weights)
+            for cue, weight in zip(gap, weights):
+                end = left + 0.002 + available * weight / total
+                fitted.append(cue | {"start": round(left, 6), "end": round(end, 6)})
+                left = end
+        if anchor:
+            fitted.append(anchor)
+            left = anchor["end"]
+        previous = index
+    if anchors:
+        cues[:] = fitted
+    return len(anchors)
+
+
+
+def align_segment(media, payload, *, provider=None, cancel_event=None):
+    require(payload.get("confirmed") is True, "Confirmed original script required", "INVALID_TRANSITION")
+    path = payload.get("audioPath")
+    duration = payload.get("audioDuration")
+    if path:
+        info = media.probe(path, cancel_event)
+        require(info["hasAudio"] and not info["hasVideo"], "Narration audio required", "INVALID_MEDIA")
+        duration = info["duration"]
+    offset = payload.get("outputStart", 0)
+    limit = payload.get("clipDuration")
+    if "edl" in payload:
+        from ..media.edl import from_request
+
+        edl = from_request(payload["edl"])
+        source_start = payload["sourceStart"]
+        offset = source_to_output(edl, source_start)
+        require(offset is not None, "Subtitle clip start is removed")
+        clip = next(c for c in edl["clips"] if c["srcIn"] <= source_start < c["srcOut"])
+        remaining = (seconds_to_us(clip["srcOut"]) - seconds_to_us(source_start)) / US
+        limit = remaining if limit is None else min(remaining, limit)
+    cues = align_fallback(payload["text"], duration, output_start=offset, max_duration=limit)
+    transcription = None
+    review = None
+    anchored = 0
+    if payload.get("checkAsr") is True:
+        require(path and provider, "ASR requires local model and narration audio", "MODEL_MISSING")
+        transcription = provider.transcribe(local_file(path), cancel_event)
+        baseline = cues.copy()
+        anchored = anchor_to_asr(cues, transcription, offset, duration)
+        review = sync_review(baseline, transcription, offset, anchored_cues=cues)
+        review["anchoredCueCount"] = anchored
+        transcription = [cue | {"start": round(cue["start"] + offset, 6),
+                                "end": round(cue["end"] + offset, 6),
+                                **({"words": [word | {
+                                    "start": round(word["start"] + offset, 6),
+                                    "end": round(word["end"] + offset, 6),
+                                } for word in cue["words"]]} if "words" in cue else {})}
+                         for cue in transcription]
+    return {"cues": cues, "alignment": "asrAnchored" if anchored else "durationWeighted",
+            "forcedAlignment": {"code": "NOT_IMPLEMENTED"}, "needsReview": True,
+            "asrCues": transcription, "syncReview": review}
+
+
+def remap_cues(cues, edl):
+    result = [{**cue, "start": start, "end": end, "needsReview":
+               cue.get("needsReview", False) or start != cue["start"] or end != cue["end"]}
+              for cue in cues for start, end in map_interval(edl, cue["start"], cue["end"])]
+    return sorted(result, key=lambda cue: cue["start"])
+
+
+def _milliseconds(timestamp):
+    return (seconds_to_us(timestamp) + 500) // 1000
+
+
+def _timecode(milliseconds):
+    secs, millis = divmod(milliseconds, 1000)
+    mins, sec = divmod(secs, 60)
+    hour, minute = divmod(mins, 60)
+    return f"{hour:02}:{minute:02}:{sec:02},{millis:03}"
+
+
+def srt(cues, *, max_duration=None):
+    blocks = []
+    last_end = 0
+    for index, cue in enumerate(cues, 1):
+        start, end = (_milliseconds(cue[key]) for key in ("start", "end"))
+        require(last_end <= start < end, "Subtitle cues overlap or have no duration", "QUALITY_BLOCKED")
+        if max_duration is not None:
+            require(seconds_to_us(cue["end"]) <= seconds_to_us(max_duration),
+                    "Subtitle exceeds output duration", "QUALITY_BLOCKED")
+        text = "\n".join(line.strip() for line in cue["text"].splitlines() if line.strip())
+        require(text, "Subtitle text is empty")
+        blocks.append(f"{index}\n{_timecode(start)} --> {_timecode(end)}\n{text}\n")
+        last_end = end
+    return "\n".join(blocks)

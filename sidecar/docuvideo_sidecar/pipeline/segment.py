@@ -1,0 +1,109 @@
+import base64
+import hashlib
+from uuid import uuid4
+
+from ..contracts import number
+from ..errors import SidecarError, require
+from ..runner import check_cancel
+from .ingest import fingerprint
+from .providers import infer_with_cancel
+
+
+def _difference(first, second):
+    return sum(abs(a - b) for a, b in zip(first, second)) / (255 * len(first))
+
+
+def group_scenes(samples, duration):
+    """Split on scene change, transition into a static sequence or bounded length."""
+    groups = []
+    current = []
+    static = None
+    for sample in samples:
+        time, frame = sample
+        if time >= duration:
+            break
+        if current:
+            difference = _difference(current[-1][1], frame)
+            new_static = difference < 0.015
+            if (difference > 0.20 or time - current[0][0] >= 12
+                    or (static is not None and static != new_static
+                        and time - current[0][0] >= 3)):
+                groups.append((current[0][0], time, current))
+                current = []
+                static = None
+            else:
+                static = new_static
+        current.append(sample)
+    if current:
+        groups.append((current[0][0], duration, current))
+    return groups
+
+
+def segment_video(media, path, provider=None, *, material_id=None, sample_interval=1,
+                  allow_fallback=True, progress=None, cancel_event=None):
+    number(sample_interval, 0.25, 10, "sampleInterval")
+    duration, samples = media.visual_samples(path, sample_interval, cancel_event)
+    require(samples, "No visual samples available", "INVALID_MEDIA")
+    digest = fingerprint(path, cancel_event)
+    groups = group_scenes(samples, duration)
+    revision = uuid4().hex
+    result = []
+    seen = set()
+    for index, (start, end, frames) in enumerate(groups):
+        check_cancel(cancel_event)
+        keyframes = [frames[0]]
+        if len(frames) > 2:
+            keyframes.append(frames[len(frames) // 2])
+            keyframes.append(frames[-1])
+        evidence = [{"time": round(t, 6), "frameSha256": hashlib.sha256(f).hexdigest()}
+                    for t, f in keyframes]
+        signatures = {frame["frameSha256"] for frame in evidence}
+        length = end - start
+        low_luma = all(sum(frame) / len(frame) < 24 for _, frame in keyframes)
+        motion = [_difference(a[1], b[1]) for a, b in zip(frames, frames[1:])]
+        reason_type, confidence, reason = "keep", 0.55, "样本暂无明显视觉冗余"
+        if low_luma and length >= 2:
+            reason_type, confidence, reason = "no_info", 0.72, "关键帧整体偏暗，需复核画面信息"
+        elif length >= 3 and signatures <= seen:
+            reason_type, confidence, reason = "repeat", 0.68, "关键帧与较早画面相同"
+        elif length >= 4 and motion and max(motion) < 0.015:
+            reason_type, confidence, reason = "slow", 0.62, "抽样画面连续变化较小"
+        seen.update(signatures)
+        suggestion = {
+            "reasonType": reason_type, "reason": reason, "confidence": confidence,
+            "sceneSummary": "待人工核对关键帧及画面简述", "modelVersion": "visual-heuristic-v1",
+        }
+        if provider:
+            try:
+                visual = infer_with_cancel(provider, "segment", {
+                    "materialId": material_id, "srcIn": start, "srcOut": end,
+                    "frames": [{"time": t, "jpegBase64": base64.b64encode(
+                        media.jpeg_at(path, t, cancel_event)).decode()} for t, _ in keyframes],
+                }, cancel_event)
+                require(visual.get("reasonType") in ("keep", "filler", "repeat", "no_info", "slow")
+                        and isinstance(visual.get("reason"), str)
+                        and isinstance(visual.get("sceneSummary"), str),
+                        "Invalid VLM response", "INFERENCE_UNAVAILABLE")
+                confidence = visual.get("confidence")
+                require(type(confidence) in (float, int) and 0 <= confidence <= 1,
+                        "Invalid VLM confidence", "INFERENCE_UNAVAILABLE")
+                suggestion = {key: visual[key] for key in (
+                    "reasonType", "reason", "sceneSummary", "confidence",
+                )}
+                suggestion["modelVersion"] = str(visual.get("modelVersion", getattr(provider, "model", "local")))
+                if isinstance(visual.get("routedFrom"), str):
+                    suggestion["routedFrom"] = visual["routedFrom"]
+            except SidecarError as exc:
+                if exc.code == "CANCELLED" or not allow_fallback:
+                    raise
+                suggestion["fallbackError"] = exc.as_dict()
+        result.append({
+            **suggestion, "id": f"{revision}-{index + 1}", "order": index + 1,
+            "srcIn": round(start, 6), "srcOut": round(end, 6), "status": "keep",
+            "evidence": evidence, "materialFingerprint": digest,
+            "estimatedSavedSec": round(length, 6) if suggestion["reasonType"] != "keep" else 0,
+            "needsReview": suggestion["confidence"] < 0.8 or suggestion["reasonType"] != "keep",
+        })
+        if progress:
+            progress("segment", (index + 1) / len(groups) * 99, "Analyzed visual segment")
+    return {"revisionId": revision, "sourceDuration": duration, "segments": result}

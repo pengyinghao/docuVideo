@@ -1,0 +1,3102 @@
+use std::str::FromStr;
+
+use rusqlite::{params, OptionalExtension, Row, TransactionBehavior};
+use uuid::Uuid;
+
+use crate::db::Database;
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    AddMaterialInput, AppSettings, BudgetState, Category, CreateCategoryInput, CreateEpisodeInput,
+    CreateProjectInput, CreateTaskInput, EditSummary, Episode, EpisodeStatus,
+    ExportPlaceholderResult, ExportRecord, ExportResultCallback, Material, MaterialResultCallback,
+    MaterialStatus, Project, PublishMetadataInput, PublishStatus, QueueEpisodesInput, QueueState,
+    ReasonType, RetryCrawlResult, RightsStatus, ScriptLine, SegmentStatus, SegmentSnapshotInput,
+    SplitSegmentResult, StartupRecoveryReport, TaskBudgetState, TaskKind, TaskRecord, TaskStatus,
+    UpdateCategoryInput, UpdateEpisodeInput, UpdateExportMetadataInput,
+    UpdateMaterialMetadataInput, UpdateMaterialStatusInput, VoicePreset, WorkbenchSegment,
+    WorkbenchSummary,
+};
+use crate::state_machine::{
+    count_script_chars, detect_de_ai_flags, validate_material_transition,
+    validate_segment_transition, validate_task_retryable, validate_task_transition,
+};
+use crate::time_util::{format_mmss, now_iso8601};
+
+const APP_SETTINGS_KEY: &str = "app_settings";
+const TASK_SELECT_COLS: &str = "id, project_id, material_id, kind, status, stage, progress, model_used, error_code, error_message, attempt, idempotency_key, started_at, finished_at, payload_json, created_at, updated_at, priority, queue_seq, reserved_budget, actual_cost, budget_state, interrupted, checkpoint_json";
+
+/// Repository wrapping all SQLite CRUD operations and state-machine invariants.
+#[derive(Clone)]
+pub struct Repository {
+    db: Database,
+}
+
+impl Repository {
+    pub fn new(db: Database) -> Self {
+        Self { db }
+    }
+
+    pub fn db(&self) -> &Database {
+        &self.db
+    }
+
+    // -----------------------------------------------------------------------
+    // Projects
+    // -----------------------------------------------------------------------
+
+    pub fn list_projects(&self) -> AppResult<Vec<Project>> {
+        let conn = self.db.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, group_name, avatar, is_favorite, budget_used, budget_limit, created_at, updated_at
+             FROM projects
+             ORDER BY is_favorite DESC, created_at ASC",
+        )?;
+        let rows = stmt.query_map([], map_project)?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    pub fn get_project(&self, project_id: &str) -> AppResult<Project> {
+        let conn = self.db.lock()?;
+        conn.query_row(
+            "SELECT id, name, group_name, avatar, is_favorite, budget_used, budget_limit, created_at, updated_at
+             FROM projects WHERE id = ?1",
+            params![project_id],
+            map_project,
+        )
+        .optional()?
+        .ok_or_else(|| AppError::not_found("project", project_id))
+    }
+
+    pub fn create_project(&self, input: CreateProjectInput) -> AppResult<Project> {
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err(AppError::validation("Project name cannot be empty"));
+        }
+        let budget_limit = input.budget_limit.unwrap_or(1.5);
+        if budget_limit < 0.0 {
+            return Err(AppError::validation("Budget limit cannot be negative"));
+        }
+
+        let id = format!("proj-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let is_favorite = input.is_favorite.unwrap_or(false);
+        let group_name = input
+            .group_name
+            .unwrap_or_else(|| if is_favorite { "favorite" } else { "recent" }.to_string());
+        let avatar = input
+            .avatar
+            .unwrap_or_else(|| "/images/cat-docu.png".to_string());
+        let now = now_iso8601();
+
+        let conn = self.db.lock()?;
+        conn.execute(
+            "INSERT INTO projects
+             (id, name, group_name, avatar, is_favorite, budget_used, budget_limit, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0.0, ?6, ?7, ?8)",
+            params![
+                id,
+                name,
+                group_name,
+                avatar,
+                if is_favorite { 1_i32 } else { 0_i32 },
+                budget_limit,
+                now,
+                now
+            ],
+        )?;
+
+        Ok(Project {
+            id,
+            name: name.to_string(),
+            group_name,
+            avatar,
+            is_favorite,
+            budget_used: 0.0,
+            budget_limit,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn toggle_project_favorite(&self, project_id: &str) -> AppResult<Project> {
+        let project = self.get_project(project_id)?;
+        let next_fav = !project.is_favorite;
+        let next_group = if next_fav { "favorite" } else { "recent" };
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE projects SET is_favorite = ?1, group_name = ?2, updated_at = ?3 WHERE id = ?4",
+            params![
+                if next_fav { 1_i32 } else { 0_i32 },
+                next_group,
+                now_iso8601(),
+                project_id
+            ],
+        )?;
+        drop(conn);
+        self.get_project(project_id)
+    }
+
+    // -----------------------------------------------------------------------
+    // Categories
+    // -----------------------------------------------------------------------
+
+    pub fn list_categories(&self, project_id: Option<&str>) -> AppResult<Vec<Category>> {
+        let conn = self.db.lock()?;
+        let mut items = Vec::new();
+        if let Some(pid) = project_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_id, name, subtitle, cover, style_version, episode_count, published_count, latest_episode, created_at, updated_at
+                 FROM categories WHERE project_id = ?1 ORDER BY created_at ASC",
+            )?;
+            for row in stmt.query_map(params![pid], map_category)? {
+                items.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_id, name, subtitle, cover, style_version, episode_count, published_count, latest_episode, created_at, updated_at
+                 FROM categories ORDER BY created_at ASC",
+            )?;
+            for row in stmt.query_map([], map_category)? {
+                items.push(row?);
+            }
+        }
+        Ok(items)
+    }
+
+    pub fn get_category(&self, category_id: &str) -> AppResult<Category> {
+        let conn = self.db.lock()?;
+        conn.query_row(
+            "SELECT id, project_id, name, subtitle, cover, style_version, episode_count, published_count, latest_episode, created_at, updated_at
+             FROM categories WHERE id = ?1",
+            params![category_id],
+            map_category,
+        )
+        .optional()?
+        .ok_or_else(|| AppError::not_found("category", category_id))
+    }
+
+    pub fn create_category(&self, input: CreateCategoryInput) -> AppResult<Category> {
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err(AppError::validation("分类名称不能为空"));
+        }
+        let _ = self.get_project(&input.project_id)?;
+
+        let id = format!("cat-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let subtitle = input
+            .subtitle
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "原创二创 · 深度解说".to_string());
+        let cover = input
+            .cover
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/images/cat-docu.png".to_string());
+        let style_version = input
+            .style_version
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "v1.0".to_string());
+        let now = now_iso8601();
+
+        let conn = self.db.lock()?;
+        conn.execute(
+            "INSERT INTO categories
+             (id, project_id, name, subtitle, cover, style_version, episode_count, published_count, latest_episode, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, '暂无', ?7, ?8)",
+            params![id, input.project_id, name, subtitle, cover, style_version, now, now],
+        )?;
+        drop(conn);
+
+        self.get_category(&id)
+    }
+
+    pub fn update_category(&self, input: UpdateCategoryInput) -> AppResult<Category> {
+        let existing = self.get_category(&input.category_id)?;
+        let name = match input.name {
+            Some(ref n) => {
+                let trimmed = n.trim();
+                if trimmed.is_empty() {
+                    return Err(AppError::validation("分类名称不能为空"));
+                }
+                trimmed.to_string()
+            }
+            None => existing.name,
+        };
+        let subtitle = input.subtitle.unwrap_or(existing.subtitle);
+        let cover = input.cover.unwrap_or(existing.cover);
+        let style_version = input.style_version.unwrap_or(existing.style_version);
+        let now = now_iso8601();
+
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE categories
+             SET name = ?1, subtitle = ?2, cover = ?3, style_version = ?4, updated_at = ?5
+             WHERE id = ?6",
+            params![name, subtitle, cover, style_version, now, input.category_id],
+        )?;
+        drop(conn);
+
+        self.get_category(&input.category_id)
+    }
+
+    /// Deletes a category only if no episodes or materials still reference it.
+    pub fn delete_category(&self, category_id: &str) -> AppResult<()> {
+        let existing = self.get_category(category_id)?;
+        let conn = self.db.lock()?;
+        let episode_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM episodes WHERE category_id = ?1",
+            params![category_id],
+            |row| row.get(0),
+        )?;
+        let material_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM materials WHERE category_id = ?1",
+            params![category_id],
+            |row| row.get(0),
+        )?;
+        if episode_count > 0 || material_count > 0 {
+            return Err(AppError::conflict(format!(
+                "分类「{}」下仍有 {} 集视频和 {} 条素材，请先移动或清理后再删除",
+                existing.name, episode_count, material_count
+            )));
+        }
+
+        conn.execute("DELETE FROM categories WHERE id = ?1", params![category_id])?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Episodes
+    // -----------------------------------------------------------------------
+
+    pub fn list_episodes(
+        &self,
+        category_id: Option<&str>,
+        project_id: Option<&str>,
+    ) -> AppResult<Vec<Episode>> {
+        let conn = self.db.lock()?;
+        let mut items = Vec::new();
+        match (category_id, project_id) {
+            (Some(cid), Some(pid)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, project_id, category_id, episode_number, number_label, title, description, status, duration, published_at, metric_label, metric_trend, sparkline_json, thumbnail, material_id, cover_path, publish_title, publish_tags_json, ai_disclosure, ai_disclosure_text, publish_status, created_at, updated_at
+                     FROM episodes WHERE category_id = ?1 AND project_id = ?2 ORDER BY episode_number DESC, created_at DESC",
+                )?;
+                for row in stmt.query_map(params![cid, pid], map_episode)? {
+                    items.push(row??);
+                }
+            }
+            (Some(cid), None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, project_id, category_id, episode_number, number_label, title, description, status, duration, published_at, metric_label, metric_trend, sparkline_json, thumbnail, material_id, cover_path, publish_title, publish_tags_json, ai_disclosure, ai_disclosure_text, publish_status, created_at, updated_at
+                     FROM episodes WHERE category_id = ?1 ORDER BY episode_number DESC, created_at DESC",
+                )?;
+                for row in stmt.query_map(params![cid], map_episode)? {
+                    items.push(row??);
+                }
+            }
+            (None, Some(pid)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, project_id, category_id, episode_number, number_label, title, description, status, duration, published_at, metric_label, metric_trend, sparkline_json, thumbnail, material_id, cover_path, publish_title, publish_tags_json, ai_disclosure, ai_disclosure_text, publish_status, created_at, updated_at
+                     FROM episodes WHERE project_id = ?1 ORDER BY episode_number DESC, created_at DESC",
+                )?;
+                for row in stmt.query_map(params![pid], map_episode)? {
+                    items.push(row??);
+                }
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, project_id, category_id, episode_number, number_label, title, description, status, duration, published_at, metric_label, metric_trend, sparkline_json, thumbnail, material_id, cover_path, publish_title, publish_tags_json, ai_disclosure, ai_disclosure_text, publish_status, created_at, updated_at
+                     FROM episodes ORDER BY episode_number DESC, created_at DESC",
+                )?;
+                for row in stmt.query_map([], map_episode)? {
+                    items.push(row??);
+                }
+            }
+        }
+        Ok(items)
+    }
+
+    pub fn get_episode(&self, episode_id: &str) -> AppResult<Episode> {
+        let conn = self.db.lock()?;
+        conn.query_row(
+            "SELECT id, project_id, category_id, episode_number, number_label, title, description, status, duration, published_at, metric_label, metric_trend, sparkline_json, thumbnail, material_id, cover_path, publish_title, publish_tags_json, ai_disclosure, ai_disclosure_text, publish_status, created_at, updated_at
+             FROM episodes WHERE id = ?1",
+            params![episode_id],
+            map_episode,
+        )
+        .optional()?
+        .transpose()?
+        .ok_or_else(|| AppError::not_found("episode", episode_id))
+    }
+
+    pub fn create_episode(&self, input: CreateEpisodeInput) -> AppResult<Episode> {
+        let title = input.title.trim();
+        if title.is_empty() {
+            return Err(AppError::validation("集数标题不能为空"));
+        }
+        let category = self.get_category(&input.category_id)?;
+        if category.project_id != input.project_id {
+            return Err(AppError::validation("所选分类不属于当前项目"));
+        }
+        if let Some(ref mid) = input.material_id {
+            let mat = self.get_material(mid)?;
+            if mat.project_id != input.project_id {
+                return Err(AppError::validation("关联素材不属于当前项目"));
+            }
+        }
+
+        let conn = self.db.lock()?;
+        let max_num: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(episode_number), 0) FROM episodes WHERE category_id = ?1",
+            params![input.category_id],
+            |row| row.get(0),
+        )?;
+        let episode_number = input
+            .episode_number
+            .unwrap_or_else(|| max_num.max(category.episode_count) + 1);
+        let number_label = input
+            .number_label
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("第{episode_number}集"));
+        let status = input.status.unwrap_or(EpisodeStatus::Pending);
+        let publish_status = input.publish_status.unwrap_or(PublishStatus::Draft);
+        let description = input
+            .description
+            .unwrap_or_else(|| format!("{}：新建待制作视频集数", category.name));
+        let duration = input.duration.unwrap_or_else(|| "12:00".to_string());
+        let thumbnail = input.thumbnail.unwrap_or_else(|| category.cover.clone());
+        let cover_path = input.cover_path.unwrap_or_else(|| thumbnail.clone());
+        let publish_title = input
+            .publish_title
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| title.to_string());
+        let publish_tags = input.publish_tags.unwrap_or_default();
+        let publish_tags_json = serde_json::to_string(&publish_tags)?;
+        let ai_disclosure = input.ai_disclosure.unwrap_or(true);
+        let ai_disclosure_text = input
+            .ai_disclosure_text
+            .unwrap_or_else(|| "本视频包含 AI 辅助生成的解说配音与文案".to_string());
+        let id = format!("ep-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let now = now_iso8601();
+
+        conn.execute(
+            "INSERT INTO episodes
+             (id, project_id, category_id, episode_number, number_label, title, description, status, duration, published_at, metric_label, metric_trend, sparkline_json, thumbnail, material_id, cover_path, publish_title, publish_tags_json, ai_disclosure, ai_disclosure_text, publish_status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '--', '--', 'flat', '[20,22,24,24,25,26,26]', ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)",
+            params![
+                id,
+                input.project_id,
+                input.category_id,
+                episode_number,
+                number_label,
+                title,
+                description,
+                status.as_str(),
+                duration,
+                thumbnail,
+                input.material_id,
+                cover_path,
+                publish_title,
+                publish_tags_json,
+                if ai_disclosure { 1_i32 } else { 0_i32 },
+                ai_disclosure_text,
+                publish_status.as_str(),
+                now
+            ],
+        )?;
+        sync_category_stats_conn(&conn, &input.category_id, &now, Some(&number_label))?;
+        drop(conn);
+
+        self.get_episode(&id)
+    }
+
+    pub fn update_episode(&self, input: UpdateEpisodeInput) -> AppResult<Episode> {
+        let existing = self.get_episode(&input.episode_id)?;
+        let target_category_id = input
+            .category_id
+            .clone()
+            .unwrap_or_else(|| existing.category_id.clone());
+
+        if target_category_id != existing.category_id {
+            let target_cat = self.get_category(&target_category_id)?;
+            if target_cat.project_id != existing.project_id {
+                return Err(AppError::validation("不能将集数移动到其他项目的分类中"));
+            }
+        }
+        if let Some(ref mid) = input.material_id {
+            let mat = self.get_material(mid)?;
+            if mat.project_id != existing.project_id {
+                return Err(AppError::validation("关联素材不属于当前项目"));
+            }
+        }
+
+        let title = match input.title {
+            Some(ref t) => {
+                let trimmed = t.trim();
+                if trimmed.is_empty() {
+                    return Err(AppError::validation("集数标题不能为空"));
+                }
+                trimmed.to_string()
+            }
+            None => existing.title,
+        };
+        let episode_number = input.episode_number.unwrap_or(existing.episode_number);
+        let number_label = input.number_label.unwrap_or(existing.number_label);
+        let description = input.description.unwrap_or(existing.description);
+        let status = input.status.unwrap_or(existing.status);
+        let duration = input.duration.unwrap_or(existing.duration);
+        let published_at = input.published_at.unwrap_or(existing.published_at);
+        let thumbnail = input.thumbnail.unwrap_or(existing.thumbnail);
+        let material_id = input.material_id.or(existing.material_id);
+        let cover_path = input.cover_path.unwrap_or(existing.cover_path);
+        let publish_title = input.publish_title.unwrap_or(existing.publish_title);
+        let publish_tags = input.publish_tags.unwrap_or(existing.publish_tags);
+        let publish_tags_json = serde_json::to_string(&publish_tags)?;
+        let ai_disclosure = input.ai_disclosure.unwrap_or(existing.ai_disclosure);
+        let ai_disclosure_text = input.ai_disclosure_text.unwrap_or(existing.ai_disclosure_text);
+        let publish_status = input.publish_status.unwrap_or(existing.publish_status);
+        let now = now_iso8601();
+
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE episodes
+             SET category_id = ?1, episode_number = ?2, number_label = ?3, title = ?4, description = ?5,
+                 status = ?6, duration = ?7, published_at = ?8, thumbnail = ?9, material_id = ?10,
+                 cover_path = ?11, publish_title = ?12, publish_tags_json = ?13, ai_disclosure = ?14,
+                 ai_disclosure_text = ?15, publish_status = ?16, updated_at = ?17
+             WHERE id = ?18",
+            params![
+                target_category_id,
+                episode_number,
+                number_label,
+                title,
+                description,
+                status.as_str(),
+                duration,
+                published_at,
+                thumbnail,
+                material_id,
+                cover_path,
+                publish_title,
+                publish_tags_json,
+                if ai_disclosure { 1_i32 } else { 0_i32 },
+                ai_disclosure_text,
+                publish_status.as_str(),
+                now,
+                input.episode_id
+            ],
+        )?;
+        sync_category_stats_conn(&conn, &existing.category_id, &now, None)?;
+        if target_category_id != existing.category_id {
+            sync_category_stats_conn(&conn, &target_category_id, &now, None)?;
+        }
+        drop(conn);
+
+        self.get_episode(&input.episode_id)
+    }
+
+    pub fn delete_episode(&self, episode_id: &str) -> AppResult<()> {
+        let existing = self.get_episode(episode_id)?;
+        let now = now_iso8601();
+        let conn = self.db.lock()?;
+        conn.execute("DELETE FROM episodes WHERE id = ?1", params![episode_id])?;
+        sync_category_stats_conn(&conn, &existing.category_id, &now, None)?;
+        Ok(())
+    }
+
+    /// Creates one queued task per selected episode (by `category_id` or explicit `episode_ids`).
+    /// Does not invoke sidecar directly; tasks are managed via Task Center.
+    pub fn queue_episodes(&self, input: QueueEpisodesInput) -> AppResult<Vec<TaskRecord>> {
+        let targets: Vec<Episode> = if let Some(ref ids) = input.episode_ids {
+            if ids.is_empty() {
+                return Err(AppError::validation("请选择至少一集加入批量队列"));
+            }
+            let mut list = Vec::with_capacity(ids.len());
+            for id in ids {
+                let ep = self.get_episode(id)?;
+                if let Some(ref pid) = input.project_id {
+                    if &ep.project_id != pid {
+                        return Err(AppError::validation("存在跨项目集数，无法批量入队"));
+                    }
+                }
+                list.push(ep);
+            }
+            list
+        } else if let Some(ref cid) = input.category_id {
+            let cat = self.get_category(cid)?;
+            if let Some(ref pid) = input.project_id {
+                if &cat.project_id != pid {
+                    return Err(AppError::validation("分类不属于当前项目"));
+                }
+            }
+            let list = self.list_episodes(Some(cid), Some(&cat.project_id))?;
+            if list.is_empty() {
+                return Err(AppError::validation("该分类下暂无可入队的集数"));
+            }
+            list
+        } else {
+            return Err(AppError::validation("请提供 categoryId 或 episodeIds"));
+        };
+
+        // Ensure all targets belong to the same project
+        let first_project = targets[0].project_id.clone();
+        if targets.iter().any(|ep| ep.project_id != first_project) {
+            return Err(AppError::validation("批量入队仅支持同一项目下的集数"));
+        }
+
+        let kind = input.kind.unwrap_or(TaskKind::Analyze);
+        let stage = input.stage.unwrap_or_else(|| match kind {
+            TaskKind::Crawl => "抓取画面".to_string(),
+            TaskKind::Analyze => "画面分析".to_string(),
+            TaskKind::Suggest | TaskKind::Prune => "删减建议".to_string(),
+            TaskKind::Script => "文案".to_string(),
+            TaskKind::Voice => "配音".to_string(),
+            TaskKind::Subtitle => "字幕对齐".to_string(),
+            TaskKind::Render | TaskKind::Export => "渲染导出".to_string(),
+        });
+        let model_used = input
+            .model_used
+            .unwrap_or_else(|| "Qwen2.5-VL-7B-Instruct · MLX 4-bit".to_string());
+
+        let mut created = Vec::with_capacity(targets.len());
+        for ep in targets {
+            let cat_name = self
+                .get_category(&ep.category_id)
+                .map(|c| c.name)
+                .unwrap_or_else(|_| ep.category_id.clone());
+            let task = self.create_task(CreateTaskInput {
+                project_id: ep.project_id.clone(),
+                material_id: ep.material_id.clone(),
+                kind,
+                stage: Some(stage.clone()),
+                model_used: Some(model_used.clone()),
+                idempotency_key: Some(format!(
+                    "batch:{}:{}:{}",
+                    ep.id,
+                    kind.as_str(),
+                    Uuid::new_v4().simple()
+                )),
+                payload: Some(serde_json::json!({
+                    "batch": true,
+                    "episodeId": ep.id,
+                    "episodeLabel": ep.number_label,
+                    "episodeTitle": ep.title,
+                    "categoryId": ep.category_id,
+                    "projectLabel": cat_name,
+                    "thumbnail": ep.thumbnail,
+                    "memoryGb": 6.8
+                })),
+                priority: Some(20),
+                estimated_cost: None,
+            })?;
+            created.push(task);
+        }
+
+        Ok(created)
+    }
+
+    // -----------------------------------------------------------------------
+    // Materials
+    // -----------------------------------------------------------------------
+
+    pub fn list_materials(
+        &self,
+        project_id: Option<&str>,
+        status: Option<MaterialStatus>,
+    ) -> AppResult<Vec<Material>> {
+        let conn = self.db.lock()?;
+        let mut items = Vec::new();
+        match (project_id, status) {
+            (Some(pid), Some(st)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, project_id, category_id, episode_id, source_url, title, duration_sec, thumbnail, status, progress, error_message, rights_status, fingerprint, file_path, metadata_json, created_at, updated_at
+                     FROM materials WHERE project_id = ?1 AND status = ?2 ORDER BY created_at DESC",
+                )?;
+                for row in stmt.query_map(params![pid, st.as_str()], map_material)? {
+                    items.push(row??);
+                }
+            }
+            (Some(pid), None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, project_id, category_id, episode_id, source_url, title, duration_sec, thumbnail, status, progress, error_message, rights_status, fingerprint, file_path, metadata_json, created_at, updated_at
+                     FROM materials WHERE project_id = ?1 ORDER BY created_at DESC",
+                )?;
+                for row in stmt.query_map(params![pid], map_material)? {
+                    items.push(row??);
+                }
+            }
+            (None, Some(st)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, project_id, category_id, episode_id, source_url, title, duration_sec, thumbnail, status, progress, error_message, rights_status, fingerprint, file_path, metadata_json, created_at, updated_at
+                     FROM materials WHERE status = ?1 ORDER BY created_at DESC",
+                )?;
+                for row in stmt.query_map(params![st.as_str()], map_material)? {
+                    items.push(row??);
+                }
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, project_id, category_id, episode_id, source_url, title, duration_sec, thumbnail, status, progress, error_message, rights_status, fingerprint, file_path, metadata_json, created_at, updated_at
+                     FROM materials ORDER BY created_at DESC",
+                )?;
+                for row in stmt.query_map([], map_material)? {
+                    items.push(row??);
+                }
+            }
+        }
+        Ok(items)
+    }
+
+    pub fn get_material(&self, material_id: &str) -> AppResult<Material> {
+        let conn = self.db.lock()?;
+        conn.query_row(
+            "SELECT id, project_id, category_id, episode_id, source_url, title, duration_sec, thumbnail, status, progress, error_message, rights_status, fingerprint, file_path, metadata_json, created_at, updated_at
+             FROM materials WHERE id = ?1",
+            params![material_id],
+            map_material,
+        )
+        .optional()?
+        .transpose()?
+        .ok_or_else(|| AppError::not_found("material", material_id))
+    }
+
+    pub fn add_material_to_pool(&self, input: AddMaterialInput) -> AppResult<Material> {
+        let title = input.title.trim();
+        if title.is_empty() {
+            return Err(AppError::validation("Material title cannot be empty"));
+        }
+        // Verify project exists and optional links belong to same project
+        let _ = self.get_project(&input.project_id)?;
+        if let Some(ref cid) = input.category_id {
+            let cat = self.get_category(cid)?;
+            if cat.project_id != input.project_id {
+                return Err(AppError::validation("所选分类不属于当前项目"));
+            }
+        }
+        if let Some(ref eid) = input.episode_id {
+            let ep = self.get_episode(eid)?;
+            if ep.project_id != input.project_id {
+                return Err(AppError::validation("所选集数不属于当前项目"));
+            }
+        }
+
+        let id = format!("mat-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let status = input.status.unwrap_or(MaterialStatus::Queued);
+        let rights_status = input.rights_status.unwrap_or(RightsStatus::Unknown);
+        let duration_sec = input.duration_sec.unwrap_or(0.0).max(0.0);
+        let thumbnail = input.thumbnail.unwrap_or_default();
+        let metadata = input
+            .metadata
+            .unwrap_or_else(|| serde_json::json!({ "videoOnly": true }));
+        let metadata_json = serde_json::to_string(&metadata)?;
+        let progress = if status == MaterialStatus::Ready { 100 } else { 0 };
+        let now = now_iso8601();
+
+        let conn = self.db.lock()?;
+        conn.execute(
+            "INSERT INTO materials
+             (id, project_id, category_id, episode_id, source_url, title, duration_sec, thumbnail, status, progress, error_message, rights_status, fingerprint, file_path, metadata_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, NULL, ?12, ?13, ?14, ?15)",
+            params![
+                id,
+                input.project_id,
+                input.category_id,
+                input.episode_id,
+                input.source_url,
+                title,
+                duration_sec,
+                thumbnail,
+                status.as_str(),
+                progress,
+                rights_status.as_str(),
+                input.file_path,
+                metadata_json,
+                now,
+                now
+            ],
+        )?;
+        drop(conn);
+
+        self.get_material(&id)
+    }
+
+    /// Updates material metadata and collection/episode assignment with project isolation checks.
+    pub fn update_material_metadata(
+        &self,
+        input: UpdateMaterialMetadataInput,
+    ) -> AppResult<Material> {
+        let existing = self.get_material(&input.material_id)?;
+
+        let next_category_id = if input.clear_category.unwrap_or(false) {
+            None
+        } else if let Some(ref cid) = input.category_id {
+            let cat = self.get_category(cid)?;
+            if cat.project_id != existing.project_id {
+                return Err(AppError::validation("不能将素材归属到其他项目的分类"));
+            }
+            Some(cid.clone())
+        } else {
+            existing.category_id.clone()
+        };
+
+        let next_episode_id = if input.clear_episode.unwrap_or(false) {
+            None
+        } else if let Some(ref eid) = input.episode_id {
+            let ep = self.get_episode(eid)?;
+            if ep.project_id != existing.project_id {
+                return Err(AppError::validation("不能将素材归属到其他项目的集数"));
+            }
+            Some(eid.clone())
+        } else {
+            existing.episode_id.clone()
+        };
+
+        let title = match input.title {
+            Some(ref t) => {
+                let trimmed = t.trim();
+                if trimmed.is_empty() {
+                    return Err(AppError::validation("素材标题不能为空"));
+                }
+                trimmed.to_string()
+            }
+            None => existing.title,
+        };
+        let thumbnail = input.thumbnail.unwrap_or(existing.thumbnail);
+        let rights_status = input.rights_status.unwrap_or(existing.rights_status);
+        let mut merged_meta = match input.metadata {
+            Some(patch) => merge_json_objects(existing.metadata, patch),
+            None => existing.metadata,
+        };
+        // Keep metadata.collection synced when category_id changes explicitly
+        if let Some(ref cid) = next_category_id {
+            if let Ok(cat) = self.get_category(cid) {
+                if let Some(obj) = merged_meta.as_object_mut() {
+                    obj.insert(
+                        "collection".to_string(),
+                        serde_json::Value::String(cat.name),
+                    );
+                }
+            }
+        } else if input.clear_category.unwrap_or(false) {
+            if let Some(obj) = merged_meta.as_object_mut() {
+                obj.remove("collection");
+            }
+        }
+        let meta_json = serde_json::to_string(&merged_meta)?;
+        let now = now_iso8601();
+
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE materials
+             SET category_id = ?1, episode_id = ?2, title = ?3, thumbnail = ?4, rights_status = ?5, metadata_json = ?6, updated_at = ?7
+             WHERE id = ?8",
+            params![
+                next_category_id,
+                next_episode_id,
+                title,
+                thumbnail,
+                rights_status.as_str(),
+                meta_json,
+                now,
+                input.material_id
+            ],
+        )?;
+        drop(conn);
+
+        self.get_material(&input.material_id)
+    }
+
+    pub fn update_material_status(&self, input: UpdateMaterialStatusInput) -> AppResult<Material> {
+        let existing = self.get_material(&input.material_id)?;
+        validate_material_transition(existing.status, input.status)?;
+
+        let progress = input.progress.unwrap_or(match input.status {
+            MaterialStatus::Ready | MaterialStatus::Used => 100,
+            MaterialStatus::Queued | MaterialStatus::Candidate | MaterialStatus::WaitingUpload => 0,
+            _ => existing.progress,
+        });
+        if !(0..=100).contains(&progress) {
+            return Err(AppError::validation("Progress must be between 0 and 100"));
+        }
+
+        let error_message = match input.status {
+            MaterialStatus::Failed | MaterialStatus::WaitingUpload => {
+                input.error_message.or(existing.error_message)
+            }
+            _ => None,
+        };
+        let now = now_iso8601();
+
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE materials
+             SET status = ?1, progress = ?2, error_message = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![
+                input.status.as_str(),
+                progress,
+                error_message,
+                now,
+                input.material_id
+            ],
+        )?;
+        drop(conn);
+
+        self.get_material(&input.material_id)
+    }
+
+    /// Updates material media fields (file_path, duration_sec, fingerprint, status, metadata)
+    /// when Python sidecar finishes crawling/probing a local media file.
+    pub fn apply_material_result(
+        &self,
+        material_id: &str,
+        cb: MaterialResultCallback,
+    ) -> AppResult<Material> {
+        let existing = self.get_material(material_id)?;
+        let next_status = cb.status.unwrap_or(existing.status);
+        validate_material_transition(existing.status, next_status)?;
+
+        let duration_sec = cb
+            .duration_sec
+            .map(|d| d.max(0.0))
+            .unwrap_or(existing.duration_sec);
+        let file_path = cb.file_path.or(existing.file_path);
+        let fingerprint = cb.fingerprint.or(existing.fingerprint);
+        let progress = match next_status {
+            MaterialStatus::Ready | MaterialStatus::Used => 100,
+            _ => existing.progress,
+        };
+        let error_message = match next_status {
+            MaterialStatus::Failed | MaterialStatus::WaitingUpload => {
+                cb.error_message.or(existing.error_message)
+            }
+            _ => None,
+        };
+        let merged_meta = match cb.metadata {
+            Some(new_meta) => merge_json_objects(existing.metadata, new_meta),
+            None => existing.metadata,
+        };
+        let meta_json = serde_json::to_string(&merged_meta)?;
+        let now = now_iso8601();
+
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE materials
+             SET status = ?1, progress = ?2, duration_sec = ?3, file_path = ?4, fingerprint = ?5, error_message = ?6, metadata_json = ?7, updated_at = ?8
+             WHERE id = ?9",
+            params![
+                next_status.as_str(),
+                progress,
+                duration_sec,
+                file_path,
+                fingerprint,
+                error_message,
+                meta_json,
+                now,
+                material_id
+            ],
+        )?;
+        drop(conn);
+
+        self.get_material(material_id)
+    }
+
+    /// Stub crawl retry: validates material can re-enter `queued`, resets error, and enqueues a `crawl` task.
+    pub fn retry_crawl(&self, material_id: &str) -> AppResult<RetryCrawlResult> {
+        let material = self.get_material(material_id)?;
+        if !matches!(
+            material.status,
+            MaterialStatus::Failed | MaterialStatus::WaitingUpload
+        ) {
+            return Err(AppError::invalid_transition(
+                "material_retry_crawl",
+                material.status.as_str(),
+                MaterialStatus::Queued.as_str(),
+            ));
+        }
+
+        let updated = self.update_material_status(UpdateMaterialStatusInput {
+            material_id: material_id.to_string(),
+            status: MaterialStatus::Queued,
+            progress: Some(0),
+            error_message: None,
+        })?;
+
+        let task = self.create_task(CreateTaskInput {
+            project_id: updated.project_id.clone(),
+            material_id: Some(updated.id.clone()),
+            kind: TaskKind::Crawl,
+            stage: Some("抓取画面（待执行桩）".to_string()),
+            model_used: Some("yt-dlp 仅视频流".to_string()),
+            idempotency_key: Some(format!("crawl:{}:{}", updated.id, Uuid::new_v4().simple())),
+            payload: Some(serde_json::json!({
+                "sourceUrl": updated.source_url,
+                "videoOnly": true,
+                "stub": true
+            })),
+            priority: Some(50),
+            estimated_cost: None,
+        })?;
+
+        Ok(RetryCrawlResult {
+            material: updated,
+            task,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Workbench Segments & Dynamic EDL Editing
+    // -----------------------------------------------------------------------
+
+    pub fn list_workbench_segments(&self, material_id: &str) -> AppResult<Vec<WorkbenchSegment>> {
+        let conn = self.db.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, material_id, idx, timeline_order, track, title, start_sec, end_sec, src_in_sec, src_out_sec, thumbnail, audio_src, scene_summary, reason_type, reason, confidence, estimated_saved_sec, ai_suggested_delete, is_kept, status, created_at, updated_at
+             FROM workbench_segments
+             WHERE material_id = ?1
+             ORDER BY timeline_order ASC, idx ASC",
+        )?;
+        let mut items = Vec::new();
+        for row in stmt.query_map(params![material_id], map_segment)? {
+            items.push(row??);
+        }
+        Ok(items)
+    }
+
+    pub fn get_workbench_segment(&self, segment_id: &str) -> AppResult<WorkbenchSegment> {
+        let conn = self.db.lock()?;
+        conn.query_row(
+            "SELECT id, project_id, material_id, idx, timeline_order, track, title, start_sec, end_sec, src_in_sec, src_out_sec, thumbnail, audio_src, scene_summary, reason_type, reason, confidence, estimated_saved_sec, ai_suggested_delete, is_kept, status, created_at, updated_at
+             FROM workbench_segments
+             WHERE id = ?1",
+            params![segment_id],
+            map_segment,
+        )
+        .optional()?
+        .transpose()?
+        .ok_or_else(|| AppError::not_found("workbench_segment", segment_id))
+    }
+
+    pub fn get_workbench_summary(&self, material_id: &str) -> AppResult<WorkbenchSummary> {
+        let material = self.get_material(material_id)?;
+        let segments = self.list_workbench_segments(material_id)?;
+        Ok(build_workbench_summary(
+            material_id,
+            material.duration_sec,
+            segments,
+        ))
+    }
+
+    pub fn get_edit_summary(&self, material_id: &str) -> AppResult<EditSummary> {
+        let material = self.get_material(material_id)?;
+        let segments = self.list_workbench_segments(material_id)?;
+        Ok(build_edit_summary(material_id, material.duration_sec, &segments))
+    }
+
+    pub fn set_segment_status(
+        &self,
+        segment_id: &str,
+        status: SegmentStatus,
+    ) -> AppResult<WorkbenchSummary> {
+        let seg = self.get_workbench_segment(segment_id)?;
+        validate_segment_transition(seg.status, status)?;
+        let is_kept = if status == SegmentStatus::Keep { 1_i32 } else { 0_i32 };
+
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE workbench_segments SET status = ?1, is_kept = ?2, updated_at = ?3 WHERE id = ?4",
+            params![status.as_str(), is_kept, now_iso8601(), segment_id],
+        )?;
+        drop(conn);
+
+        self.get_workbench_summary(&seg.material_id)
+    }
+
+    pub fn delete_segment(&self, segment_id: &str) -> AppResult<WorkbenchSummary> {
+        self.set_segment_status(segment_id, SegmentStatus::Delete)
+    }
+
+    pub fn restore_segment(&self, segment_id: &str) -> AppResult<WorkbenchSummary> {
+        self.set_segment_status(segment_id, SegmentStatus::Keep)
+    }
+
+    /// Trims a segment's active source in/out points (`src_in_sec`, `src_out_sec`).
+    /// Validates finite bounds, `0 <= src_in < src_out <= material.duration_sec`, and non-overlap on same track.
+    pub fn trim_segment(
+        &self,
+        segment_id: &str,
+        src_in_sec: f64,
+        src_out_sec: f64,
+    ) -> AppResult<WorkbenchSummary> {
+        if !src_in_sec.is_finite() || !src_out_sec.is_finite() {
+            return Err(AppError::validation(
+                "srcInSec and srcOutSec must be finite numbers",
+            ));
+        }
+        if src_in_sec < 0.0 {
+            return Err(AppError::validation(format!(
+                "srcInSec must be >= 0.0, got {src_in_sec}"
+            )));
+        }
+        if src_in_sec >= src_out_sec {
+            return Err(AppError::validation(format!(
+                "srcInSec ({src_in_sec}) must be strictly less than srcOutSec ({src_out_sec})"
+            )));
+        }
+
+        let target = self.get_workbench_segment(segment_id)?;
+        let material = self.get_material(&target.material_id)?;
+        if material.duration_sec > 0.0 && src_out_sec > material.duration_sec + 1e-6 {
+            return Err(AppError::validation(format!(
+                "srcOutSec ({src_out_sec}) exceeds material duration ({})",
+                material.duration_sec
+            )));
+        }
+
+        // Check non-overlap against sibling segments on the same track
+        let siblings = self.list_workbench_segments(&target.material_id)?;
+        for other in &siblings {
+            if other.id == target.id || other.track != target.track {
+                continue;
+            }
+            if intervals_overlap(src_in_sec, src_out_sec, other.src_in_sec, other.src_out_sec) {
+                return Err(AppError::validation(format!(
+                    "Trim range [{src_in_sec:.3}, {src_out_sec:.3}) overlaps segment '{}' [{:.3}, {:.3})",
+                    other.id, other.src_in_sec, other.src_out_sec
+                )));
+            }
+        }
+
+        let new_saved = if target.ai_suggested_delete {
+            (src_out_sec - src_in_sec).max(0.0)
+        } else {
+            target.estimated_saved_sec
+        };
+
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE workbench_segments
+             SET src_in_sec = ?1, src_out_sec = ?2, estimated_saved_sec = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![src_in_sec, src_out_sec, new_saved, now_iso8601(), segment_id],
+        )?;
+        drop(conn);
+
+        self.get_workbench_summary(&target.material_id)
+    }
+
+    /// Splits a segment into two adjacent segments at `at_sec` (`src_in_sec < at_sec < src_out_sec`).
+    /// Atomically shifts downstream `timeline_order` / `idx` by +1 in a single transaction.
+    pub fn split_segment(&self, segment_id: &str, at_sec: f64) -> AppResult<SplitSegmentResult> {
+        if !at_sec.is_finite() {
+            return Err(AppError::validation("Split point atSec must be finite"));
+        }
+
+        let seg = self.get_workbench_segment(segment_id)?;
+        if !(seg.src_in_sec < at_sec && at_sec < seg.src_out_sec) {
+            return Err(AppError::validation(format!(
+                "Split point {at_sec} must be strictly within segment range ({:.3}, {:.3})",
+                seg.src_in_sec, seg.src_out_sec
+            )));
+        }
+
+        let right_id = format!("seg-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let left_title = format!("{} (1)", seg.title);
+        let right_title = format!("{} (2)", seg.title);
+        let left_saved = if seg.ai_suggested_delete {
+            at_sec - seg.src_in_sec
+        } else {
+            0.0
+        };
+        let right_saved = if seg.ai_suggested_delete {
+            seg.src_out_sec - at_sec
+        } else {
+            0.0
+        };
+        let now = now_iso8601();
+
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction()?;
+
+        // Shift subsequent segments forward by 1 to make room for the new right half
+        tx.execute(
+            "UPDATE workbench_segments
+             SET timeline_order = timeline_order + 1, idx = idx + 1, updated_at = ?1
+             WHERE material_id = ?2 AND timeline_order > ?3",
+            params![now, seg.material_id, seg.timeline_order],
+        )?;
+
+        // Shrink original row into the left half
+        tx.execute(
+            "UPDATE workbench_segments
+             SET title = ?1, end_sec = ?2, src_out_sec = ?2, estimated_saved_sec = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![left_title, at_sec, left_saved, now, seg.id],
+        )?;
+
+        // Insert right half immediately after left half
+        tx.execute(
+            "INSERT INTO workbench_segments
+             (id, project_id, material_id, idx, timeline_order, track, title, start_sec, end_sec, src_in_sec, src_out_sec, thumbnail, audio_src, scene_summary, reason_type, reason, confidence, estimated_saved_sec, ai_suggested_delete, is_kept, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+            params![
+                right_id,
+                seg.project_id,
+                seg.material_id,
+                seg.idx + 1,
+                seg.timeline_order + 1,
+                seg.track,
+                right_title,
+                at_sec,
+                seg.src_out_sec,
+                seg.thumbnail,
+                seg.audio_src,
+                seg.scene_summary,
+                seg.reason_type.as_str(),
+                seg.reason,
+                seg.confidence,
+                right_saved,
+                if seg.ai_suggested_delete { 1_i32 } else { 0_i32 },
+                if seg.is_kept { 1_i32 } else { 0_i32 },
+                seg.status.as_str(),
+                now,
+                now
+            ],
+        )?;
+
+        tx.commit()?;
+        drop(conn);
+
+        let left = self.get_workbench_segment(&seg.id)?;
+        let right = self.get_workbench_segment(&right_id)?;
+        let summary = self.get_workbench_summary(&seg.material_id)?;
+
+        Ok(SplitSegmentResult {
+            left,
+            right,
+            summary,
+        })
+    }
+
+    /// Reorders all segments of a material according to `ordered_ids`.
+    /// Validates `ordered_ids` is a complete, duplicate-free permutation of that material's segments.
+    pub fn reorder_segments(&self, ordered_ids: &[String]) -> AppResult<WorkbenchSummary> {
+        if ordered_ids.is_empty() {
+            return Err(AppError::validation("orderedIds cannot be empty"));
+        }
+
+        // Check for duplicate IDs
+        let mut seen = std::collections::HashSet::with_capacity(ordered_ids.len());
+        for id in ordered_ids {
+            if !seen.insert(id.as_str()) {
+                return Err(AppError::validation(format!(
+                    "Duplicate segment id in orderedIds: {id}"
+                )));
+            }
+        }
+
+        let first = self.get_workbench_segment(&ordered_ids[0])?;
+        let material_id = first.material_id.clone();
+        let existing = self.list_workbench_segments(&material_id)?;
+
+        if existing.len() != ordered_ids.len() {
+            return Err(AppError::validation(format!(
+                "orderedIds length ({}) must match total segments ({}) for material '{}'",
+                ordered_ids.len(),
+                existing.len(),
+                material_id
+            )));
+        }
+
+        let existing_ids: std::collections::HashSet<&str> =
+            existing.iter().map(|s| s.id.as_str()).collect();
+        for id in ordered_ids {
+            if !existing_ids.contains(id.as_str()) {
+                return Err(AppError::validation(format!(
+                    "Segment '{id}' does not belong to material '{material_id}'"
+                )));
+            }
+        }
+
+        let now = now_iso8601();
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction()?;
+        for (pos, seg_id) in ordered_ids.iter().enumerate() {
+            let order = (pos as i32) + 1;
+            tx.execute(
+                "UPDATE workbench_segments
+                 SET timeline_order = ?1, idx = ?1, updated_at = ?2
+                 WHERE id = ?3",
+                params![order, now, seg_id],
+            )?;
+        }
+        tx.commit()?;
+        drop(conn);
+
+        self.get_workbench_summary(&material_id)
+    }
+
+    pub fn adopt_all_deletion_suggestions(&self, material_id: &str) -> AppResult<WorkbenchSummary> {
+        let _ = self.get_material(material_id)?;
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE workbench_segments
+             SET status = 'delete', is_kept = 0, updated_at = ?1
+             WHERE material_id = ?2 AND (ai_suggested_delete = 1 OR reason_type != 'keep')",
+            params![now_iso8601(), material_id],
+        )?;
+        drop(conn);
+
+        self.get_workbench_summary(material_id)
+    }
+
+    pub fn restore_all_segments(&self, material_id: &str) -> AppResult<WorkbenchSummary> {
+        let _ = self.get_material(material_id)?;
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE workbench_segments
+             SET status = 'keep', is_kept = 1, updated_at = ?1
+             WHERE material_id = ?2",
+            params![now_iso8601(), material_id],
+        )?;
+        drop(conn);
+
+        self.get_workbench_summary(material_id)
+    }
+
+    /// Atomically restores a material's workbench segments from a snapshot (used for Undo/Redo).
+    /// Preserves existing segment rows (and their foreign-keyed scripts) via UPDATE,
+    /// deletes only rows absent from the snapshot, and inserts missing rows (e.g. redo of a split).
+    pub fn restore_workbench_snapshot(
+        &self,
+        material_id: &str,
+        segments: &[SegmentSnapshotInput],
+    ) -> AppResult<WorkbenchSummary> {
+        if segments.is_empty() {
+            return Err(AppError::validation("Snapshot segments cannot be empty"));
+        }
+
+        let material = self.get_material(material_id)?;
+        let mut seen = std::collections::HashSet::with_capacity(segments.len());
+        for seg in segments {
+            if !seen.insert(seg.id.as_str()) {
+                return Err(AppError::validation(format!(
+                    "Duplicate segment id in snapshot: {}",
+                    seg.id
+                )));
+            }
+            if !seg.src_in_sec.is_finite() || !seg.src_out_sec.is_finite() {
+                return Err(AppError::validation(format!(
+                    "Segment '{}' has non-finite trim bounds",
+                    seg.id
+                )));
+            }
+            if seg.src_in_sec < 0.0 || seg.src_in_sec >= seg.src_out_sec {
+                return Err(AppError::validation(format!(
+                    "Segment '{}' has invalid range [{}, {})",
+                    seg.id, seg.src_in_sec, seg.src_out_sec
+                )));
+            }
+            if material.duration_sec > 0.0 && seg.src_out_sec > material.duration_sec + 1e-6 {
+                return Err(AppError::validation(format!(
+                    "Segment '{}' srcOutSec ({}) exceeds material duration ({})",
+                    seg.id, seg.src_out_sec, material.duration_sec
+                )));
+            }
+        }
+
+        // Check non-overlap on same track
+        for i in 0..segments.len() {
+            for j in (i + 1)..segments.len() {
+                let a = &segments[i];
+                let b = &segments[j];
+                if a.track == b.track
+                    && intervals_overlap(a.src_in_sec, a.src_out_sec, b.src_in_sec, b.src_out_sec)
+                {
+                    return Err(AppError::validation(format!(
+                        "Snapshot segments '{}' and '{}' overlap on track '{}'",
+                        a.id, b.id, a.track
+                    )));
+                }
+            }
+        }
+
+        let existing = self.list_workbench_segments(material_id)?;
+        let existing_ids: std::collections::HashSet<&str> =
+            existing.iter().map(|s| s.id.as_str()).collect();
+        let now = now_iso8601();
+
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction()?;
+
+        // Delete rows no longer in snapshot
+        for ex in &existing {
+            if !seen.contains(ex.id.as_str()) {
+                tx.execute(
+                    "DELETE FROM workbench_segments WHERE id = ?1 AND material_id = ?2",
+                    params![ex.id, material_id],
+                )?;
+            }
+        }
+
+        // Update existing or insert missing
+        for (pos, seg) in segments.iter().enumerate() {
+            let order = if seg.timeline_order > 0 {
+                seg.timeline_order
+            } else {
+                (pos as i32) + 1
+            };
+            let is_kept = if seg.status == SegmentStatus::Keep {
+                1_i32
+            } else {
+                0_i32
+            };
+            if existing_ids.contains(seg.id.as_str()) {
+                tx.execute(
+                    "UPDATE workbench_segments
+                     SET idx = ?1, timeline_order = ?1, track = ?2, title = ?3, start_sec = ?4, end_sec = ?5,
+                         src_in_sec = ?6, src_out_sec = ?7, thumbnail = ?8, audio_src = ?9, scene_summary = ?10,
+                         reason_type = ?11, reason = ?12, confidence = ?13, estimated_saved_sec = ?14,
+                         ai_suggested_delete = ?15, is_kept = ?16, status = ?17, updated_at = ?18
+                     WHERE id = ?19 AND material_id = ?20",
+                    params![
+                        order,
+                        seg.track,
+                        seg.title,
+                        seg.start_sec,
+                        seg.end_sec,
+                        seg.src_in_sec,
+                        seg.src_out_sec,
+                        seg.thumbnail,
+                        seg.audio_src,
+                        seg.scene_summary,
+                        seg.reason_type.as_str(),
+                        seg.reason,
+                        seg.confidence,
+                        seg.estimated_saved_sec,
+                        if seg.ai_suggested_delete { 1_i32 } else { 0_i32 },
+                        is_kept,
+                        seg.status.as_str(),
+                        now,
+                        seg.id,
+                        material_id
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO workbench_segments
+                     (id, project_id, material_id, idx, timeline_order, track, title, start_sec, end_sec, src_in_sec, src_out_sec, thumbnail, audio_src, scene_summary, reason_type, reason, confidence, estimated_saved_sec, ai_suggested_delete, is_kept, status, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                    params![
+                        seg.id,
+                        material.project_id,
+                        material_id,
+                        order,
+                        seg.track,
+                        seg.title,
+                        seg.start_sec,
+                        seg.end_sec,
+                        seg.src_in_sec,
+                        seg.src_out_sec,
+                        seg.thumbnail,
+                        seg.audio_src,
+                        seg.scene_summary,
+                        seg.reason_type.as_str(),
+                        seg.reason,
+                        seg.confidence,
+                        seg.estimated_saved_sec,
+                        if seg.ai_suggested_delete { 1_i32 } else { 0_i32 },
+                        is_kept,
+                        seg.status.as_str(),
+                        now,
+                        now
+                    ],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        drop(conn);
+
+        self.get_workbench_summary(material_id)
+    }
+
+    // -----------------------------------------------------------------------
+    // Scripts
+    // -----------------------------------------------------------------------
+
+    pub fn list_scripts(&self, material_id: &str) -> AppResult<Vec<ScriptLine>> {
+        let conn = self.db.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.segment_id, s.idx, s.text, s.time_range, s.char_count, s.target_sec, s.originality_score, s.de_ai_flags_json, s.created_at, s.updated_at
+             FROM scripts s
+             INNER JOIN workbench_segments seg ON seg.id = s.segment_id
+             WHERE seg.material_id = ?1
+             ORDER BY s.idx ASC",
+        )?;
+        let mut items = Vec::new();
+        for row in stmt.query_map(params![material_id], map_script)? {
+            items.push(row??);
+        }
+        Ok(items)
+    }
+
+    pub fn get_script(&self, script_id: &str) -> AppResult<ScriptLine> {
+        let conn = self.db.lock()?;
+        conn.query_row(
+            "SELECT id, segment_id, idx, text, time_range, char_count, target_sec, originality_score, de_ai_flags_json, created_at, updated_at
+             FROM scripts WHERE id = ?1",
+            params![script_id],
+            map_script,
+        )
+        .optional()?
+        .transpose()?
+        .ok_or_else(|| AppError::not_found("script", script_id))
+    }
+
+    pub fn update_script(&self, script_id: &str, text: &str) -> AppResult<ScriptLine> {
+        let _ = self.get_script(script_id)?;
+        let char_count = count_script_chars(text);
+        let de_ai_flags = detect_de_ai_flags(text);
+        let de_ai_flags_json = serde_json::to_string(&de_ai_flags)?;
+        let now = now_iso8601();
+
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE scripts
+             SET text = ?1, char_count = ?2, de_ai_flags_json = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![text, char_count, de_ai_flags_json, now, script_id],
+        )?;
+        drop(conn);
+
+        self.get_script(script_id)
+    }
+
+    /// Updates the script attached to `segment_id`, or creates a new script row if missing
+    /// (e.g. for a newly split segment).
+    pub fn upsert_script_for_segment(&self, segment_id: &str, text: &str) -> AppResult<ScriptLine> {
+        let seg = self.get_workbench_segment(segment_id)?;
+        let existing_id: Option<String> = {
+            let conn = self.db.lock()?;
+            conn.query_row(
+                "SELECT id FROM scripts WHERE segment_id = ?1 ORDER BY idx ASC LIMIT 1",
+                params![segment_id],
+                |row| row.get(0),
+            )
+            .optional()?
+        };
+
+        if let Some(script_id) = existing_id {
+            return self.update_script(&script_id, text);
+        }
+
+        let id = format!("ws-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let char_count = count_script_chars(text);
+        let de_ai_flags = detect_de_ai_flags(text);
+        let de_ai_flags_json = serde_json::to_string(&de_ai_flags)?;
+        let target_sec = (seg.src_out_sec - seg.src_in_sec).max(0.0);
+        let time_range = format!(
+            "{} - {}",
+            format_mmss(seg.src_in_sec),
+            format_mmss(seg.src_out_sec)
+        );
+        let now = now_iso8601();
+
+        let conn = self.db.lock()?;
+        conn.execute(
+            "INSERT INTO scripts
+             (id, segment_id, idx, text, time_range, char_count, target_sec, originality_score, de_ai_flags_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 94, ?8, ?9, ?10)",
+            params![
+                id,
+                segment_id,
+                seg.timeline_order,
+                text,
+                time_range,
+                char_count,
+                target_sec,
+                de_ai_flags_json,
+                now,
+                now
+            ],
+        )?;
+        drop(conn);
+
+        self.get_script(&id)
+    }
+
+    // -----------------------------------------------------------------------
+    // Voice Presets (pre-built real-human open-source presets; NO voice cloning)
+    // -----------------------------------------------------------------------
+
+    pub fn list_voice_presets(&self) -> AppResult<Vec<VoicePreset>> {
+        let conn = self.db.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, gender_label, style_tag, description, sample_text, source_model, is_builtin, params_json, created_at
+             FROM voice_presets
+             ORDER BY is_builtin DESC, created_at ASC, id ASC",
+        )?;
+        let mut items = Vec::new();
+        for row in stmt.query_map([], map_voice_preset)? {
+            items.push(row??);
+        }
+        Ok(items)
+    }
+
+    // -----------------------------------------------------------------------
+    // Settings
+    // -----------------------------------------------------------------------
+
+    pub fn get_settings(&self) -> AppResult<AppSettings> {
+        let conn = self.db.lock()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                params![APP_SETTINGS_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        match raw {
+            Some(json) => Ok(serde_json::from_str(&json)?),
+            None => Ok(AppSettings::default()),
+        }
+    }
+
+    pub fn update_settings(&self, settings: AppSettings) -> AppResult<AppSettings> {
+        if settings.local_inference_url.trim().is_empty() {
+            return Err(AppError::validation(
+                "localInferenceUrl cannot be empty",
+            ));
+        }
+        if settings.local_service_port == 0 {
+            return Err(AppError::validation(
+                "localServicePort must be between 1 and 65535",
+            ));
+        }
+        if settings.max_heavy_concurrency == 0 {
+            return Err(AppError::validation(
+                "maxHeavyConcurrency must be at least 1",
+            ));
+        }
+        if settings.episode_budget_limit < 0.0 || settings.monthly_budget_limit < 0.0 {
+            return Err(AppError::validation("Budget limits cannot be negative"));
+        }
+
+        let json = serde_json::to_string(&settings)?;
+        let now = now_iso8601();
+        let conn = self.db.lock()?;
+        conn.execute(
+            "INSERT INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            params![APP_SETTINGS_KEY, json, now],
+        )?;
+        Ok(settings)
+    }
+
+    // -----------------------------------------------------------------------
+    // Tasks
+    // -----------------------------------------------------------------------
+
+    pub fn list_tasks(
+        &self,
+        project_id: Option<&str>,
+        status: Option<TaskStatus>,
+    ) -> AppResult<Vec<TaskRecord>> {
+        let conn = self.db.lock()?;
+        let mut items = Vec::new();
+        match (project_id, status) {
+            (Some(pid), Some(st)) => {
+                let sql = format!(
+                    "SELECT {TASK_SELECT_COLS} FROM tasks WHERE project_id = ?1 AND status = ?2 ORDER BY priority DESC, queue_seq ASC, created_at DESC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                for row in stmt.query_map(params![pid, st.as_str()], map_task)? {
+                    items.push(row??);
+                }
+            }
+            (Some(pid), None) => {
+                let sql = format!(
+                    "SELECT {TASK_SELECT_COLS} FROM tasks WHERE project_id = ?1 ORDER BY created_at DESC, queue_seq DESC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                for row in stmt.query_map(params![pid], map_task)? {
+                    items.push(row??);
+                }
+            }
+            (None, Some(st)) => {
+                let sql = format!(
+                    "SELECT {TASK_SELECT_COLS} FROM tasks WHERE status = ?1 ORDER BY priority DESC, queue_seq ASC, created_at DESC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                for row in stmt.query_map(params![st.as_str()], map_task)? {
+                    items.push(row??);
+                }
+            }
+            (None, None) => {
+                let sql = format!(
+                    "SELECT {TASK_SELECT_COLS} FROM tasks ORDER BY created_at DESC, queue_seq DESC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                for row in stmt.query_map([], map_task)? {
+                    items.push(row??);
+                }
+            }
+        }
+        Ok(items)
+    }
+
+    pub fn get_task(&self, task_id: &str) -> AppResult<TaskRecord> {
+        let conn = self.db.lock()?;
+        let sql = format!("SELECT {TASK_SELECT_COLS} FROM tasks WHERE id = ?1");
+        conn.query_row(&sql, params![task_id], map_task)
+            .optional()?
+            .transpose()?
+            .ok_or_else(|| AppError::not_found("task", task_id))
+    }
+
+    pub fn create_task(&self, input: CreateTaskInput) -> AppResult<TaskRecord> {
+        self.create_task_with_queue_limit(input, None)
+    }
+
+    /// Creates a queued task inside an IMMEDIATE transaction, enforcing optional queue cap
+    /// and atomically reserving estimated budget (returning `BUDGET_BLOCKED` when over cap).
+    pub fn create_task_with_queue_limit(
+        &self,
+        input: CreateTaskInput,
+        queue_limit: Option<usize>,
+    ) -> AppResult<TaskRecord> {
+        let estimated_cost = input.estimated_cost.unwrap_or(0.0);
+        if !estimated_cost.is_finite() || estimated_cost < 0.0 {
+            return Err(AppError::validation(
+                "estimatedCost must be a non-negative finite number",
+            ));
+        }
+        let priority = input.priority.unwrap_or(50);
+        let id = format!("task-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let stage = input.stage.unwrap_or_else(|| input.kind.as_str().to_string());
+        let payload = input.payload.unwrap_or_else(|| serde_json::json!({}));
+        let payload_json = serde_json::to_string(&payload)?;
+        let now = now_iso8601();
+
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // Verify project exists and fetch current budget state inside the same transaction.
+        let (budget_used, project_limit): (f64, f64) = tx
+            .query_row(
+                "SELECT budget_used, budget_limit FROM projects WHERE id = ?1",
+                params![input.project_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| AppError::not_found("project", &input.project_id))?;
+
+        if let Some(limit) = queue_limit {
+            let queued_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE status = 'queued'",
+                [],
+                |row| row.get(0),
+            )?;
+            if queued_count as usize >= limit {
+                return Err(AppError::conflict(format!(
+                    "Task queue limit reached ({queued_count}/{limit})"
+                ))
+                .with_details(serde_json::json!({
+                    "queuedCount": queued_count,
+                    "queueLimit": limit,
+                })));
+            }
+        }
+
+        let budget_state = if estimated_cost > 0.0 {
+            let effective_limit = resolve_effective_budget_limit_in_tx(&tx, project_limit);
+            let reserved_total: f64 = tx.query_row(
+                "SELECT COALESCE(SUM(reserved_budget), 0.0)
+                 FROM tasks
+                 WHERE project_id = ?1
+                   AND budget_state = 'reserved'
+                   AND status IN ('queued', 'running', 'paused')",
+                params![input.project_id],
+                |row| row.get(0),
+            )?;
+            let available = (effective_limit - (budget_used + reserved_total)).max(0.0);
+            if budget_used + reserved_total + estimated_cost > effective_limit + 1e-9 {
+                return Err(AppError::budget_blocked(format!(
+                    "Budget exceeded: requested ${estimated_cost:.2}, available ${available:.2} (limit ${effective_limit:.2})"
+                ))
+                .with_details(serde_json::json!({
+                    "projectId": input.project_id,
+                    "budgetLimit": effective_limit,
+                    "budgetUsed": budget_used,
+                    "budgetReserved": reserved_total,
+                    "budgetAvailable": available,
+                    "requestedCost": estimated_cost,
+                })));
+            }
+            TaskBudgetState::Reserved
+        } else {
+            TaskBudgetState::None
+        };
+
+        let next_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(queue_seq), 0) + 1 FROM tasks",
+            [],
+            |row| row.get(0),
+        )?;
+
+        tx.execute(
+            "INSERT INTO tasks
+             (id, project_id, material_id, kind, status, stage, progress, model_used, error_code, error_message, attempt, idempotency_key, started_at, finished_at, payload_json, created_at, updated_at, priority, queue_seq, reserved_budget, actual_cost, budget_state, interrupted, checkpoint_json)
+             VALUES (?1, ?2, ?3, ?4, 'queued', ?5, 0, ?6, NULL, NULL, 1, ?7, NULL, NULL, ?8, ?9, ?10, ?11, ?12, ?13, 0.0, ?14, 0, '{}')",
+            params![
+                id,
+                input.project_id,
+                input.material_id,
+                input.kind.as_str(),
+                stage,
+                input.model_used,
+                input.idempotency_key,
+                payload_json,
+                now,
+                now,
+                priority,
+                next_seq,
+                estimated_cost,
+                budget_state.as_str(),
+            ],
+        )?;
+        tx.commit()?;
+        drop(conn);
+
+        self.get_task(&id)
+    }
+
+    pub fn transition_task_status(
+        &self,
+        task_id: &str,
+        next_status: TaskStatus,
+        progress: Option<i32>,
+        error_code: Option<String>,
+        error_message: Option<String>,
+    ) -> AppResult<TaskRecord> {
+        self.transition_task_status_with_cost(
+            task_id,
+            next_status,
+            None,
+            progress,
+            error_code,
+            error_message,
+            None,
+        )
+    }
+
+    pub fn transition_task_status_with_stage(
+        &self,
+        task_id: &str,
+        next_status: TaskStatus,
+        stage: Option<&str>,
+        progress: Option<i32>,
+        error_code: Option<String>,
+        error_message: Option<String>,
+    ) -> AppResult<TaskRecord> {
+        self.transition_task_status_with_cost(
+            task_id,
+            next_status,
+            stage,
+            progress,
+            error_code,
+            error_message,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_task_status_with_cost(
+        &self,
+        task_id: &str,
+        next_status: TaskStatus,
+        stage: Option<&str>,
+        progress: Option<i32>,
+        error_code: Option<String>,
+        error_message: Option<String>,
+        actual_cost_override: Option<f64>,
+    ) -> AppResult<TaskRecord> {
+        let existing = self.get_task(task_id)?;
+        validate_task_transition(existing.status, next_status)?;
+
+        let new_progress = progress.unwrap_or(match next_status {
+            TaskStatus::Completed => 100,
+            _ => existing.progress,
+        });
+        if !(0..=100).contains(&new_progress) {
+            return Err(AppError::validation("Task progress must be 0..=100"));
+        }
+
+        let new_stage = stage
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| existing.stage.clone());
+        let now = now_iso8601();
+        let started_at = if next_status == TaskStatus::Running && existing.started_at.is_none() {
+            Some(now.clone())
+        } else {
+            existing.started_at
+        };
+        let finished_at = if matches!(
+            next_status,
+            TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
+        ) {
+            Some(now.clone())
+        } else {
+            existing.finished_at
+        };
+
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE tasks
+             SET status = ?1, stage = ?2, progress = ?3, error_code = ?4, error_message = ?5, started_at = ?6, finished_at = ?7, updated_at = ?8
+             WHERE id = ?9",
+            params![
+                next_status.as_str(),
+                new_stage,
+                new_progress,
+                error_code.or(existing.error_code),
+                error_message.or(existing.error_message),
+                started_at,
+                finished_at,
+                now,
+                task_id
+            ],
+        )?;
+        if next_status == TaskStatus::Paused {
+            let ckpt = serde_json::json!({
+                "pausedAt": now,
+                "stage": new_stage,
+                "progress": new_progress,
+            });
+            tx.execute(
+                "UPDATE tasks SET checkpoint_json = ?1 WHERE id = ?2",
+                params![serde_json::to_string(&ckpt)?, task_id],
+            )?;
+        }
+        settle_or_release_budget_in_tx(&tx, task_id, next_status, actual_cost_override, &now)?;
+        tx.commit()?;
+        drop(conn);
+
+        self.get_task(task_id)
+    }
+
+    /// Updates a task's status, stage, progress, model_used, and merged payload (invoked via Python callback).
+    pub fn update_task_progress(
+        &self,
+        task_id: &str,
+        next_status: TaskStatus,
+        stage: Option<&str>,
+        progress: Option<i32>,
+        model_used: Option<&str>,
+        extra_payload: Option<serde_json::Value>,
+    ) -> AppResult<TaskRecord> {
+        self.update_task_progress_with_cost(
+            task_id,
+            next_status,
+            stage,
+            progress,
+            model_used,
+            extra_payload,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_task_progress_with_cost(
+        &self,
+        task_id: &str,
+        next_status: TaskStatus,
+        stage: Option<&str>,
+        progress: Option<i32>,
+        model_used: Option<&str>,
+        extra_payload: Option<serde_json::Value>,
+        actual_cost_override: Option<f64>,
+    ) -> AppResult<TaskRecord> {
+        let existing = self.get_task(task_id)?;
+        validate_task_transition(existing.status, next_status)?;
+
+        let new_progress = progress.unwrap_or(match next_status {
+            TaskStatus::Completed => 100,
+            _ => existing.progress,
+        });
+        if !(0..=100).contains(&new_progress) {
+            return Err(AppError::validation("Task progress must be 0..=100"));
+        }
+
+        let new_stage = stage
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| existing.stage.clone());
+        let new_model = model_used
+            .map(|s| s.to_string())
+            .or(existing.model_used.clone());
+        let merged_payload = match extra_payload {
+            Some(extra) => merge_json_objects(existing.payload, extra),
+            None => existing.payload,
+        };
+        let payload_json = serde_json::to_string(&merged_payload)?;
+        let now = now_iso8601();
+        let started_at = if next_status == TaskStatus::Running && existing.started_at.is_none() {
+            Some(now.clone())
+        } else {
+            existing.started_at
+        };
+        let finished_at = if matches!(
+            next_status,
+            TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
+        ) {
+            Some(now.clone())
+        } else {
+            existing.finished_at
+        };
+
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE tasks
+             SET status = ?1, stage = ?2, progress = ?3, model_used = ?4, started_at = ?5, finished_at = ?6, payload_json = ?7, updated_at = ?8
+             WHERE id = ?9",
+            params![
+                next_status.as_str(),
+                new_stage,
+                new_progress,
+                new_model,
+                started_at,
+                finished_at,
+                payload_json,
+                now,
+                task_id
+            ],
+        )?;
+        settle_or_release_budget_in_tx(&tx, task_id, next_status, actual_cost_override, &now)?;
+        tx.commit()?;
+        drop(conn);
+
+        self.get_task(task_id)
+    }
+
+    pub fn pause_task(&self, task_id: &str) -> AppResult<TaskRecord> {
+        self.transition_task_status(task_id, TaskStatus::Paused, None, None, None)
+    }
+
+    pub fn resume_task(&self, task_id: &str) -> AppResult<TaskRecord> {
+        self.transition_task_status(task_id, TaskStatus::Running, None, None, None)
+    }
+
+    pub fn cancel_task(&self, task_id: &str) -> AppResult<TaskRecord> {
+        self.transition_task_status(task_id, TaskStatus::Cancelled, None, None, None)
+    }
+
+    /// Retrying a failed/cancelled task creates a fresh `queued` attempt record and keeps the old record intact (docs/14).
+    /// If the previous task had a reserved budget amount, it is re-checked and reserved atomically.
+    pub fn retry_task(&self, task_id: &str) -> AppResult<TaskRecord> {
+        let prev = self.get_task(task_id)?;
+        validate_task_retryable(prev.status)?;
+
+        let new_id = format!("task-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let next_attempt = prev.attempt + 1;
+        let mut payload = prev.payload.clone();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "retriedFromTaskId".to_string(),
+                serde_json::Value::String(prev.id.clone()),
+            );
+        }
+        let payload_json = serde_json::to_string(&payload)?;
+        let now = now_iso8601();
+
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let budget_state = if prev.reserved_budget > 0.0 {
+            let (budget_used, project_limit): (f64, f64) = tx.query_row(
+                "SELECT budget_used, budget_limit FROM projects WHERE id = ?1",
+                params![prev.project_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let effective_limit = resolve_effective_budget_limit_in_tx(&tx, project_limit);
+            let reserved_total: f64 = tx.query_row(
+                "SELECT COALESCE(SUM(reserved_budget), 0.0)
+                 FROM tasks
+                 WHERE project_id = ?1
+                   AND budget_state = 'reserved'
+                   AND status IN ('queued', 'running', 'paused')",
+                params![prev.project_id],
+                |row| row.get(0),
+            )?;
+            let available = (effective_limit - (budget_used + reserved_total)).max(0.0);
+            if budget_used + reserved_total + prev.reserved_budget > effective_limit + 1e-9 {
+                return Err(AppError::budget_blocked(format!(
+                    "Cannot retry task: budget exceeded (requested ${:.2}, available ${available:.2})",
+                    prev.reserved_budget
+                )));
+            }
+            TaskBudgetState::Reserved
+        } else {
+            TaskBudgetState::None
+        };
+
+        let next_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(queue_seq), 0) + 1 FROM tasks",
+            [],
+            |row| row.get(0),
+        )?;
+
+        tx.execute(
+            "INSERT INTO tasks
+             (id, project_id, material_id, kind, status, stage, progress, model_used, error_code, error_message, attempt, idempotency_key, started_at, finished_at, payload_json, created_at, updated_at, priority, queue_seq, reserved_budget, actual_cost, budget_state, interrupted, checkpoint_json)
+             VALUES (?1, ?2, ?3, ?4, 'queued', ?5, 0, ?6, NULL, NULL, ?7, ?8, NULL, NULL, ?9, ?10, ?11, ?12, ?13, ?14, 0.0, ?15, 0, '{}')",
+            params![
+                new_id,
+                prev.project_id,
+                prev.material_id,
+                prev.kind.as_str(),
+                prev.stage,
+                prev.model_used,
+                next_attempt,
+                prev.idempotency_key,
+                payload_json,
+                now,
+                now,
+                prev.priority,
+                next_seq,
+                prev.reserved_budget,
+                budget_state.as_str(),
+            ],
+        )?;
+        tx.commit()?;
+        drop(conn);
+
+        self.get_task(&new_id)
+    }
+
+    /// Dispatches the highest-priority oldest `queued` task if active `running` count < `max_concurrency`.
+    /// Uses an IMMEDIATE transaction so concurrent dispatch calls cannot exceed the slot limit.
+    pub fn dispatch_next_queued_task(&self, max_concurrency: usize) -> AppResult<Option<TaskRecord>> {
+        let slots = max_concurrency.max(1);
+        let now = now_iso8601();
+
+        let chosen_id: Option<String> = {
+            let mut conn = self.db.lock()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+            let running_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE status = 'running'",
+                [],
+                |row| row.get(0),
+            )?;
+            if running_count as usize >= slots {
+                return Ok(None);
+            }
+
+            let next_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM tasks WHERE status = 'queued' ORDER BY priority DESC, queue_seq ASC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            if let Some(ref tid) = next_id {
+                tx.execute(
+                    "UPDATE tasks
+                     SET status = 'running',
+                         started_at = COALESCE(started_at, ?1),
+                         updated_at = ?1
+                     WHERE id = ?2",
+                    params![now, tid],
+                )?;
+            }
+            tx.commit()?;
+            next_id
+        };
+
+        match chosen_id {
+            Some(tid) => Ok(Some(self.get_task(&tid)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Recovers tasks left in `running` state across an unexpected app restart:
+    /// marks `interrupted = 1`, records checkpoint metadata, and returns them to `queued`
+    /// while preserving their budget reservations. Also reconciles any terminal tasks
+    /// that still carry a `reserved` budget state.
+    pub fn recover_interrupted_tasks(&self) -> AppResult<StartupRecoveryReport> {
+        let now = now_iso8601();
+        let mut recovered_task_ids = Vec::new();
+        let mut reconciled_budget_task_ids = Vec::new();
+
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let running_rows: Vec<(String, String, i32)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, stage, progress FROM tasks WHERE status = 'running' ORDER BY queue_seq ASC",
+            )?;
+            let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            let mut rows = Vec::new();
+            for r in mapped {
+                rows.push(r?);
+            }
+            rows
+        };
+
+        for (tid, stage, progress) in running_rows {
+            let ckpt = serde_json::json!({
+                "recoveredAt": now,
+                "reason": "app_restart",
+                "previousStage": stage,
+                "previousProgress": progress,
+            });
+            tx.execute(
+                "UPDATE tasks
+                 SET status = 'queued',
+                     interrupted = 1,
+                     error_code = 'INTERRUPTED',
+                     error_message = '应用重启，已标记中断并从检查点重新入队',
+                     checkpoint_json = ?1,
+                     updated_at = ?2
+                 WHERE id = ?3",
+                params![serde_json::to_string(&ckpt)?, now, tid],
+            )?;
+            recovered_task_ids.push(tid);
+        }
+
+        // Reconcile orphaned budget reservations on already-terminal tasks.
+        let orphaned_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, status FROM tasks
+                 WHERE budget_state = 'reserved'
+                   AND status IN ('completed', 'failed', 'cancelled')",
+            )?;
+            let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let mut rows = Vec::new();
+            for r in mapped {
+                rows.push(r?);
+            }
+            rows
+        };
+
+        for (tid, status_str) in orphaned_rows {
+            if let Ok(st) = TaskStatus::from_str(&status_str) {
+                if settle_or_release_budget_in_tx(&tx, &tid, st, None, &now)? {
+                    reconciled_budget_task_ids.push(tid);
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(StartupRecoveryReport {
+            recovered_task_ids,
+            reconciled_budget_task_ids,
+        })
+    }
+
+    /// Idempotently settles a task's reserved budget (used on completion). Returns `true` if state changed.
+    pub fn settle_task_budget(
+        &self,
+        task_id: &str,
+        actual_cost_override: Option<f64>,
+    ) -> AppResult<bool> {
+        let now = now_iso8601();
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = settle_or_release_budget_in_tx(
+            &tx,
+            task_id,
+            TaskStatus::Completed,
+            actual_cost_override,
+            &now,
+        )?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Idempotently releases a task's reserved budget (used on failure/cancellation). Returns `true` if state changed.
+    pub fn release_task_budget(
+        &self,
+        task_id: &str,
+        incurred_cost_override: Option<f64>,
+    ) -> AppResult<bool> {
+        let now = now_iso8601();
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = settle_or_release_budget_in_tx(
+            &tx,
+            task_id,
+            TaskStatus::Cancelled,
+            incurred_cost_override,
+            &now,
+        )?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Returns the authoritative budget snapshot for `project_id` (used, reserved, available, limits).
+    pub fn get_budget_state(&self, project_id: &str) -> AppResult<BudgetState> {
+        let proj = self.get_project(project_id)?;
+        let settings = self.get_settings().unwrap_or_default();
+        let conn = self.db.lock()?;
+        let (reserved, active_count): (f64, i64) = conn.query_row(
+            "SELECT COALESCE(SUM(reserved_budget), 0.0), COUNT(*)
+             FROM tasks
+             WHERE project_id = ?1
+               AND budget_state = 'reserved'
+               AND status IN ('queued', 'running', 'paused')",
+            params![project_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let effective_limit = if settings.episode_budget_limit > 0.0 {
+            proj.budget_limit.min(settings.episode_budget_limit)
+        } else {
+            proj.budget_limit
+        };
+        let available = (effective_limit - (proj.budget_used + reserved)).max(0.0);
+        Ok(BudgetState {
+            project_id: proj.id,
+            budget_limit: effective_limit,
+            budget_used: proj.budget_used,
+            budget_reserved: reserved,
+            budget_available: available,
+            episode_budget_limit: settings.episode_budget_limit,
+            monthly_budget_limit: settings.monthly_budget_limit,
+            cloud_api_enabled: settings.cloud_api_enabled,
+            active_reserved_task_count: active_count as usize,
+        })
+    }
+
+    /// Returns the current single-slot scheduler queue summary.
+    pub fn get_queue_state(
+        &self,
+        max_concurrency: usize,
+        queue_limit: usize,
+    ) -> AppResult<QueueState> {
+        let conn = self.db.lock()?;
+        let running_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE status = 'running'",
+            [],
+            |row| row.get(0),
+        )?;
+        let queued_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE status = 'queued'",
+            [],
+            |row| row.get(0),
+        )?;
+        let paused_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE status = 'paused'",
+            [],
+            |row| row.get(0),
+        )?;
+        let running_task_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM tasks WHERE status = 'running' ORDER BY priority DESC, queue_seq ASC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(QueueState {
+            max_concurrency: max_concurrency.max(1),
+            queue_limit,
+            running_count: running_count as usize,
+            queued_count: queued_count as usize,
+            paused_count: paused_count as usize,
+            running_task_id,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Exports (Records & Python Sidecar Result Callback)
+    // -----------------------------------------------------------------------
+
+    pub fn list_exports(&self, project_id: Option<&str>) -> AppResult<Vec<ExportRecord>> {
+        let conn = self.db.lock()?;
+        let mut items = Vec::new();
+        if let Some(pid) = project_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_id, material_id, format, package_path, status, title, tags_json, cover_path, ai_disclosure, ai_disclosure_text, publish_status, metadata_json, created_at
+                 FROM exports WHERE project_id = ?1 ORDER BY created_at DESC",
+            )?;
+            for row in stmt.query_map(params![pid], map_export)? {
+                items.push(row??);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_id, material_id, format, package_path, status, title, tags_json, cover_path, ai_disclosure, ai_disclosure_text, publish_status, metadata_json, created_at
+                 FROM exports ORDER BY created_at DESC",
+            )?;
+            for row in stmt.query_map([], map_export)? {
+                items.push(row??);
+            }
+        }
+        Ok(items)
+    }
+
+    pub fn get_export(&self, export_id: &str) -> AppResult<ExportRecord> {
+        let conn = self.db.lock()?;
+        conn.query_row(
+            "SELECT id, project_id, material_id, format, package_path, status, title, tags_json, cover_path, ai_disclosure, ai_disclosure_text, publish_status, metadata_json, created_at
+             FROM exports WHERE id = ?1",
+            params![export_id],
+            map_export,
+        )
+        .optional()?
+        .transpose()?
+        .ok_or_else(|| AppError::not_found("export", export_id))
+    }
+
+    /// Updates publish/cover metadata (title, tags, cover_path, AI disclosure, publish_status) on an export record.
+    pub fn update_export_metadata(
+        &self,
+        input: UpdateExportMetadataInput,
+    ) -> AppResult<ExportRecord> {
+        let existing = self.get_export(&input.export_id)?;
+        let title = input.title.unwrap_or(existing.title);
+        let tags = input.tags.unwrap_or(existing.tags);
+        let tags_json = serde_json::to_string(&tags)?;
+        let cover_path = input.cover_path.unwrap_or(existing.cover_path);
+        let ai_disclosure = input.ai_disclosure.unwrap_or(existing.ai_disclosure);
+        let ai_disclosure_text = input
+            .ai_disclosure_text
+            .unwrap_or(existing.ai_disclosure_text);
+        let publish_status = input.publish_status.unwrap_or(existing.publish_status);
+        let merged_meta = merge_json_objects(
+            existing.metadata,
+            serde_json::json!({
+                "title": title,
+                "tags": tags,
+                "coverPath": cover_path,
+                "aiDisclosure": ai_disclosure,
+                "aiDisclosureText": ai_disclosure_text,
+                "publishStatus": publish_status.as_str(),
+            }),
+        );
+        let meta_json = serde_json::to_string(&merged_meta)?;
+
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE exports
+             SET title = ?1, tags_json = ?2, cover_path = ?3, ai_disclosure = ?4, ai_disclosure_text = ?5, publish_status = ?6, metadata_json = ?7
+             WHERE id = ?8",
+            params![
+                title,
+                tags_json,
+                cover_path,
+                if ai_disclosure { 1_i32 } else { 0_i32 },
+                ai_disclosure_text,
+                publish_status.as_str(),
+                meta_json,
+                input.export_id
+            ],
+        )?;
+        drop(conn);
+
+        self.get_export(&input.export_id)
+    }
+
+    /// Updates an export record with rendered artifact paths & metadata reported by Python sidecar.
+    pub fn apply_export_result(
+        &self,
+        export_id: &str,
+        cb: ExportResultCallback,
+    ) -> AppResult<ExportRecord> {
+        let existing = self.get_export(export_id)?;
+        let status = cb.status.trim();
+        if status.is_empty() {
+            return Err(AppError::validation("Export status cannot be empty"));
+        }
+        let package_path = cb.package_path.unwrap_or(existing.package_path);
+        let merged_meta = match cb.metadata {
+            Some(new_meta) => merge_json_objects(existing.metadata, new_meta),
+            None => existing.metadata,
+        };
+        let meta_json = serde_json::to_string(&merged_meta)?;
+
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE exports SET status = ?1, package_path = ?2, metadata_json = ?3 WHERE id = ?4",
+            params![status, package_path, meta_json, export_id],
+        )?;
+        drop(conn);
+
+        self.get_export(export_id)
+    }
+
+    pub fn create_export_placeholder(
+        &self,
+        project_id: &str,
+        material_id: &str,
+        output_dir: Option<&str>,
+    ) -> AppResult<ExportPlaceholderResult> {
+        self.create_export_placeholder_with_meta(project_id, material_id, output_dir, None)
+    }
+
+    pub fn create_export_placeholder_with_meta(
+        &self,
+        project_id: &str,
+        material_id: &str,
+        output_dir: Option<&str>,
+        publish_meta: Option<PublishMetadataInput>,
+    ) -> AppResult<ExportPlaceholderResult> {
+        let project = self.get_project(project_id)?;
+        let material = self.get_material(material_id)?;
+        if material.project_id != project.id {
+            return Err(AppError::validation(
+                "Material does not belong to the specified project",
+            ));
+        }
+
+        let settings = self.get_settings()?;
+        if settings.rights_gate_enabled
+            && matches!(
+                material.rights_status,
+                RightsStatus::Unknown | RightsStatus::Restricted
+            )
+        {
+            return Err(AppError::rights_blocked(format!(
+                "Export blocked by rights gate: material '{}' has rights status '{}'",
+                material.title,
+                material.rights_status.as_str()
+            )));
+        }
+
+        let summary = self.get_workbench_summary(material_id)?;
+        let base_dir = output_dir
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| settings.output_dir.clone());
+        let safe_project = sanitize_filename(&project.name);
+        let safe_material = sanitize_filename(&material.title);
+        let package_dir = format!("{}/{}-{}", base_dir.trim_end_matches('/'), safe_project, safe_material);
+        let planned_files = vec![
+            format!("{package_dir}/video.mp4"),
+            format!("{package_dir}/zh-Hans.srt"),
+            format!("{package_dir}/meta.json"),
+        ];
+
+        let pm = publish_meta.unwrap_or(PublishMetadataInput {
+            title: None,
+            tags: None,
+            cover_path: None,
+            ai_disclosure: None,
+            ai_disclosure_text: None,
+            publish_status: None,
+        });
+        let title = pm
+            .title
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| material.title.clone());
+        let tags = pm.tags.unwrap_or_default();
+        let tags_json = serde_json::to_string(&tags)?;
+        let cover_path = pm.cover_path.unwrap_or_else(|| material.thumbnail.clone());
+        let ai_disclosure = pm.ai_disclosure.unwrap_or(true);
+        let ai_disclosure_text = pm
+            .ai_disclosure_text
+            .unwrap_or_else(|| "本视频包含 AI 辅助生成的解说配音与文案".to_string());
+        let publish_status = pm.publish_status.unwrap_or(PublishStatus::Ready);
+
+        let id = format!("exp-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let now = now_iso8601();
+        let meta = serde_json::json!({
+            "isPlaceholder": true,
+            "originalDurationSec": summary.original_duration_sec,
+            "keptDurationSec": summary.kept_duration_sec,
+            "deletedDurationSec": summary.deleted_duration_sec,
+            "rightsStatus": material.rights_status.as_str(),
+            "plannedFiles": planned_files,
+            "title": title,
+            "tags": tags,
+            "coverPath": cover_path,
+            "aiDisclosure": ai_disclosure,
+            "aiDisclosureText": ai_disclosure_text,
+            "publishStatus": publish_status.as_str(),
+        });
+        let meta_json = serde_json::to_string(&meta)?;
+
+        let conn = self.db.lock()?;
+        conn.execute(
+            "INSERT INTO exports
+             (id, project_id, material_id, format, package_path, status, title, tags_json, cover_path, ai_disclosure, ai_disclosure_text, publish_status, metadata_json, created_at)
+             VALUES (?1, ?2, ?3, 'mp4+srt+meta', ?4, 'placeholder_queued', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                id,
+                project_id,
+                material_id,
+                package_dir,
+                title,
+                tags_json,
+                cover_path,
+                if ai_disclosure { 1_i32 } else { 0_i32 },
+                ai_disclosure_text,
+                publish_status.as_str(),
+                meta_json,
+                now
+            ],
+        )?;
+        drop(conn);
+
+        let export = ExportRecord {
+            id,
+            project_id: project_id.to_string(),
+            material_id: material_id.to_string(),
+            format: "mp4+srt+meta".to_string(),
+            package_path: package_dir,
+            status: "placeholder_queued".to_string(),
+            title,
+            tags,
+            cover_path,
+            ai_disclosure,
+            ai_disclosure_text,
+            publish_status,
+            metadata: meta,
+            created_at: now,
+        };
+
+        Ok(ExportPlaceholderResult {
+            export,
+            planned_files,
+            original_duration_sec: summary.original_duration_sec,
+            kept_duration_sec: summary.kept_duration_sec,
+            is_placeholder: true,
+            note: "当前为导出记录占位接口，实际 FFmpeg 渲染与封装由 Python sidecar 执行完成后回调写入。".to_string(),
+        })
+    }
+}
+
+fn merge_json_objects(
+    base: serde_json::Value,
+    patch: serde_json::Value,
+) -> serde_json::Value {
+    match (base, patch) {
+        (serde_json::Value::Object(mut base_map), serde_json::Value::Object(patch_map)) => {
+            for (k, v) in patch_map {
+                base_map.insert(k, v);
+            }
+            serde_json::Value::Object(base_map)
+        }
+        (_, other) => other,
+    }
+}
+
+fn sync_category_stats_conn(
+    conn: &rusqlite::Connection,
+    category_id: &str,
+    now: &str,
+    latest_hint: Option<&str>,
+) -> AppResult<()> {
+    let ep_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM episodes WHERE category_id = ?1",
+        params![category_id],
+        |row| row.get(0),
+    )?;
+    let pub_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM episodes WHERE category_id = ?1 AND status = 'published'",
+        params![category_id],
+        |row| row.get(0),
+    )?;
+    let latest: String = match latest_hint {
+        Some(h) => h.to_string(),
+        None => conn
+            .query_row(
+                "SELECT number_label FROM episodes WHERE category_id = ?1 ORDER BY episode_number DESC, created_at DESC LIMIT 1",
+                params![category_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "暂无".to_string()),
+    };
+    conn.execute(
+        "UPDATE categories
+         SET episode_count = ?1, published_count = ?2, latest_episode = ?3, updated_at = ?4
+         WHERE id = ?5",
+        params![ep_count, pub_count, latest, now, category_id],
+    )?;
+    Ok(())
+}
+
+fn map_export(row: &Row<'_>) -> rusqlite::Result<AppResult<ExportRecord>> {
+    let tags_str: String = row.get(7)?;
+    let ai_disclosure_int: i32 = row.get(9)?;
+    let publish_status_str: String = row.get(11)?;
+    let meta_str: String = row.get(12)?;
+    let tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
+    let publish_status = PublishStatus::from_str(&publish_status_str).unwrap_or(PublishStatus::Draft);
+    let metadata = serde_json::from_str(&meta_str).unwrap_or_else(|_| serde_json::json!({}));
+    Ok(Ok(ExportRecord {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        material_id: row.get(2)?,
+        format: row.get(3)?,
+        package_path: row.get(4)?,
+        status: row.get(5)?,
+        title: row.get(6)?,
+        tags,
+        cover_path: row.get(8)?,
+        ai_disclosure: ai_disclosure_int != 0,
+        ai_disclosure_text: row.get(10)?,
+        publish_status,
+        metadata,
+        created_at: row.get(13)?,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Helpers & Row mappers
+// ---------------------------------------------------------------------------
+
+pub fn intervals_overlap(a_in: f64, a_out: f64, b_in: f64, b_out: f64) -> bool {
+    const EPS: f64 = 1e-6;
+    a_in < b_out - EPS && b_in < a_out - EPS
+}
+
+pub fn build_workbench_summary(
+    material_id: &str,
+    material_duration_sec: f64,
+    segments: Vec<WorkbenchSegment>,
+) -> WorkbenchSummary {
+    let mut sum_all_segments = 0.0;
+    let mut kept_duration_sec = 0.0;
+    let mut ai_suggested_delete_count = 0usize;
+    let mut ai_suggested_saved_sec = 0.0;
+
+    for seg in &segments {
+        let active_dur = (seg.src_out_sec - seg.src_in_sec).max(0.0);
+        sum_all_segments += (seg.end_sec - seg.start_sec).max(active_dur);
+        if seg.is_kept && seg.status == SegmentStatus::Keep {
+            kept_duration_sec += active_dur;
+        }
+        if seg.ai_suggested_delete {
+            ai_suggested_delete_count += 1;
+            ai_suggested_saved_sec += seg.estimated_saved_sec;
+        }
+    }
+
+    let original_duration_sec = if material_duration_sec > 0.0 {
+        material_duration_sec
+    } else {
+        sum_all_segments
+    };
+    let deleted_duration_sec = (original_duration_sec - kept_duration_sec).max(0.0);
+
+    WorkbenchSummary {
+        material_id: material_id.to_string(),
+        segments,
+        original_duration_sec,
+        kept_duration_sec,
+        deleted_duration_sec,
+        ai_suggested_delete_count,
+        ai_suggested_saved_sec,
+    }
+}
+
+pub fn build_edit_summary(
+    material_id: &str,
+    material_duration_sec: f64,
+    segments: &[WorkbenchSegment],
+) -> EditSummary {
+    let mut sum_all = 0.0;
+    let mut edited_duration_sec = 0.0;
+    let mut kept_segment_count = 0usize;
+    let mut deleted_segment_count = 0usize;
+
+    for seg in segments {
+        let active_dur = (seg.src_out_sec - seg.src_in_sec).max(0.0);
+        sum_all += (seg.end_sec - seg.start_sec).max(active_dur);
+        if seg.is_kept && seg.status == SegmentStatus::Keep {
+            kept_segment_count += 1;
+            edited_duration_sec += active_dur;
+        } else {
+            deleted_segment_count += 1;
+        }
+    }
+
+    let original_duration_sec = if material_duration_sec > 0.0 {
+        material_duration_sec
+    } else {
+        sum_all
+    };
+    let deleted_duration_sec = (original_duration_sec - edited_duration_sec).max(0.0);
+    let compression_ratio = if original_duration_sec > 0.0 {
+        ((deleted_duration_sec / original_duration_sec) * 10_000.0).round() / 10_000.0
+    } else {
+        0.0
+    };
+    let retention_ratio = if original_duration_sec > 0.0 {
+        ((edited_duration_sec / original_duration_sec) * 10_000.0).round() / 10_000.0
+    } else {
+        0.0
+    };
+
+    EditSummary {
+        material_id: material_id.to_string(),
+        original_duration_sec,
+        edited_duration_sec,
+        deleted_duration_sec,
+        total_segment_count: segments.len(),
+        kept_segment_count,
+        deleted_segment_count,
+        compression_ratio,
+        retention_ratio,
+    }
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_whitespace() => '-',
+            other => other,
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "untitled".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn map_project(row: &Row<'_>) -> rusqlite::Result<Project> {
+    let is_fav: i32 = row.get(4)?;
+    Ok(Project {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        group_name: row.get(2)?,
+        avatar: row.get(3)?,
+        is_favorite: is_fav != 0,
+        budget_used: row.get(5)?,
+        budget_limit: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
+}
+
+fn map_category(row: &Row<'_>) -> rusqlite::Result<Category> {
+    Ok(Category {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        name: row.get(2)?,
+        subtitle: row.get(3)?,
+        cover: row.get(4)?,
+        style_version: row.get(5)?,
+        episode_count: row.get(6)?,
+        published_count: row.get(7)?,
+        latest_episode: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
+    })
+}
+
+fn map_episode(row: &Row<'_>) -> rusqlite::Result<AppResult<Episode>> {
+    let status_str: String = row.get(7)?;
+    let spark_str: String = row.get(12)?;
+    let tags_str: String = row.get(17)?;
+    let ai_disc_int: i32 = row.get(18)?;
+    let pub_status_str: String = row.get(20)?;
+
+    let status = match EpisodeStatus::from_str(&status_str) {
+        Ok(s) => s,
+        Err(e) => return Ok(Err(e)),
+    };
+    let publish_status =
+        PublishStatus::from_str(&pub_status_str).unwrap_or(PublishStatus::Draft);
+    let sparkline: Vec<i32> =
+        serde_json::from_str(&spark_str).unwrap_or_else(|_| vec![20, 22, 24, 24, 25, 26, 26]);
+    let publish_tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
+
+    Ok(Ok(Episode {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        category_id: row.get(2)?,
+        episode_number: row.get(3)?,
+        number_label: row.get(4)?,
+        title: row.get(5)?,
+        description: row.get(6)?,
+        status,
+        duration: row.get(8)?,
+        published_at: row.get(9)?,
+        metric_label: row.get(10)?,
+        metric_trend: row.get(11)?,
+        sparkline,
+        thumbnail: row.get(13)?,
+        material_id: row.get(14)?,
+        cover_path: row.get(15)?,
+        publish_title: row.get(16)?,
+        publish_tags,
+        ai_disclosure: ai_disc_int != 0,
+        ai_disclosure_text: row.get(19)?,
+        publish_status,
+        created_at: row.get(21)?,
+        updated_at: row.get(22)?,
+    }))
+}
+
+fn map_material(row: &Row<'_>) -> rusqlite::Result<AppResult<Material>> {
+    let status_str: String = row.get(8)?;
+    let rights_str: String = row.get(11)?;
+    let meta_str: String = row.get(14)?;
+
+    let status = match MaterialStatus::from_str(&status_str) {
+        Ok(s) => s,
+        Err(e) => return Ok(Err(e)),
+    };
+    let rights_status = match RightsStatus::from_str(&rights_str) {
+        Ok(r) => r,
+        Err(e) => return Ok(Err(e)),
+    };
+    let metadata = serde_json::from_str(&meta_str).unwrap_or_else(|_| serde_json::json!({}));
+
+    Ok(Ok(Material {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        category_id: row.get(2)?,
+        episode_id: row.get(3)?,
+        source_url: row.get(4)?,
+        title: row.get(5)?,
+        duration_sec: row.get(6)?,
+        thumbnail: row.get(7)?,
+        status,
+        progress: row.get(9)?,
+        error_message: row.get(10)?,
+        rights_status,
+        fingerprint: row.get(12)?,
+        file_path: row.get(13)?,
+        metadata,
+        created_at: row.get(15)?,
+        updated_at: row.get(16)?,
+    }))
+}
+
+fn map_segment(row: &Row<'_>) -> rusqlite::Result<AppResult<WorkbenchSegment>> {
+    let start_sec: f64 = row.get(7)?;
+    let end_sec: f64 = row.get(8)?;
+    let src_in_sec: f64 = row.get(9)?;
+    let src_out_sec: f64 = row.get(10)?;
+    let audio_src: String = row.get(12)?;
+    let reason_type_str: String = row.get(14)?;
+    let ai_suggested_delete: i32 = row.get(18)?;
+    let is_kept: i32 = row.get(19)?;
+    let status_str: String = row.get(20)?;
+
+    let reason_type = match ReasonType::from_str(&reason_type_str) {
+        Ok(r) => r,
+        Err(e) => return Ok(Err(e)),
+    };
+    let status = match SegmentStatus::from_str(&status_str) {
+        Ok(s) => s,
+        Err(e) => return Ok(Err(e)),
+    };
+
+    let active_in = src_in_sec;
+    let active_out = if src_out_sec > src_in_sec {
+        src_out_sec
+    } else {
+        end_sec
+    };
+
+    Ok(Ok(WorkbenchSegment {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        material_id: row.get(2)?,
+        idx: row.get(3)?,
+        timeline_order: row.get(4)?,
+        track: row.get(5)?,
+        title: row.get(6)?,
+        start_sec,
+        end_sec,
+        src_in_sec: active_in,
+        src_out_sec: active_out,
+        time_range: format!("{}-{}", format_mmss(active_in), format_mmss(active_out)),
+        duration_sec: (active_out - active_in).max(0.0),
+        thumbnail: row.get(11)?,
+        audio_src,
+        scene_summary: row.get(13)?,
+        reason_type,
+        reason: row.get(15)?,
+        confidence: row.get(16)?,
+        estimated_saved_sec: row.get(17)?,
+        ai_suggested_delete: ai_suggested_delete != 0,
+        is_kept: is_kept != 0 && status == SegmentStatus::Keep,
+        status,
+        created_at: row.get(21)?,
+        updated_at: row.get(22)?,
+    }))
+}
+
+fn map_script(row: &Row<'_>) -> rusqlite::Result<AppResult<ScriptLine>> {
+    let flags_str: String = row.get(8)?;
+    let de_ai_flags: Vec<String> = serde_json::from_str(&flags_str).unwrap_or_default();
+    Ok(Ok(ScriptLine {
+        id: row.get(0)?,
+        segment_id: row.get(1)?,
+        idx: row.get(2)?,
+        text: row.get(3)?,
+        time_range: row.get(4)?,
+        char_count: row.get(5)?,
+        target_sec: row.get(6)?,
+        originality_score: row.get(7)?,
+        de_ai_flags,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
+    }))
+}
+
+fn map_voice_preset(row: &Row<'_>) -> rusqlite::Result<AppResult<VoicePreset>> {
+    let is_builtin: i32 = row.get(7)?;
+    let params_str: String = row.get(8)?;
+    let params = serde_json::from_str(&params_str).unwrap_or_else(|_| serde_json::json!({}));
+    Ok(Ok(VoicePreset {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        gender_label: row.get(2)?,
+        style_tag: row.get(3)?,
+        description: row.get(4)?,
+        sample_text: row.get(5)?,
+        source_model: row.get(6)?,
+        is_builtin: is_builtin != 0,
+        params,
+        created_at: row.get(9)?,
+    }))
+}
+
+fn resolve_effective_budget_limit_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    project_limit: f64,
+) -> f64 {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            params![APP_SETTINGS_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let ep_limit = raw
+        .and_then(|s| serde_json::from_str::<AppSettings>(&s).ok())
+        .map(|st| st.episode_budget_limit)
+        .unwrap_or(0.0);
+    if ep_limit > 0.0 {
+        project_limit.min(ep_limit)
+    } else {
+        project_limit
+    }
+}
+
+fn settle_or_release_budget_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    task_id: &str,
+    next_status: TaskStatus,
+    actual_cost_override: Option<f64>,
+    now: &str,
+) -> AppResult<bool> {
+    if !matches!(
+        next_status,
+        TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
+    ) {
+        return Ok(false);
+    }
+
+    let (project_id, reserved_budget, budget_state_str): (String, f64, String) = tx.query_row(
+        "SELECT project_id, reserved_budget, budget_state FROM tasks WHERE id = ?1",
+        params![task_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+
+    if budget_state_str != TaskBudgetState::Reserved.as_str() {
+        return Ok(false);
+    }
+
+    match next_status {
+        TaskStatus::Completed => {
+            let settled = actual_cost_override.unwrap_or(reserved_budget).max(0.0);
+            if settled > 0.0 {
+                tx.execute(
+                    "UPDATE projects SET budget_used = ROUND(budget_used + ?1, 6), updated_at = ?2 WHERE id = ?3",
+                    params![settled, now, project_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE tasks SET actual_cost = ?1, budget_state = 'settled', updated_at = ?2 WHERE id = ?3",
+                params![settled, now, task_id],
+            )?;
+        }
+        TaskStatus::Failed | TaskStatus::Cancelled => {
+            let incurred = actual_cost_override.unwrap_or(0.0).max(0.0);
+            if incurred > 0.0 {
+                tx.execute(
+                    "UPDATE projects SET budget_used = ROUND(budget_used + ?1, 6), updated_at = ?2 WHERE id = ?3",
+                    params![incurred, now, project_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE tasks SET actual_cost = ?1, budget_state = 'released', updated_at = ?2 WHERE id = ?3",
+                params![incurred, now, task_id],
+            )?;
+        }
+        _ => return Ok(false),
+    }
+
+    Ok(true)
+}
+
+fn map_task(row: &Row<'_>) -> rusqlite::Result<AppResult<TaskRecord>> {
+    let kind_str: String = row.get(3)?;
+    let status_str: String = row.get(4)?;
+    let payload_str: String = row.get(14)?;
+    let budget_state_str: String = row.get(21)?;
+    let interrupted_int: i32 = row.get(22)?;
+    let checkpoint_str: String = row.get(23)?;
+
+    let kind = match TaskKind::from_str(&kind_str) {
+        Ok(k) => k,
+        Err(e) => return Ok(Err(e)),
+    };
+    let status = match TaskStatus::from_str(&status_str) {
+        Ok(s) => s,
+        Err(e) => return Ok(Err(e)),
+    };
+    let budget_state = match TaskBudgetState::from_str(&budget_state_str) {
+        Ok(b) => b,
+        Err(e) => return Ok(Err(e)),
+    };
+    let payload = serde_json::from_str(&payload_str).unwrap_or_else(|_| serde_json::json!({}));
+    let checkpoint = serde_json::from_str(&checkpoint_str).unwrap_or_else(|_| serde_json::json!({}));
+
+    Ok(Ok(TaskRecord {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        material_id: row.get(2)?,
+        kind,
+        status,
+        stage: row.get(5)?,
+        progress: row.get(6)?,
+        model_used: row.get(7)?,
+        error_code: row.get(8)?,
+        error_message: row.get(9)?,
+        attempt: row.get(10)?,
+        idempotency_key: row.get(11)?,
+        started_at: row.get(12)?,
+        finished_at: row.get(13)?,
+        payload,
+        priority: row.get(17)?,
+        queue_seq: row.get(18)?,
+        reserved_budget: row.get(19)?,
+        actual_cost: row.get(20)?,
+        budget_state,
+        interrupted: interrupted_int != 0,
+        checkpoint,
+        created_at: row.get(15)?,
+        updated_at: row.get(16)?,
+    }))
+}

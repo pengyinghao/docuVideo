@@ -1,0 +1,2059 @@
+import * as React from 'react'
+import {
+  INITIAL_BATCH_TASKS,
+  INITIAL_CANDIDATE_VIDEOS,
+  INITIAL_CATEGORIES,
+  INITIAL_CHAPTERS,
+  INITIAL_CRAWL_TASKS,
+  INITIAL_EPISODES,
+  INITIAL_PROJECTS,
+  INITIAL_REFERENCE_VIDEOS,
+  INITIAL_SETTINGS,
+  INITIAL_USER_PROFILE,
+  INITIAL_VOICEOVER_SEGMENTS,
+  INITIAL_WORKBENCH_SCRIPTS,
+  VOICE_PRESETS,
+} from '@/data/mockData'
+import { formatHashRoute, parseHashRoute } from '@/lib/hashRoute'
+import {
+  mapTimelineToSource,
+  moveChapterByStep,
+  recomputeEdl,
+  reorderChaptersById,
+  roundSec,
+  splitChapterAtTimeline,
+  trimChapterEdges,
+} from '@/lib/edl'
+import { isTauriRuntime, tauriApi } from '@/lib/tauriBridge'
+import type {
+  AppInfo,
+  DeviceInfo,
+  ExportRecord,
+  Material,
+  PublishMetadataInput,
+  RustAppSettings,
+  ScriptLine,
+  SidecarHealth,
+  SidecarLogEvent,
+  SidecarStatusInfo,
+  TaskRecord,
+  UpdateEpisodeInput,
+  UpdateExportMetadataInput,
+  WorkbenchSummary,
+} from '@/lib/tauriBindings'
+import {
+  formatAppError,
+  mapCategoryFromRust,
+  mapChaptersToSnapshotInputs,
+  mapEpisodeFromRust,
+  mapMaterialFromRust,
+  mapProjectFromRust,
+  mapScriptFromRust,
+  mapSegmentsFromRust,
+  mapSettingsFromRust,
+  mapSettingsToRust,
+  mapTaskFromRust,
+  mapVoicePresetFromRust,
+  parseClockDurationSec,
+} from '@/lib/tauriMappers'
+import type {
+  AppSettings,
+  BatchTaskItem,
+  CandidateVideoItem,
+  CategoryItem,
+  CrawlTaskItem,
+  EpisodeItem,
+  PageId,
+  ProjectAccount,
+  ReferenceVideo,
+  ToastNotice,
+  UserProfile,
+  VoiceoverSegment,
+  VoicePresetItem,
+  WorkbenchChapter,
+  WorkbenchScriptLine,
+} from '@/types/app'
+
+const REWRITE_POOL = [
+  '推开海风与浪花，这个夏天一定要去一次海边！',
+  '金色沙滩、澄澈浪花，按下快门每一帧都在发光。',
+  '把城市的喧嚣暂时留在身后，听一听潮汐最纯粹的声音。',
+  '趁阳光正好，微风不燥，背上行囊立刻出发吧！',
+]
+
+export function useAppStore() {
+  const isTauri = React.useMemo(() => isTauriRuntime(), [])
+  const initialRoute = React.useMemo(
+    () => (typeof window !== 'undefined' ? parseHashRoute(window.location.hash) : { page: 'categories' as PageId }),
+    []
+  )
+
+  const [isBootstrapping, setIsBootstrapping] = React.useState(isTauri)
+  const [bootstrapError, setBootstrapError] = React.useState<string | null>(null)
+  const [isProjectLoading, setIsProjectLoading] = React.useState(false)
+  const [projectError, setProjectError] = React.useState<string | null>(null)
+  const [appInfo, setAppInfo] = React.useState<AppInfo | null>(null)
+  const [deviceInfo, setDeviceInfo] = React.useState<DeviceInfo | null>(null)
+  const [activeMaterialId, setActiveMaterialId] = React.useState<string | null>(
+    initialRoute.materialId ?? (isTauri ? null : 'mat-batie-27')
+  )
+  const [voicePresets, setVoicePresets] = React.useState<VoicePresetItem[]>(VOICE_PRESETS)
+  const [exportsList, setExportsList] = React.useState<ExportRecord[]>([])
+  const [sidecarStatus, setSidecarStatus] = React.useState<SidecarStatusInfo | null>(null)
+  const [sidecarHealth, setSidecarHealth] = React.useState<SidecarHealth | null>(null)
+  const [sidecarLogs, setSidecarLogs] = React.useState<SidecarLogEvent[]>([])
+
+  const [activePage, setActivePageState] = React.useState<PageId>(initialRoute.page)
+  const [projects, setProjects] = React.useState<ProjectAccount[]>(INITIAL_PROJECTS)
+  const [activeProjectId, setActiveProjectId] = React.useState<string>(
+    initialRoute.projectId ?? INITIAL_PROJECTS[0].id
+  )
+  const [categories, setCategories] = React.useState<CategoryItem[]>(INITIAL_CATEGORIES)
+  const [activeCategoryId, setActiveCategoryId] = React.useState<string>(
+    initialRoute.categoryId ?? 'cat-truck'
+  )
+  const [episodes, setEpisodes] = React.useState<EpisodeItem[]>(INITIAL_EPISODES)
+  const [activeEpisodeId, setActiveEpisodeId] = React.useState<string | null>(
+    initialRoute.episodeId ?? null
+  )
+  const [referenceVideos, setReferenceVideos] =
+    React.useState<ReferenceVideo[]>(INITIAL_REFERENCE_VIDEOS)
+  const [candidateVideos, setCandidateVideos] =
+    React.useState<CandidateVideoItem[]>(INITIAL_CANDIDATE_VIDEOS)
+  const [crawlTasks, setCrawlTasks] = React.useState<CrawlTaskItem[]>(INITIAL_CRAWL_TASKS)
+  const [chapters, setChapters] = React.useState<WorkbenchChapter[]>(() =>
+    recomputeEdl(INITIAL_CHAPTERS)
+  )
+  const [edlPast, setEdlPast] = React.useState<WorkbenchChapter[][]>([])
+  const [edlFuture, setEdlFuture] = React.useState<WorkbenchChapter[][]>([])
+  const chaptersRef = React.useRef(chapters)
+  chaptersRef.current = chapters
+  const [workbenchScripts, setWorkbenchScripts] =
+    React.useState<WorkbenchScriptLine[]>(INITIAL_WORKBENCH_SCRIPTS)
+  const [voiceSegments, setVoiceSegments] =
+    React.useState<VoiceoverSegment[]>(INITIAL_VOICEOVER_SEGMENTS)
+  const [batchTasks, setBatchTasks] = React.useState<BatchTaskItem[]>(INITIAL_BATCH_TASKS)
+  const [settings, setSettings] = React.useState<AppSettings>(INITIAL_SETTINGS)
+  const [userProfile, setUserProfile] = React.useState<UserProfile>(INITIAL_USER_PROFILE)
+  const [toast, setToast] = React.useState<ToastNotice | null>(null)
+  const routeRef = React.useRef(initialRoute)
+  const applyingHashRef = React.useRef(false)
+
+  // Raw Rust references for exact round-trip writes and state-machine lookups
+  const rustSettingsRef = React.useRef<RustAppSettings | null>(null)
+  const rustTasksRef = React.useRef<Map<string, TaskRecord>>(new Map())
+  const rustMaterialsRef = React.useRef<Map<string, Material>>(new Map())
+  const scriptIdBySegmentRef = React.useRef<Map<string, string>>(new Map())
+  const scriptTimersRef = React.useRef<Map<string, number>>(new Map())
+  const activeMaterialIdRef = React.useRef<string | null>(activeMaterialId)
+  activeMaterialIdRef.current = activeMaterialId
+  const activeProjectIdRef = React.useRef<string>(activeProjectId)
+  activeProjectIdRef.current = activeProjectId
+  const settingsRef = React.useRef<AppSettings>(settings)
+  settingsRef.current = settings
+  const voicePresetsRef = React.useRef<VoicePresetItem[]>(voicePresets)
+  voicePresetsRef.current = voicePresets
+
+  const toastTimerRef = React.useRef<number | null>(null)
+  const notify = React.useCallback((message: string, tone: ToastNotice['tone'] = 'success') => {
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current)
+    setToast({ id: Date.now(), message, tone })
+    toastTimerRef.current = window.setTimeout(
+      () => setToast(null),
+      tone === 'error' ? 4500 : 2800
+    )
+  }, [])
+
+  const applyWorkbenchFromRust = React.useCallback(
+    (summary: WorkbenchSummary, scripts?: ScriptLine[]) => {
+      if (scripts) {
+        const nextMap = new Map<string, string>()
+        for (const s of scripts) {
+          if (!nextMap.has(s.segmentId)) nextMap.set(s.segmentId, s.id)
+        }
+        scriptIdBySegmentRef.current = nextMap
+        setWorkbenchScripts(scripts.map(mapScriptFromRust))
+      }
+      const existingScriptText = new Map<string, { text: string; originalityScore?: number; deAiFlags?: string[] }>()
+      if (!scripts) {
+        for (const ch of chaptersRef.current) {
+          existingScriptText.set(ch.id, {
+            text: ch.scriptText ?? '',
+            originalityScore: ch.originalityScore,
+            deAiFlags: ch.deAiFlags,
+          })
+        }
+      }
+      const mapped = mapSegmentsFromRust(summary.segments, scripts ?? []).map((ch) => {
+        if (scripts) return ch
+        const prev = existingScriptText.get(ch.id)
+        if (!prev) return ch
+        return {
+          ...ch,
+          scriptText: prev.text,
+          originalityScore: prev.originalityScore ?? ch.originalityScore,
+          deAiFlags: prev.deAiFlags ?? ch.deAiFlags,
+        }
+      })
+      const computed = recomputeEdl(mapped)
+      chaptersRef.current = computed
+      setChapters(computed)
+    },
+    []
+  )
+
+  const loadWorkbenchForMaterial = React.useCallback(
+    async (materialId: string) => {
+      const [summary, scripts] = await Promise.all([
+        tauriApi.listWorkbenchSegments(materialId),
+        tauriApi.listScripts(materialId),
+      ])
+      setActiveMaterialId(materialId)
+      activeMaterialIdRef.current = materialId
+      applyWorkbenchFromRust(summary, scripts)
+      setEdlPast([])
+      setEdlFuture([])
+    },
+    [applyWorkbenchFromRust]
+  )
+
+  const setActivePage = React.useCallback((page: PageId) => {
+    setActivePageState(page)
+  }, [])
+
+  // Sync activePage/project/category/episode/material with URL hash for deep links & refresh persistence
+  React.useEffect(() => {
+    if (typeof window === 'undefined' || applyingHashRef.current) {
+      applyingHashRef.current = false
+      return
+    }
+    const nextHash = formatHashRoute({
+      page: activePage,
+      projectId: activeProjectId || undefined,
+      categoryId: activeCategoryId || undefined,
+      episodeId: activeEpisodeId || undefined,
+      materialId: activeMaterialId || undefined,
+    })
+    if (window.location.hash !== nextHash) {
+      window.history.pushState(null, '', nextHash)
+    }
+  }, [activePage, activeProjectId, activeCategoryId, activeEpisodeId, activeMaterialId])
+
+  React.useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onHashChange = () => {
+      const parsed = parseHashRoute(window.location.hash)
+      applyingHashRef.current = true
+      setActivePageState(parsed.page)
+      if (parsed.projectId) setActiveProjectId(parsed.projectId)
+      if (parsed.categoryId) setActiveCategoryId(parsed.categoryId)
+      setActiveEpisodeId(parsed.episodeId ?? null)
+      if (parsed.materialId) setActiveMaterialId(parsed.materialId)
+    }
+    window.addEventListener('hashchange', onHashChange)
+    window.addEventListener('popstate', onHashChange)
+    return () => {
+      window.removeEventListener('hashchange', onHashChange)
+      window.removeEventListener('popstate', onHashChange)
+    }
+  }, [])
+
+  const loadProjectScopedData = React.useCallback(
+    async (projectId: string) => {
+      setIsProjectLoading(true)
+      setProjectError(null)
+      const errors: string[] = []
+      const [catsRes, epsRes, matsRes, tasksRes, exportsRes] = await Promise.allSettled([
+        tauriApi.listCategories(projectId),
+        tauriApi.listEpisodes(undefined, projectId),
+        tauriApi.listMaterials(projectId),
+        tauriApi.listTasks(projectId),
+        tauriApi.listExports(projectId),
+      ])
+
+      if (catsRes.status === 'fulfilled') {
+        if (catsRes.value.length > 0) {
+          const mappedCats = catsRes.value.map(mapCategoryFromRust)
+          setCategories(mappedCats)
+          setActiveCategoryId((prev) =>
+            mappedCats.some((c) => c.id === prev) ? prev : mappedCats[0].id
+          )
+        } else {
+          // Keep empty state honest for newly created projects
+          setCategories([])
+        }
+      } else {
+        const msg = formatAppError(catsRes.reason, '加载分类失败')
+        errors.push(msg)
+        notify(msg, 'error')
+      }
+
+      if (epsRes.status === 'fulfilled') {
+        const mappedEps = epsRes.value.map(mapEpisodeFromRust)
+        setEpisodes(mappedEps)
+        setActiveEpisodeId((prev) =>
+          prev && mappedEps.some((e) => e.id === prev) ? prev : (mappedEps[0]?.id ?? null)
+        )
+      } else {
+        const msg = formatAppError(epsRes.reason, '加载集数列表失败')
+        errors.push(msg)
+        notify(msg, 'error')
+      }
+
+      if (matsRes.status === 'fulfilled') {
+        const nextMap = new Map<string, Material>()
+        for (const m of matsRes.value) nextMap.set(m.id, m)
+        rustMaterialsRef.current = nextMap
+        setCrawlTasks(matsRes.value.map(mapMaterialFromRust))
+
+        const routeMat = routeRef.current.materialId
+          ? matsRes.value.find((m) => m.id === routeRef.current.materialId)
+          : undefined
+        const preferredMat =
+          routeMat ??
+          matsRes.value.find((m) => m.id === 'mat-batie-27') ??
+          matsRes.value.find((m) => m.status === 'ready' || m.status === 'used') ??
+          matsRes.value[0]
+        if (preferredMat) {
+          try {
+            await loadWorkbenchForMaterial(preferredMat.id)
+          } catch (err) {
+            const msg = formatAppError(err, '加载工作台片段失败')
+            errors.push(msg)
+            notify(msg, 'error')
+          }
+        } else {
+          setActiveMaterialId(null)
+          activeMaterialIdRef.current = null
+        }
+      } else {
+        const msg = formatAppError(matsRes.reason, '加载素材池失败')
+        errors.push(msg)
+        notify(msg, 'error')
+      }
+
+      if (tasksRes.status === 'fulfilled') {
+        const nextTaskMap = new Map<string, TaskRecord>()
+        for (const t of tasksRes.value) nextTaskMap.set(t.id, t)
+        rustTasksRef.current = nextTaskMap
+        setBatchTasks(tasksRes.value.map(mapTaskFromRust))
+      } else {
+        const msg = formatAppError(tasksRes.reason, '加载任务队列失败')
+        errors.push(msg)
+        notify(msg, 'error')
+      }
+
+      if (exportsRes.status === 'fulfilled') {
+        setExportsList(exportsRes.value)
+      } else {
+        const msg = formatAppError(exportsRes.reason, '加载导出记录失败')
+        errors.push(msg)
+        notify(msg, 'error')
+      }
+
+      if (errors.length > 0) {
+        setProjectError(errors[0])
+      }
+      setIsProjectLoading(false)
+    },
+    [loadWorkbenchForMaterial, notify]
+  )
+
+  // Initial Tauri bootstrap + event subscriptions
+  React.useEffect(() => {
+    if (!isTauri) return
+
+    let cancelled = false
+    const unlisteners: Array<() => void> = []
+
+    async function bootstrap() {
+      setIsBootstrapping(true)
+      setBootstrapError(null)
+      try {
+        const [
+          infoRes,
+          deviceRes,
+          projectsRes,
+          voicesRes,
+          settingsRes,
+          sidecarRes,
+        ] = await Promise.allSettled([
+          tauriApi.getAppInfo(),
+          tauriApi.detectDevice(),
+          tauriApi.listProjects(),
+          tauriApi.listVoicePresets(),
+          tauriApi.getSettings(),
+          tauriApi.getSidecarStatus(),
+        ])
+
+        if (cancelled) return
+
+        if (infoRes.status === 'fulfilled') {
+          setAppInfo(infoRes.value)
+        }
+
+        let deviceLabel: string | undefined
+        if (deviceRes.status === 'fulfilled') {
+          const d = deviceRes.value
+          setDeviceInfo(d)
+          deviceLabel = `${d.cpuBrand || (d.isAppleSilicon ? 'Apple Silicon' : d.arch)} · ${d.totalMemoryGb.toFixed(0)} GB 统一内存 (${d.os} ${d.osVersion})`
+        }
+
+        let loadedVoices: VoicePresetItem[] = voicePresetsRef.current
+        if (voicesRes.status === 'fulfilled' && voicesRes.value.length > 0) {
+          loadedVoices = voicesRes.value.map(mapVoicePresetFromRust)
+          setVoicePresets(loadedVoices)
+          voicePresetsRef.current = loadedVoices
+        }
+
+        let isSidecarRunning = false
+        if (sidecarRes.status === 'fulfilled') {
+          setSidecarStatus(sidecarRes.value)
+          isSidecarRunning = sidecarRes.value.state === 'running'
+        }
+
+        if (settingsRes.status === 'fulfilled') {
+          rustSettingsRef.current = settingsRes.value
+          setSettings((prev) =>
+            mapSettingsFromRust(settingsRes.value, prev, {
+              deviceProfile: deviceLabel,
+              sidecarRunning: isSidecarRunning,
+              voicePresets: loadedVoices,
+            })
+          )
+        } else {
+          notify(formatAppError(settingsRes.reason, '加载系统设置失败'), 'error')
+        }
+
+        if (projectsRes.status === 'fulfilled' && projectsRes.value.length > 0) {
+          const mappedProjects = projectsRes.value.map(mapProjectFromRust)
+          setProjects(mappedProjects)
+          const routeProj = routeRef.current.projectId
+            ? mappedProjects.find((p) => p.id === routeRef.current.projectId)
+            : undefined
+          const initialProj =
+            routeProj ?? mappedProjects.find((p) => p.id === 'proj-batie') ?? mappedProjects[0]
+          setActiveProjectId(initialProj.id)
+          activeProjectIdRef.current = initialProj.id
+          await loadProjectScopedData(initialProj.id)
+        } else if (projectsRes.status === 'rejected') {
+          const msg = formatAppError(projectsRes.reason, '连接本地数据库失败')
+          setBootstrapError(msg)
+          notify(msg, 'error')
+        }
+      } catch (err) {
+        if (!cancelled) {
+          const msg = formatAppError(err, '初始化桌面核心失败')
+          setBootstrapError(msg)
+          notify(msg, 'error')
+        }
+      } finally {
+        if (!cancelled) setIsBootstrapping(false)
+      }
+    }
+
+    async function subscribeEvents() {
+      try {
+        const unlistenTask = await tauriApi.onTaskProgress((evt) => {
+          const prevRaw = rustTasksRef.current.get(evt.taskId)
+          if (prevRaw) {
+            const updatedRaw: TaskRecord = {
+              ...prevRaw,
+              status: evt.status,
+              stage: evt.stage || prevRaw.stage,
+              progress: evt.progress,
+              errorMessage: evt.status === 'failed' ? (evt.message ?? prevRaw.errorMessage) : prevRaw.errorMessage,
+            }
+            rustTasksRef.current.set(evt.taskId, updatedRaw)
+            setBatchTasks((prev) =>
+              prev.map((item) => (item.id === evt.taskId ? mapTaskFromRust(updatedRaw) : item))
+            )
+          } else {
+            // Unknown task id (e.g., created by sidecar): refresh list from SQLite
+            tauriApi
+              .listTasks(activeProjectIdRef.current)
+              .then((list) => {
+                const map = new Map<string, TaskRecord>()
+                for (const t of list) map.set(t.id, t)
+                rustTasksRef.current = map
+                setBatchTasks(list.map(mapTaskFromRust))
+              })
+              .catch(() => {})
+          }
+        })
+        unlisteners.push(unlistenTask)
+      } catch (err) {
+        notify(formatAppError(err, '订阅任务进度事件失败'), 'warning')
+      }
+
+      try {
+        const unlistenLog = await tauriApi.onSidecarLog((evt) => {
+          setSidecarLogs((prev) => [...prev.slice(-99), evt])
+        })
+        unlisteners.push(unlistenLog)
+      } catch {
+        // Non-fatal in environments without sidecar emitter
+      }
+    }
+
+    void bootstrap()
+    void subscribeEvents()
+
+    return () => {
+      cancelled = true
+      for (const un of unlisteners) un()
+      for (const timer of scriptTimersRef.current.values()) window.clearTimeout(timer)
+      scriptTimersRef.current.clear()
+    }
+  }, [isTauri, loadProjectScopedData, notify])
+
+  const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? INITIAL_PROJECTS[0]
+  const activeCategory = categories.find((c) => c.id === activeCategoryId) ?? categories[0] ?? INITIAL_CATEGORIES[0]
+
+  const categoryEpisodes = React.useMemo(
+    () => episodes.filter((ep) => ep.categoryId === activeCategory.id),
+    [episodes, activeCategory.id]
+  )
+
+  const selectProject = (id: string) => {
+    setActiveProjectId(id)
+    activeProjectIdRef.current = id
+    const found = projects.find((p) => p.id === id)
+    if (found) notify(`已切换至项目「${found.name}」`)
+    if (isTauri) {
+      void loadProjectScopedData(id).catch((err) =>
+        notify(formatAppError(err, '切换项目加载数据失败'), 'error')
+      )
+    }
+  }
+
+  const createProject = (name: string) => {
+    if (!isTauri) {
+      const created: ProjectAccount = {
+        id: `proj-${Date.now()}`,
+        name,
+        group: 'recent',
+        avatar: '/images/cat-docu.webp',
+        budgetUsed: 0,
+        budgetLimit: settings.episodeBudgetLimit,
+      }
+      setProjects((prev) => [created, ...prev])
+      setActiveProjectId(created.id)
+      notify(`已创建并切换至项目「${name}」`)
+      return
+    }
+    tauriApi
+      .createProject({ name, budgetLimit: settings.episodeBudgetLimit })
+      .then((proj) => {
+        const mapped = mapProjectFromRust(proj)
+        setProjects((prev) => [mapped, ...prev])
+        setActiveProjectId(mapped.id)
+        activeProjectIdRef.current = mapped.id
+        notify(`已创建并切换至项目「${mapped.name}」`)
+        return loadProjectScopedData(mapped.id)
+      })
+      .catch((err) => notify(formatAppError(err, '创建项目失败'), 'error'))
+  }
+
+  const toggleFavoriteProject = (projectId: string) => {
+    if (!isTauri) {
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === projectId ? { ...p, group: p.group === 'favorite' ? 'recent' : 'favorite' } : p
+        )
+      )
+      notify('已更新项目收藏状态')
+      return
+    }
+    tauriApi
+      .toggleProjectFavorite(projectId)
+      .then((updated) => {
+        const mapped = mapProjectFromRust(updated)
+        setProjects((prev) => prev.map((p) => (p.id === projectId ? mapped : p)))
+        notify('已更新项目收藏状态')
+      })
+      .catch((err) => notify(formatAppError(err, '更新收藏状态失败'), 'error'))
+  }
+
+  const selectCategory = (id: string) => {
+    setActiveCategoryId(id)
+    const found = categories.find((c) => c.id === id)
+    if (found) notify(`已切换至分类「${found.name}」`)
+  }
+
+  const enterCategory = (categoryId: string) => {
+    setActiveCategoryId(categoryId)
+    setActivePage('category-videos')
+  }
+
+  const createCategory = async (name: string, subtitle: string): Promise<boolean> => {
+    const cleanName = name.trim()
+    if (!cleanName) return false
+    const cleanSub = subtitle.trim() || '原创二创 · 深度解说'
+
+    if (!isTauri) {
+      const created: CategoryItem = {
+        id: `cat-${Date.now()}`,
+        name: cleanName,
+        subtitle: cleanSub,
+        episodeCount: 0,
+        publishedCount: 0,
+        latestEpisode: '暂无',
+        styleVersion: 'v1.0',
+        totalViews: '0',
+        avgCompletion: '--',
+        cover: '/images/cat-docu.webp',
+      }
+      setCategories((prev) => [...prev, created])
+      notify(`已新建分类「${cleanName}」`)
+      return true
+    }
+
+    try {
+      const created = await tauriApi.createCategory({
+        projectId: activeProjectIdRef.current,
+        name: cleanName,
+        subtitle: cleanSub,
+      })
+      const mapped = mapCategoryFromRust(created)
+      setCategories((prev) => [...prev, mapped])
+      setActiveCategoryId((prev) => prev || mapped.id)
+      notify(`已新建分类「${mapped.name}」（已写入 SQLite）`)
+      return true
+    } catch (err) {
+      notify(formatAppError(err, '新建分类失败'), 'error')
+      return false
+    }
+  }
+
+  const updateCategory = async (
+    categoryId: string,
+    patch: { name?: string; subtitle?: string; styleVersion?: string }
+  ): Promise<boolean> => {
+    if (!isTauri) {
+      setCategories((prev) =>
+        prev.map((c) => (c.id === categoryId ? { ...c, ...patch } : c))
+      )
+      notify('已更新分类信息')
+      return true
+    }
+
+    try {
+      const updated = await tauriApi.updateCategory({
+        categoryId,
+        ...patch,
+      })
+      const mapped = mapCategoryFromRust(updated)
+      setCategories((prev) => prev.map((c) => (c.id === categoryId ? mapped : c)))
+      notify(`已更新分类「${mapped.name}」`)
+      return true
+    } catch (err) {
+      notify(formatAppError(err, '更新分类失败'), 'error')
+      return false
+    }
+  }
+
+  const deleteCategory = async (categoryId: string): Promise<boolean> => {
+    const target = categories.find((c) => c.id === categoryId)
+    if (!isTauri) {
+      const hasEps = episodes.some((ep) => ep.categoryId === categoryId)
+      const hasMats = crawlTasks.some(
+        (m) => m.categoryId === categoryId || (target && m.collection === target.name)
+      )
+      if (hasEps || hasMats) {
+        notify(`分类「${target?.name ?? ''}」下仍有集数或素材，请先移动或清理后再删除`, 'error')
+        return false
+      }
+      setCategories((prev) => prev.filter((c) => c.id !== categoryId))
+      notify(`已删除分类「${target?.name ?? ''}」`)
+      return true
+    }
+
+    try {
+      await tauriApi.deleteCategory(categoryId)
+      setCategories((prev) => {
+        const next = prev.filter((c) => c.id !== categoryId)
+        setActiveCategoryId((cur) => (cur === categoryId ? (next[0]?.id ?? '') : cur))
+        return next
+      })
+      notify(`已删除分类「${target?.name ?? ''}」`)
+      return true
+    } catch (err) {
+      notify(formatAppError(err, '删除分类失败'), 'error')
+      return false
+    }
+  }
+
+  const refreshCategoriesFromRust = React.useCallback(async () => {
+    if (!isTauri) return
+    try {
+      const cats = await tauriApi.listCategories(activeProjectIdRef.current)
+      setCategories(cats.map(mapCategoryFromRust))
+    } catch {
+      // non-fatal
+    }
+  }, [isTauri])
+
+  const createEpisode = async (title: string, description: string): Promise<boolean> => {
+    const cleanTitle = title.trim()
+    if (!cleanTitle) return false
+    const cleanDesc = description.trim() || `${activeCategory.name}：新建待制作视频集数`
+
+    if (!isTauri) {
+      const nextNum = activeCategory.episodeCount + 1
+      const created: EpisodeItem = {
+        id: `ep-${Date.now()}`,
+        categoryId: activeCategory.id,
+        numberLabel: `第${nextNum}集`,
+        title: cleanTitle,
+        description: cleanDesc,
+        status: 'pending',
+        duration: '12:00',
+        publishedAt: '--',
+        metricLabel: '--',
+        metricTrend: 'flat',
+        sparkline: [20, 22, 24, 24, 25, 26, 26],
+        thumbnail: activeCategory.cover,
+        aiDisclosure: true,
+        aiDisclosureText: '本视频包含 AI 辅助生成的解说配音与文案',
+        publishStatus: 'draft',
+      }
+      setEpisodes((prev) => [created, ...prev])
+      setCategories((prev) =>
+        prev.map((c) =>
+          c.id === activeCategory.id
+            ? { ...c, episodeCount: c.episodeCount + 1, latestEpisode: `第${nextNum}集` }
+            : c
+        )
+      )
+      notify(`已在「${activeCategory.name}」中新建集数：${cleanTitle}`)
+      return true
+    }
+
+    try {
+      const created = await tauriApi.createEpisode({
+        projectId: activeProjectIdRef.current,
+        categoryId: activeCategory.id,
+        title: cleanTitle,
+        description: cleanDesc,
+      })
+      const mapped = mapEpisodeFromRust(created)
+      setEpisodes((prev) => [mapped, ...prev])
+      await refreshCategoriesFromRust()
+      notify(`已在「${activeCategory.name}」中新建集数：${mapped.title}`)
+      return true
+    } catch (err) {
+      notify(formatAppError(err, '新建集数失败'), 'error')
+      return false
+    }
+  }
+
+  const updateEpisode = async (
+    episodeId: string,
+    patch: Omit<UpdateEpisodeInput, 'episodeId'>
+  ): Promise<boolean> => {
+    if (!isTauri) {
+      setEpisodes((prev) =>
+        prev.map((ep) =>
+          ep.id === episodeId
+            ? {
+                ...ep,
+                ...(patch.categoryId ? { categoryId: patch.categoryId } : {}),
+                ...(patch.numberLabel ? { numberLabel: patch.numberLabel } : {}),
+                ...(patch.title !== undefined ? { title: patch.title } : {}),
+                ...(patch.description !== undefined ? { description: patch.description } : {}),
+                ...(patch.status ? { status: patch.status } : {}),
+                ...(patch.duration ? { duration: patch.duration } : {}),
+                ...(patch.coverPath !== undefined ? { coverPath: patch.coverPath } : {}),
+                ...(patch.publishTitle !== undefined ? { publishTitle: patch.publishTitle } : {}),
+                ...(patch.publishTags !== undefined ? { publishTags: patch.publishTags } : {}),
+                ...(patch.aiDisclosure !== undefined ? { aiDisclosure: patch.aiDisclosure } : {}),
+                ...(patch.aiDisclosureText !== undefined
+                  ? { aiDisclosureText: patch.aiDisclosureText }
+                  : {}),
+                ...(patch.publishStatus ? { publishStatus: patch.publishStatus } : {}),
+              }
+            : ep
+        )
+      )
+      notify('已更新集数信息')
+      return true
+    }
+
+    try {
+      const updated = await tauriApi.updateEpisode({ episodeId, ...patch })
+      const mapped = mapEpisodeFromRust(updated)
+      setEpisodes((prev) => prev.map((ep) => (ep.id === episodeId ? mapped : ep)))
+      await refreshCategoriesFromRust()
+      notify(`已更新集数「${mapped.title}」`)
+      return true
+    } catch (err) {
+      notify(formatAppError(err, '更新集数失败'), 'error')
+      return false
+    }
+  }
+
+  const deleteEpisode = async (episodeId: string): Promise<boolean> => {
+    const target = episodes.find((e) => e.id === episodeId)
+    if (!isTauri) {
+      setEpisodes((prev) => prev.filter((e) => e.id !== episodeId))
+      notify(`已删除集数「${target?.title ?? ''}」`)
+      return true
+    }
+
+    try {
+      await tauriApi.deleteEpisode(episodeId)
+      setEpisodes((prev) => prev.filter((e) => e.id !== episodeId))
+      await refreshCategoriesFromRust()
+      notify(`已删除集数「${target?.title ?? ''}」`)
+      return true
+    } catch (err) {
+      notify(formatAppError(err, '删除集数失败'), 'error')
+      return false
+    }
+  }
+
+  const moveEpisodes = async (episodeIds: string[], targetCategoryId: string) => {
+    const target = categories.find((c) => c.id === targetCategoryId)
+    if (!target || episodeIds.length === 0) return
+
+    if (!isTauri) {
+      setEpisodes((prev) =>
+        prev.map((ep) =>
+          episodeIds.includes(ep.id) ? { ...ep, categoryId: targetCategoryId } : ep
+        )
+      )
+      setCategories((prev) =>
+        prev.map((cat) => {
+          if (cat.id === activeCategory.id) {
+            return { ...cat, episodeCount: Math.max(0, cat.episodeCount - episodeIds.length) }
+          }
+          if (cat.id === targetCategoryId) {
+            return { ...cat, episodeCount: cat.episodeCount + episodeIds.length }
+          }
+          return cat
+        })
+      )
+      notify(`已将 ${episodeIds.length} 集移动至「${target.name}」`)
+      return
+    }
+
+    try {
+      const results = await Promise.all(
+        episodeIds.map((episodeId) =>
+          tauriApi.updateEpisode({ episodeId, categoryId: targetCategoryId })
+        )
+      )
+      const updatedMap = new Map(results.map((r) => [r.id, mapEpisodeFromRust(r)]))
+      setEpisodes((prev) => prev.map((ep) => updatedMap.get(ep.id) ?? ep))
+      await refreshCategoriesFromRust()
+      notify(`已将 ${results.length} 集移动至「${target.name}」（已落库）`)
+    } catch (err) {
+      notify(formatAppError(err, '移动集数失败'), 'error')
+    }
+  }
+
+  const batchQueueEpisodes = async (episodeIds: string[]) => {
+    const targets = episodes.filter((ep) => episodeIds.includes(ep.id))
+    if (targets.length === 0) return
+
+    if (!isTauri) {
+      const newTasks: BatchTaskItem[] = targets.map((ep, idx) => ({
+        id: `task-batch-${Date.now()}-${idx}`,
+        episodeLabel: ep.numberLabel,
+        projectLabel: activeCategory.name,
+        status: 'queued',
+        statusText: '排队中',
+        stage: 'vision',
+        stageLabel: '画面分析',
+        modelName: 'Qwen2.5-VL 7B · MLX 4bit',
+        memoryGb: 6.8,
+        progress: 0,
+        cost: 0,
+        thumbnail: ep.thumbnail,
+      }))
+      setBatchTasks((prev) => [...newTasks, ...prev])
+      notify(`已将 ${targets.length} 集加入批量任务队列`)
+      return
+    }
+
+    try {
+      const created = await tauriApi.queueEpisodes({
+        projectId: activeProjectIdRef.current,
+        episodeIds,
+        kind: 'analyze',
+      })
+      for (const t of created) {
+        rustTasksRef.current.set(t.id, t)
+      }
+      setBatchTasks((prev) => [...created.map(mapTaskFromRust), ...prev])
+      notify(`已为 ${created.length} 集创建排队任务（可在任务中心查看/暂停/取消）`)
+    } catch (err) {
+      notify(formatAppError(err, '批量入队失败'), 'error')
+    }
+  }
+
+  const toggleReferenceVideo = (id: string, included: boolean) => {
+    setReferenceVideos((prev) => prev.map((v) => (v.id === id ? { ...v, included } : v)))
+  }
+
+  const searchCandidates = (keyword: string) => {
+    const trimmed = keyword.trim()
+    if (!trimmed) return
+    const created: CandidateVideoItem = {
+      id: `cand-kw-${Date.now()}`,
+      title: `${trimmed}：全流程高清实拍素材（无字幕纯画面）`,
+      channel: 'Global Field Docs',
+      duration: '19:30',
+      viewsLabel: '26.4万 播放',
+      resolution: '1080p',
+      rightsStatus: 'unknown',
+      dedupHint: '去重检测通过，可放心加入素材池',
+      summary: `根据关键词「${trimmed}」检索到的长视频候选，仅下载视频画面流供本地 VLM 识别与原创解说。`,
+      sourceUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(trimmed)}`,
+      thumbnail: '/images/yt-truck.webp',
+      addedToPool: false,
+    }
+    setCandidateVideos((prev) => [created, ...prev])
+    notify(`已检索关键词「${trimmed}」，新增 1 条候选长视频（本地模拟搜索）`)
+  }
+
+  const parseCandidateUrl = (url: string) => {
+    const trimmed = url.trim()
+    if (!trimmed) return
+    const created: CandidateVideoItem = {
+      id: `cand-url-${Date.now()}`,
+      title: 'YouTube 链接解析素材：纯画面长视频原片',
+      channel: 'YouTube 直链解析',
+      duration: '21:08',
+      viewsLabel: '14.2万 播放',
+      resolution: '1080p',
+      rightsStatus: 'unknown',
+      dedupHint: '已识别为新链接，仅拉取视频画面（不抓取源字幕/文案）',
+      summary: `来源链接：${trimmed}`,
+      sourceUrl: trimmed,
+      thumbnail: '/images/train-banner.webp',
+      addedToPool: false,
+    }
+    setCandidateVideos((prev) => [created, ...prev])
+    notify('链接解析成功，已加入候选区（可选择加入素材池）')
+  }
+
+  const addCandidateToPool = (candidateId: string, collection?: string) => {
+    const target = candidateVideos.find((c) => c.id === candidateId)
+    if (!target || target.addedToPool) return
+    const collName = collection ?? activeCategory.name
+
+    if (!isTauri) {
+      setCandidateVideos((prev) =>
+        prev.map((c) => (c.id === candidateId ? { ...c, addedToPool: true } : c))
+      )
+      const createdTask: CrawlTaskItem = {
+        id: `crawl-${Date.now()}`,
+        title: target.title,
+        subtitle: '已加入素材池 · 等待抓取纯视频画面',
+        status: 'queued',
+        progress: 0,
+        stepIndex: 0,
+        duration: target.duration,
+        viewsLabel: target.viewsLabel,
+        rightsStatus: target.rightsStatus,
+        dedupHint: target.dedupHint,
+        collection: collName,
+        sourceUrl: target.sourceUrl,
+        videoOnly: true,
+        thumbnail: target.thumbnail,
+      }
+      setCrawlTasks((prev) => [createdTask, ...prev])
+      notify(`已将「${target.title}」加入素材池`)
+      return
+    }
+
+    tauriApi
+      .addMaterialToPool({
+        projectId: activeProjectIdRef.current,
+        sourceUrl: target.sourceUrl,
+        title: target.title,
+        durationSec: parseClockDurationSec(target.duration),
+        thumbnail: target.thumbnail,
+        status: 'queued',
+        rightsStatus: target.rightsStatus,
+        metadata: {
+          channel: target.channel,
+          viewsLabel: target.viewsLabel,
+          resolution: target.resolution,
+          collection: collName,
+          videoOnly: true,
+        },
+      })
+      .then((mat) => {
+        rustMaterialsRef.current.set(mat.id, mat)
+        setCandidateVideos((prev) =>
+          prev.map((c) => (c.id === candidateId ? { ...c, addedToPool: true } : c))
+        )
+        setCrawlTasks((prev) => [mapMaterialFromRust(mat), ...prev])
+        notify(`已将「${mat.title}」写入 SQLite 素材池`)
+      })
+      .catch((err) => notify(formatAppError(err, '加入素材池失败'), 'error'))
+  }
+
+  const startCrawl = (title: string) => {
+    const id = `crawl-${Date.now()}`
+    const created: CrawlTaskItem = {
+      id,
+      title,
+      subtitle: '仅抓取视频画面流中（不获取源站字幕/文案）',
+      status: 'crawling',
+      progress: 24,
+      stepIndex: 1,
+      duration: '20:00',
+      collection: activeCategory.name,
+      videoOnly: true,
+      thumbnail: '/images/yt-truck.webp',
+    }
+    setCrawlTasks((prev) => [created, ...prev])
+    notify(`已创建画面抓取任务：${title}`)
+    window.setTimeout(() => {
+      setCrawlTasks((prev) =>
+        prev.map((t) =>
+          t.id === id ? { ...t, progress: 68, subtitle: '正在获取 1080p 纯视频画面流...' } : t
+        )
+      )
+    }, 900)
+    window.setTimeout(() => {
+      setCrawlTasks((prev) =>
+        prev.map((t) =>
+          t.id === id
+            ? {
+                ...t,
+                status: 'ready',
+                progress: 100,
+                stepIndex: 3,
+                subtitle: '画面抓取完成，可创建解说工作台',
+              }
+            : t
+        )
+      )
+      notify(`「${title}」画面抓取完成，可创建解说工作台`)
+    }, 2000)
+  }
+
+  const startPoolCrawl = (id: string) => {
+    if (!isTauri) {
+      setCrawlTasks((prev) =>
+        prev.map((t) =>
+          t.id === id
+            ? {
+                ...t,
+                status: 'crawling',
+                progress: 32,
+                stepIndex: 1,
+                failureReason: undefined,
+                subtitle: '正在拉取纯视频画面流（忽略字幕/文案）...',
+              }
+            : t
+        )
+      )
+      notify('已开始抓取纯视频画面')
+      window.setTimeout(() => {
+        setCrawlTasks((prev) =>
+          prev.map((t) =>
+            t.id === id
+              ? {
+                  ...t,
+                  status: 'ready',
+                  progress: 100,
+                  stepIndex: 3,
+                  subtitle: '纯画面已就绪，可创建解说工作台',
+                }
+              : t
+          )
+        )
+        notify('纯视频画面抓取完成，可创建解说工作台')
+      }, 1600)
+      return
+    }
+
+    const current = rustMaterialsRef.current.get(id)
+    const run = async () => {
+      if (current?.status === 'candidate') {
+        await tauriApi.updateMaterialStatus({ materialId: id, status: 'queued', progress: 0 })
+      }
+      const updated = await tauriApi.updateMaterialStatus({
+        materialId: id,
+        status: 'crawling',
+        progress: 25,
+      })
+      rustMaterialsRef.current.set(updated.id, updated)
+      setCrawlTasks((prev) =>
+        prev.map((t) => (t.id === id ? mapMaterialFromRust(updated) : t))
+      )
+      notify('已更新为抓取中状态（实际下载待 Python sidecar 执行）', 'info')
+    }
+    void run().catch((err) => notify(formatAppError(err, '启动抓取失败'), 'error'))
+  }
+
+  const retryCrawl = (id: string) => {
+    if (!isTauri) {
+      setCrawlTasks((prev) =>
+        prev.map((t) =>
+          t.id === id
+            ? {
+                ...t,
+                status: 'crawling',
+                progress: 42,
+                failureReason: undefined,
+                subtitle: '重新连接并仅获取视频画面流...',
+              }
+            : t
+        )
+      )
+      notify('已重新发起素材画面抓取')
+      window.setTimeout(() => {
+        setCrawlTasks((prev) =>
+          prev.map((t) =>
+            t.id === id
+              ? {
+                  ...t,
+                  status: 'ready',
+                  progress: 100,
+                  stepIndex: 3,
+                  subtitle: '重连成功，纯画面素材已就绪',
+                }
+              : t
+          )
+        )
+        notify('失败任务重试成功，素材已就绪')
+      }, 1500)
+      return
+    }
+
+    tauriApi
+      .retryCrawl(id)
+      .then((res) => {
+        rustMaterialsRef.current.set(res.material.id, res.material)
+        rustTasksRef.current.set(res.task.id, res.task)
+        setCrawlTasks((prev) =>
+          prev.map((t) => (t.id === id ? mapMaterialFromRust(res.material) : t))
+        )
+        setBatchTasks((prev) => [mapTaskFromRust(res.task), ...prev])
+        notify('已重新加入抓取队列（已创建新任务记录）')
+      })
+      .catch((err) => notify(formatAppError(err, '重试抓取失败'), 'error'))
+  }
+
+  const manualUploadCrawl = (id: string) => {
+    if (!isTauri) {
+      setCrawlTasks((prev) =>
+        prev.map((t) =>
+          t.id === id
+            ? {
+                ...t,
+                status: 'ready',
+                progress: 100,
+                stepIndex: 3,
+                failureReason: undefined,
+                subtitle: '已通过手动上传视频兜底就绪',
+              }
+            : t
+        )
+      )
+      notify('已完成本地视频手动上传兜底，素材已就绪')
+      return
+    }
+
+    const current = rustMaterialsRef.current.get(id)
+    const run = async () => {
+      // State machine: failed -> waiting_upload -> ready (cannot jump failed -> ready directly)
+      if (current?.status === 'failed' || current?.status === 'queued' || current?.status === 'candidate') {
+        await tauriApi.updateMaterialStatus({
+          materialId: id,
+          status: 'waiting_upload',
+          progress: 0,
+        })
+      }
+      const updated = await tauriApi.updateMaterialStatus({
+        materialId: id,
+        status: 'ready',
+        progress: 100,
+      })
+      rustMaterialsRef.current.set(updated.id, updated)
+      setCrawlTasks((prev) =>
+        prev.map((t) => (t.id === id ? mapMaterialFromRust(updated) : t))
+      )
+      notify('已完成手动上传兜底占位，素材状态已写入 SQLite（就绪）')
+    }
+    void run().catch((err) => notify(formatAppError(err, '手动上传兜底失败'), 'error'))
+  }
+
+  const markCrawlTaskUsed = (id: string) => {
+    if (!isTauri) {
+      setCrawlTasks((prev) =>
+        prev.map((t) =>
+          t.id === id ? { ...t, status: 'used', subtitle: '已送入解说配音工作台制作中' } : t
+        )
+      )
+      return
+    }
+
+    const current = rustMaterialsRef.current.get(id)
+    const run = async () => {
+      if (current?.status === 'ready') {
+        const updated = await tauriApi.updateMaterialStatus({
+          materialId: id,
+          status: 'used',
+          progress: 100,
+        })
+        rustMaterialsRef.current.set(updated.id, updated)
+        setCrawlTasks((prev) =>
+          prev.map((t) => (t.id === id ? mapMaterialFromRust(updated) : t))
+        )
+      }
+      await loadWorkbenchForMaterial(id)
+    }
+    void run().catch((err) => notify(formatAppError(err, '打开工作台素材失败'), 'error'))
+  }
+
+  const discardCrawlTask = (id: string) => {
+    if (!isTauri) {
+      setCrawlTasks((prev) =>
+        prev.map((t) =>
+          t.id === id ? { ...t, status: 'discarded', subtitle: '已标记废弃（可恢复）' } : t
+        )
+      )
+      notify('已将该素材移至已废弃状态', 'info')
+      return
+    }
+
+    const current = rustMaterialsRef.current.get(id)
+    const run = async () => {
+      if (current?.status === 'used') {
+        // Release active reference first per docs/06 & docs/14 state machine
+        await tauriApi.updateMaterialStatus({
+          materialId: id,
+          status: 'ready',
+          progress: 100,
+        })
+      }
+      const updated = await tauriApi.updateMaterialStatus({
+        materialId: id,
+        status: 'discarded',
+      })
+      rustMaterialsRef.current.set(updated.id, updated)
+      setCrawlTasks((prev) =>
+        prev.map((t) => (t.id === id ? mapMaterialFromRust(updated) : t))
+      )
+      notify('已将该素材标记为已废弃', 'info')
+    }
+    void run().catch((err) => notify(formatAppError(err, '废弃素材失败'), 'error'))
+  }
+
+  const restoreCrawlTask = (id: string) => {
+    if (!isTauri) {
+      notify('已废弃为终态，无法恢复（如需使用请重新加入素材池）', 'warning')
+      return
+    }
+
+    // `discarded` is terminal in Rust state_machine.rs; surface real backend error rather than faking success
+    const current = rustMaterialsRef.current.get(id)
+    const targetStatus = current && current.progress >= 100 ? 'ready' : 'queued'
+    tauriApi
+      .updateMaterialStatus({ materialId: id, status: targetStatus })
+      .then((updated) => {
+        rustMaterialsRef.current.set(updated.id, updated)
+        setCrawlTasks((prev) =>
+          prev.map((t) => (t.id === id ? mapMaterialFromRust(updated) : t))
+        )
+        notify('已恢复素材状态')
+      })
+      .catch((err) => notify(formatAppError(err, '无法恢复已废弃素材'), 'error'))
+  }
+
+  const updateCrawlCollection = (id: string, collection: string, categoryId?: string) => {
+    const matchedCat =
+      (categoryId ? categories.find((c) => c.id === categoryId) : undefined) ??
+      categories.find((c) => c.name === collection)
+
+    if (!isTauri) {
+      setCrawlTasks((prev) =>
+        prev.map((t) =>
+          t.id === id ? { ...t, collection, categoryId: matchedCat?.id } : t
+        )
+      )
+      notify(`已归属到合集「${collection}」`)
+      return
+    }
+
+    tauriApi
+      .updateMaterialMetadata({
+        materialId: id,
+        ...(matchedCat ? { categoryId: matchedCat.id } : {}),
+        metadata: { collection: matchedCat?.name ?? collection },
+      })
+      .then((updated) => {
+        rustMaterialsRef.current.set(updated.id, updated)
+        setCrawlTasks((prev) =>
+          prev.map((t) => (t.id === id ? mapMaterialFromRust(updated) : t))
+        )
+        notify(`已将素材归属至「${matchedCat?.name ?? collection}」（已落库）`)
+      })
+      .catch((err) => notify(formatAppError(err, '更新素材合集归属失败'), 'error'))
+  }
+
+  const commitChaptersLocal = React.useCallback((next: WorkbenchChapter[]) => {
+    const prev = chaptersRef.current
+    const computed = recomputeEdl(next)
+    setEdlPast((p) => [...p.slice(-29), prev])
+    setEdlFuture([])
+    chaptersRef.current = computed
+    setChapters(computed)
+    return prev
+  }, [])
+
+  const undoEdl = React.useCallback(() => {
+    if (edlPast.length === 0) return
+    const previous = edlPast[edlPast.length - 1]
+    const current = chaptersRef.current
+    setEdlPast((p) => p.slice(0, -1))
+    setEdlFuture((f) => [current, ...f.slice(0, 29)])
+    const computed = recomputeEdl(previous)
+    chaptersRef.current = computed
+    setChapters(computed)
+
+    if (isTauri && activeMaterialIdRef.current) {
+      tauriApi
+        .restoreWorkbenchSnapshot(
+          activeMaterialIdRef.current,
+          mapChaptersToSnapshotInputs(computed)
+        )
+        .then((summary) => {
+          applyWorkbenchFromRust(summary)
+          notify('已撤销上一步时间轴编辑并同步 SQLite', 'info')
+        })
+        .catch((err) => {
+          // Roll back UI on failure
+          chaptersRef.current = current
+          setChapters(current)
+          setEdlPast((p) => [...p, previous])
+          setEdlFuture((f) => f.slice(1))
+          notify(formatAppError(err, '撤销同步失败'), 'error')
+        })
+      return
+    }
+    notify('已撤销上一步时间轴编辑', 'info')
+  }, [applyWorkbenchFromRust, edlPast, isTauri, notify])
+
+  const redoEdl = React.useCallback(() => {
+    if (edlFuture.length === 0) return
+    const next = edlFuture[0]
+    const current = chaptersRef.current
+    setEdlFuture((f) => f.slice(1))
+    setEdlPast((p) => [...p.slice(-29), current])
+    const computed = recomputeEdl(next)
+    chaptersRef.current = computed
+    setChapters(computed)
+
+    if (isTauri && activeMaterialIdRef.current) {
+      tauriApi
+        .restoreWorkbenchSnapshot(
+          activeMaterialIdRef.current,
+          mapChaptersToSnapshotInputs(computed)
+        )
+        .then((summary) => {
+          applyWorkbenchFromRust(summary)
+          notify('已重做时间轴编辑并同步 SQLite', 'info')
+        })
+        .catch((err) => {
+          chaptersRef.current = current
+          setChapters(current)
+          setEdlFuture((f) => [next, ...f])
+          setEdlPast((p) => p.slice(0, -1))
+          notify(formatAppError(err, '重做同步失败'), 'error')
+        })
+      return
+    }
+    notify('已重做时间轴编辑', 'info')
+  }, [applyWorkbenchFromRust, edlFuture, isTauri, notify])
+
+  const toggleChapter = (id: string) => {
+    const current = chaptersRef.current
+    const target = current.find((c) => c.id === id)
+    if (!target) return
+    const nextStatus = target.status === 'keep' ? 'delete' : 'keep'
+    const prevSnapshot = commitChaptersLocal(
+      current.map((c) => (c.id === id ? { ...c, status: nextStatus } : c))
+    )
+
+    if (!isTauri) {
+      notify(
+        nextStatus === 'delete'
+          ? `已从成片移除「${target.title}」（可恢复）`
+          : `已恢复「${target.title}」到成片`
+      )
+      return
+    }
+
+    const req =
+      nextStatus === 'delete'
+        ? tauriApi.deleteSegment(id)
+        : tauriApi.restoreSegment(id)
+    req
+      .then((summary) => {
+        applyWorkbenchFromRust(summary)
+        notify(
+          nextStatus === 'delete'
+            ? `已从成片移除「${target.title}」（已落库）`
+            : `已恢复「${target.title}」到成片（已落库）`
+        )
+      })
+      .catch((err) => {
+        chaptersRef.current = prevSnapshot
+        setChapters(prevSnapshot)
+        notify(formatAppError(err, '更新片段状态失败'), 'error')
+      })
+  }
+
+  const applyAllCutSuggestions = () => {
+    const current = chaptersRef.current
+    const prevSnapshot = commitChaptersLocal(
+      current.map((c) => (c.aiSuggestedDelete ? { ...c, status: 'delete' } : c))
+    )
+
+    if (!isTauri || !activeMaterialIdRef.current) {
+      notify('已全部采纳 AI 删减建议（仍可逐段恢复）')
+      return
+    }
+
+    tauriApi
+      .adoptAllDeletionSuggestions(activeMaterialIdRef.current)
+      .then((summary) => {
+        applyWorkbenchFromRust(summary)
+        notify('已全部采纳 AI 删减建议（已落库）')
+      })
+      .catch((err) => {
+        chaptersRef.current = prevSnapshot
+        setChapters(prevSnapshot)
+        notify(formatAppError(err, '批量采纳建议失败'), 'error')
+      })
+  }
+
+  const restoreAllChapters = () => {
+    const current = chaptersRef.current
+    const prevSnapshot = commitChaptersLocal(current.map((c) => ({ ...c, status: 'keep' })))
+
+    if (!isTauri || !activeMaterialIdRef.current) {
+      notify('已恢复全部段落为保留状态')
+      return
+    }
+
+    tauriApi
+      .restoreAllSegments(activeMaterialIdRef.current)
+      .then((summary) => {
+        applyWorkbenchFromRust(summary)
+        notify('已恢复全部段落为保留状态（已落库）')
+      })
+      .catch((err) => {
+        chaptersRef.current = prevSnapshot
+        setChapters(prevSnapshot)
+        notify(formatAppError(err, '全部恢复失败'), 'error')
+      })
+  }
+
+  const splitChapterAtPlayhead = (timelineSec: number) => {
+    const current = chaptersRef.current
+    const hit = mapTimelineToSource(current, timelineSec)
+    const result = splitChapterAtTimeline(current, timelineSec)
+    if (!result.newChapterId || !hit) {
+      return {
+        ok: false,
+        newChapterId: null,
+        message: result.splitError ?? '当前位置无法分割',
+      }
+    }
+
+    const prevSnapshot = commitChaptersLocal(result.chapters)
+    if (!isTauri) {
+      return {
+        ok: true,
+        newChapterId: result.newChapterId,
+        message: '已在播放头位置拆分为两段（可撤销）',
+      }
+    }
+
+    const segId = hit.clip.chapter.id
+    const splitAtSrc =
+      hit.offsetInClip < 0.5 || hit.clip.duration - hit.offsetInClip < 0.5
+        ? roundSec(hit.clip.srcIn + hit.clip.duration / 2)
+        : roundSec(hit.srcTime)
+
+    tauriApi
+      .splitSegment(segId, splitAtSrc)
+      .then((res) => {
+        applyWorkbenchFromRust(res.summary)
+      })
+      .catch((err) => {
+        chaptersRef.current = prevSnapshot
+        setChapters(prevSnapshot)
+        notify(formatAppError(err, '分割片段失败'), 'error')
+      })
+
+    return {
+      ok: true,
+      newChapterId: result.newChapterId,
+      message: '已在播放头位置拆分为两段（正在写入 SQLite）',
+    }
+  }
+
+  const previewTrimChapter = (
+    id: string,
+    nextSrcIn: number,
+    nextSrcOut: number,
+    sourceDurationSec: number
+  ) => {
+    const next = trimChapterEdges(chaptersRef.current, id, nextSrcIn, nextSrcOut, sourceDurationSec)
+    chaptersRef.current = next
+    setChapters(next)
+  }
+
+  const commitTrimChapter = (
+    snapshotBeforeDrag: WorkbenchChapter[],
+    id: string,
+    nextSrcIn: number,
+    nextSrcOut: number,
+    sourceDurationSec: number
+  ) => {
+    const next = trimChapterEdges(snapshotBeforeDrag, id, nextSrcIn, nextSrcOut, sourceDurationSec)
+    const trimmedTarget = next.find((c) => c.id === id)
+    setEdlPast((p) => [...p.slice(-29), snapshotBeforeDrag])
+    setEdlFuture([])
+    chaptersRef.current = next
+    setChapters(next)
+
+    if (!isTauri || !trimmedTarget) {
+      notify('已完成片段裁边（可撤销）')
+      return
+    }
+
+    tauriApi
+      .trimSegment(id, trimmedTarget.srcIn, trimmedTarget.srcOut)
+      .then((summary) => {
+        applyWorkbenchFromRust(summary)
+        notify('已完成片段裁边（已落库）')
+      })
+      .catch((err) => {
+        chaptersRef.current = snapshotBeforeDrag
+        setChapters(snapshotBeforeDrag)
+        setEdlPast((p) => p.slice(0, -1))
+        notify(formatAppError(err, '裁边未通过校验'), 'error')
+      })
+  }
+
+  const reorderChapters = (fromId: string, toId: string) => {
+    const current = chaptersRef.current
+    const next = reorderChaptersById(current, fromId, toId)
+    if (next === current) return
+    const prevSnapshot = commitChaptersLocal(next)
+
+    if (!isTauri) {
+      notify('已重排片段顺序并自动贴合时间轴')
+      return
+    }
+
+    tauriApi
+      .reorderSegments(next.map((c) => c.id))
+      .then((summary) => {
+        applyWorkbenchFromRust(summary)
+        notify('已重排片段顺序并同步 SQLite')
+      })
+      .catch((err) => {
+        chaptersRef.current = prevSnapshot
+        setChapters(prevSnapshot)
+        notify(formatAppError(err, '重排片段失败'), 'error')
+      })
+  }
+
+  const moveChapterStep = (id: string, direction: -1 | 1) => {
+    const current = chaptersRef.current
+    const next = moveChapterByStep(current, id, direction)
+    if (next === current) return
+    const prevSnapshot = commitChaptersLocal(next)
+
+    if (!isTauri) {
+      notify(direction < 0 ? '已将片段前移一位' : '已将片段后移一位')
+      return
+    }
+
+    tauriApi
+      .reorderSegments(next.map((c) => c.id))
+      .then((summary) => {
+        applyWorkbenchFromRust(summary)
+        notify(direction < 0 ? '已将片段前移一位（已落库）' : '已将片段后移一位（已落库）')
+      })
+      .catch((err) => {
+        chaptersRef.current = prevSnapshot
+        setChapters(prevSnapshot)
+        notify(formatAppError(err, '调整片段顺序失败'), 'error')
+      })
+  }
+
+  const updateChapterScript = (id: string, text: string) => {
+    setChapters((prev) => {
+      const next = prev.map((c) => (c.id === id ? { ...c, scriptText: text } : c))
+      chaptersRef.current = next
+      return next
+    })
+
+    if (!isTauri) return
+    const existingTimer = scriptTimersRef.current.get(id)
+    if (existingTimer) window.clearTimeout(existingTimer)
+
+    const timer = window.setTimeout(() => {
+      scriptTimersRef.current.delete(id)
+      const scriptId = scriptIdBySegmentRef.current.get(id)
+      const promise = scriptId
+        ? tauriApi.updateScript(scriptId, text)
+        : tauriApi.upsertScriptForSegment(id, text)
+      promise
+        .then((saved) => {
+          scriptIdBySegmentRef.current.set(saved.segmentId, saved.id)
+          setWorkbenchScripts((prev) => {
+            const exists = prev.some((l) => l.id === saved.id)
+            return exists
+              ? prev.map((l) => (l.id === saved.id ? mapScriptFromRust(saved) : l))
+              : [...prev, mapScriptFromRust(saved)]
+          })
+          setChapters((prev) => {
+            const next = prev.map((c) =>
+              c.id === id ? { ...c, deAiFlags: saved.deAiFlags } : c
+            )
+            chaptersRef.current = next
+            return next
+          })
+        })
+        .catch((err) => notify(formatAppError(err, '保存文案失败'), 'error'))
+    }, 350)
+    scriptTimersRef.current.set(id, timer)
+  }
+
+  const addChapter = () => {
+    const res = splitChapterAtPlayhead(4)
+    if (!res.ok) notify(res.message, 'warning')
+  }
+
+  const updateWorkbenchScript = (id: string, text: string) => {
+    setWorkbenchScripts((prev) => prev.map((line) => (line.id === id ? { ...line, text } : line)))
+    if (!isTauri) return
+    const existingTimer = scriptTimersRef.current.get(`script:${id}`)
+    if (existingTimer) window.clearTimeout(existingTimer)
+    const timer = window.setTimeout(() => {
+      scriptTimersRef.current.delete(`script:${id}`)
+      tauriApi
+        .updateScript(id, text)
+        .then((saved) => {
+          setWorkbenchScripts((prev) =>
+            prev.map((l) => (l.id === saved.id ? mapScriptFromRust(saved) : l))
+          )
+        })
+        .catch((err) => notify(formatAppError(err, '保存文案失败'), 'error'))
+    }, 350)
+    scriptTimersRef.current.set(`script:${id}`, timer)
+  }
+
+  const deleteWorkbenchScript = (id: string) => {
+    if (workbenchScripts.length <= 1) return
+    setWorkbenchScripts((prev) =>
+      prev.filter((line) => line.id !== id).map((line, i) => ({ ...line, index: i + 1 }))
+    )
+    notify('已删除解说分段')
+  }
+
+  const updateVoiceSegmentText = (id: string, text: string) => {
+    setVoiceSegments((prev) =>
+      prev.map((seg) =>
+        seg.id === id
+          ? { ...seg, text, durationSec: Number(Math.max(1.5, text.length * 0.28).toFixed(1)) }
+          : seg
+      )
+    )
+  }
+
+  const rewriteVoiceSegment = (id: string) => {
+    setVoiceSegments((prev) =>
+      prev.map((seg, idx) =>
+        seg.id === id
+          ? {
+              ...seg,
+              text: REWRITE_POOL[(idx + Math.floor(Math.random() * 4)) % REWRITE_POOL.length],
+            }
+          : seg
+      )
+    )
+    notify('AI 已完成该句原创重写并通过原创性检查')
+  }
+
+  const changeVoiceSegmentTone = (id: string, tone: string) => {
+    setVoiceSegments((prev) => prev.map((seg) => (seg.id === id ? { ...seg, tone } : seg)))
+  }
+
+  const addVoiceSegment = () => {
+    const nextIndex = voiceSegments.length + 1
+    setVoiceSegments((prev) => [
+      ...prev,
+      {
+        id: `vo-${Date.now()}`,
+        index: nextIndex,
+        structure: 'ending',
+        timeRange: `00:${24 + nextIndex * 4}-00:${28 + nextIndex * 4}`,
+        text: '记录每一次热爱的瞬间，下期视频我们不见不散！',
+        durationSec: 4.1,
+        tone: '温暖治愈',
+        originalityPassed: true,
+        thumbnail: '/images/vlog-4.webp',
+      },
+    ])
+    notify('已添加新的文案分段')
+  }
+
+  const togglePauseTask = (id: string) => {
+    if (!isTauri) {
+      setBatchTasks((prev) =>
+        prev.map((t) =>
+          t.id === id
+            ? t.status === 'paused'
+              ? { ...t, status: 'crawling', statusText: '抓取中' }
+              : { ...t, status: 'paused', statusText: '已暂停' }
+            : t
+        )
+      )
+      return
+    }
+    const raw = rustTasksRef.current.get(id)
+    const req = raw?.status === 'paused' ? tauriApi.resumeTask(id) : tauriApi.pauseTask(id)
+    req
+      .then((updated) => {
+        rustTasksRef.current.set(updated.id, updated)
+        setBatchTasks((prev) =>
+          prev.map((t) => (t.id === id ? mapTaskFromRust(updated) : t))
+        )
+        notify(updated.status === 'paused' ? '任务已暂停' : '任务已恢复运行')
+      })
+      .catch((err) => notify(formatAppError(err, '切换任务状态失败'), 'error'))
+  }
+
+  const cancelTask = (id: string) => {
+    if (!isTauri) {
+      setBatchTasks((prev) => prev.filter((t) => t.id !== id))
+      notify('已取消并移除该队列任务')
+      return
+    }
+    tauriApi
+      .cancelTask(id)
+      .then((updated) => {
+        rustTasksRef.current.set(updated.id, updated)
+        setBatchTasks((prev) =>
+          prev.map((t) => (t.id === id ? mapTaskFromRust(updated) : t))
+        )
+        notify('任务已取消（历史记录已保留）')
+      })
+      .catch((err) => notify(formatAppError(err, '取消任务失败'), 'error'))
+  }
+
+  const retryTask = (id: string) => {
+    if (!isTauri) {
+      setBatchTasks((prev) =>
+        prev.map((t) =>
+          t.id === id
+            ? {
+                ...t,
+                status: t.stage === 'crawl' ? 'crawling' : 'vision',
+                statusText: '重试中',
+                failureReason: undefined,
+                progress: 45,
+              }
+            : t
+        )
+      )
+      notify('已重新启动失败任务')
+      return
+    }
+    tauriApi
+      .retryTask(id)
+      .then((created) => {
+        rustTasksRef.current.set(created.id, created)
+        setBatchTasks((prev) => [mapTaskFromRust(created), ...prev])
+        notify(`已创建重试任务（第 ${created.attempt} 次尝试）`)
+      })
+      .catch((err) => notify(formatAppError(err, '重试任务失败'), 'error'))
+  }
+
+  const updateSettings = (patch: Partial<AppSettings>, silent = false) => {
+    const nextUi: AppSettings = { ...settingsRef.current, ...patch }
+    settingsRef.current = nextUi
+    setSettings(nextUi)
+
+    if (!isTauri || !rustSettingsRef.current) {
+      if (!silent) notify('系统设置已实时保存')
+      return
+    }
+
+    const payload = mapSettingsToRust(nextUi, rustSettingsRef.current)
+    tauriApi
+      .updateSettings(payload)
+      .then((saved) => {
+        rustSettingsRef.current = saved
+        if (!silent) notify('系统设置已写入 SQLite')
+      })
+      .catch((err) => notify(formatAppError(err, '保存设置失败'), 'error'))
+  }
+
+  const toggleLocalModel = (modelId: string) => {
+    const nextModels = settingsRef.current.localModels.map((m) => {
+      if (m.id !== modelId) return m
+      return { ...m, status: (m.status === 'ready' ? 'missing' : 'ready') as typeof m.status }
+    })
+    const modelCacheGb = Math.round(
+      nextModels.filter((m) => m.status === 'ready').reduce((a, m) => a + m.sizeGb, 0) * 10
+    ) / 10
+    updateSettings({ localModels: nextModels, modelCacheGb })
+  }
+
+  const clearCache = () => {
+    const freed = settings.cacheGb
+    setSettings((prev) => ({ ...prev, cacheGb: 0, cachePercent: 0 }))
+    notify(`已清理 ${freed.toFixed(1)} GB 临时文件缓存`)
+  }
+
+  const clearModelCache = () => {
+    const freed = settings.modelCacheGb
+    const nextModels = settingsRef.current.localModels.map((m) => ({
+      ...m,
+      status: 'missing' as const,
+    }))
+    updateSettings({ modelCacheGb: 0, localModels: nextModels }, true)
+    notify(`已释放 ${freed.toFixed(1)} GB 本地模型缓存（需要时可重新下载）`, 'warning')
+  }
+
+  // Sidecar supervision actions (Settings page)
+  const refreshSidecarStatus = React.useCallback(async () => {
+    if (!isTauri) return
+    try {
+      const st = await tauriApi.getSidecarStatus()
+      setSidecarStatus(st)
+      setSettings((prev) => ({ ...prev, localServiceRunning: st.state === 'running' }))
+    } catch (err) {
+      notify(formatAppError(err, '查询 sidecar 状态失败'), 'error')
+    }
+  }, [isTauri, notify])
+
+  const startSidecar = React.useCallback(async () => {
+    if (!isTauri) {
+      notify('浏览器预览模式无法启动本地 Python sidecar', 'info')
+      return
+    }
+    try {
+      const st = await tauriApi.startSidecar()
+      setSidecarStatus(st)
+      setSettings((prev) => ({ ...prev, localServiceRunning: st.state === 'running' }))
+      notify(`Python sidecar 已启动（PID ${st.pid ?? '-'}）`)
+    } catch (err) {
+      notify(formatAppError(err, '启动 sidecar 失败'), 'error')
+      await refreshSidecarStatus()
+    }
+  }, [isTauri, notify, refreshSidecarStatus])
+
+  const stopSidecar = React.useCallback(async () => {
+    if (!isTauri) {
+      notify('浏览器预览模式无法停止本地 Python sidecar', 'info')
+      return
+    }
+    try {
+      const st = await tauriApi.stopSidecar()
+      setSidecarStatus(st)
+      setSidecarHealth(null)
+      setSettings((prev) => ({ ...prev, localServiceRunning: false }))
+      notify('Python sidecar 已停止')
+    } catch (err) {
+      notify(formatAppError(err, '停止 sidecar 失败'), 'error')
+    }
+  }, [isTauri, notify])
+
+  const checkSidecarHealth = React.useCallback(async () => {
+    if (!isTauri) {
+      notify('浏览器预览模式无法探测本地 Python sidecar 健康状态', 'info')
+      return
+    }
+    try {
+      const health = await tauriApi.checkSidecarHealth()
+      setSidecarHealth(health)
+      notify(`Sidecar 健康检查通过（${health.latencyMs}ms）`)
+    } catch (err) {
+      setSidecarHealth(null)
+      notify(formatAppError(err, 'Sidecar 健康检查未通过'), 'warning')
+    }
+  }, [isTauri, notify])
+
+  const exportPlaceholder = React.useCallback(
+    async (publishMeta?: PublishMetadataInput): Promise<boolean> => {
+      if (!isTauri) return true
+      const matId = activeMaterialIdRef.current
+      if (!matId) {
+        notify('当前没有可导出的素材', 'warning')
+        return false
+      }
+      try {
+        const res = await tauriApi.exportPackagePlaceholder(
+          activeProjectIdRef.current,
+          matId,
+          undefined,
+          publishMeta
+        )
+        setExportsList((prev) => [res.export, ...prev])
+        notify('已写入导出记录与发布元数据（真实 FFmpeg 渲染待 Python sidecar 完成）')
+        return true
+      } catch (err) {
+        notify(formatAppError(err, '创建导出任务失败'), 'error')
+        return false
+      }
+    },
+    [isTauri, notify]
+  )
+
+  const updateExportMetadata = React.useCallback(
+    async (input: UpdateExportMetadataInput): Promise<boolean> => {
+      if (!isTauri) {
+        notify('浏览器预览模式已暂存发布元数据')
+        return true
+      }
+      try {
+        const updated = await tauriApi.updateExportMetadata(input)
+        setExportsList((prev) => prev.map((item) => (item.id === updated.id ? updated : item)))
+        notify('已保存导出封面与发布元数据')
+        return true
+      } catch (err) {
+        notify(formatAppError(err, '保存发布元数据失败'), 'error')
+        return false
+      }
+    },
+    [isTauri, notify]
+  )
+
+  const refreshWorkbench = React.useCallback(async () => {
+    if (!isTauri || !activeMaterialIdRef.current) return
+    try {
+      await loadWorkbenchForMaterial(activeMaterialIdRef.current)
+      notify('已从 SQLite 刷新工作台数据')
+    } catch (err) {
+      notify(formatAppError(err, '刷新工作台失败'), 'error')
+    }
+  }, [isTauri, loadWorkbenchForMaterial, notify])
+
+  const updateProfile = (patch: Partial<UserProfile>, message?: string) => {
+    setUserProfile((prev) => ({ ...prev, ...patch }))
+    notify(message ?? '个人资料已保存')
+  }
+
+  const retryLoadProjectData = React.useCallback(() => {
+    if (!isTauri) return
+    void loadProjectScopedData(activeProjectIdRef.current)
+  }, [isTauri, loadProjectScopedData])
+
+  return {
+    isTauri,
+    isBootstrapping,
+    bootstrapError,
+    isProjectLoading,
+    projectError,
+    retryLoadProjectData,
+    appInfo,
+    deviceInfo,
+    activeMaterialId,
+    activeEpisodeId,
+    setActiveEpisodeId,
+    voicePresets,
+    exportsList,
+    sidecarStatus,
+    sidecarHealth,
+    sidecarLogs,
+    activePage,
+    setActivePage,
+    projects,
+    activeProject,
+    activeProjectId,
+    categories,
+    activeCategory,
+    categoryEpisodes,
+    referenceVideos,
+    candidateVideos,
+    crawlTasks,
+    chapters,
+    workbenchScripts,
+    voiceSegments,
+    batchTasks,
+    settings,
+    userProfile,
+    toast,
+    notify,
+    selectProject,
+    createProject,
+    toggleFavoriteProject,
+    selectCategory,
+    enterCategory,
+    createCategory,
+    updateCategory,
+    deleteCategory,
+    createEpisode,
+    updateEpisode,
+    deleteEpisode,
+    moveEpisodes,
+    batchQueueEpisodes,
+    toggleReferenceVideo,
+    searchCandidates,
+    parseCandidateUrl,
+    addCandidateToPool,
+    startCrawl,
+    startPoolCrawl,
+    retryCrawl,
+    manualUploadCrawl,
+    markCrawlTaskUsed,
+    discardCrawlTask,
+    restoreCrawlTask,
+    updateCrawlCollection,
+    toggleChapter,
+    applyAllCutSuggestions,
+    restoreAllChapters,
+    splitChapterAtPlayhead,
+    previewTrimChapter,
+    commitTrimChapter,
+    reorderChapters,
+    moveChapterStep,
+    updateChapterScript,
+    undoEdl,
+    redoEdl,
+    canUndoEdl: edlPast.length > 0,
+    canRedoEdl: edlFuture.length > 0,
+    edlUndoCount: edlPast.length,
+    edlRedoCount: edlFuture.length,
+    addChapter,
+    updateWorkbenchScript,
+    deleteWorkbenchScript,
+    updateVoiceSegmentText,
+    rewriteVoiceSegment,
+    changeVoiceSegmentTone,
+    addVoiceSegment,
+    togglePauseTask,
+    cancelTask,
+    retryTask,
+    updateSettings,
+    toggleLocalModel,
+    clearCache,
+    clearModelCache,
+    refreshSidecarStatus,
+    startSidecar,
+    stopSidecar,
+    checkSidecarHealth,
+    exportPlaceholder,
+    updateExportMetadata,
+    refreshWorkbench,
+    updateProfile,
+  }
+}

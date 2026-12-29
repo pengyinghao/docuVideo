@@ -1,0 +1,266 @@
+import * as React from 'react'
+import { WorkbenchHeader } from '@/components/features/workbench/WorkbenchHeader'
+import { ChaptersPanel } from '@/components/features/workbench/ChaptersPanel'
+import { VideoPreviewStage } from '@/components/features/workbench/VideoPreviewStage'
+import { ScriptVoicePanel } from '@/components/features/workbench/ScriptVoicePanel'
+import { MultiTrackTimeline } from '@/components/features/workbench/MultiTrackTimeline'
+import { useTimelinePlayer } from '@/hooks/useTimelinePlayer'
+import { getEdlTotals } from '@/lib/edl'
+import type { VoicePresetItem, WorkbenchChapter } from '@/types/app'
+
+interface WorkbenchPageProps {
+  projectName: string
+  categoryName: string
+  episodeTitle?: string
+  defaultVoiceId: string
+  voicePresets?: VoicePresetItem[]
+  chapters: WorkbenchChapter[]
+  canUndo: boolean
+  canRedo: boolean
+  undoCount: number
+  redoCount: number
+  onUndo: () => void
+  onRedo: () => void
+  onToggleChapter: (id: string) => void
+  onApplyAllCuts: () => void
+  onRestoreAllChapters: () => void
+  onSplitAtTimeline: (timelineSec: number) => {
+    ok: boolean
+    newChapterId: string | null
+    message: string
+  }
+  onTrimPreview: (
+    id: string,
+    nextSrcIn: number,
+    nextSrcOut: number,
+    sourceDurationSec: number
+  ) => void
+  onTrimCommit: (
+    snapshotBeforeDrag: WorkbenchChapter[],
+    id: string,
+    nextSrcIn: number,
+    nextSrcOut: number,
+    sourceDurationSec: number
+  ) => void
+  onReorderChapters: (fromId: string, toId: string) => void
+  onMoveChapterStep: (id: string, direction: -1 | 1) => void
+  onUpdateChapterScript: (id: string, text: string) => void
+  onChangeDefaultVoice: (voiceId: string) => void
+  onGoExport: () => void
+  onNotify: (msg: string) => void
+}
+
+export function WorkbenchPage({
+  projectName,
+  categoryName,
+  episodeTitle,
+  defaultVoiceId,
+  voicePresets,
+  chapters,
+  canUndo,
+  canRedo,
+  undoCount,
+  redoCount,
+  onUndo,
+  onRedo,
+  onToggleChapter,
+  onApplyAllCuts,
+  onRestoreAllChapters,
+  onSplitAtTimeline,
+  onTrimPreview,
+  onTrimCommit,
+  onReorderChapters,
+  onMoveChapterStep,
+  onUpdateChapterScript,
+  onChangeDefaultVoice,
+  onGoExport,
+  onNotify,
+}: WorkbenchPageProps) {
+  const [title, setTitle] = React.useState(episodeTitle ?? `${categoryName} 第27集`)
+  const [activeChapterId, setActiveChapterId] = React.useState(
+    chapters.find((c) => c.status === 'keep')?.id ?? chapters[0]?.id ?? ''
+  )
+  const [narrationVolume, setNarrationVolume] = React.useState(82)
+  const [originalVolume, setOriginalVolume] = React.useState(28)
+  const [originalMuted, setOriginalMuted] = React.useState(false)
+  const [showSubtitles, setShowSubtitles] = React.useState(true)
+  const [aspectRatio, setAspectRatio] = React.useState('source')
+  const trimSnapshotRef = React.useRef<WorkbenchChapter[] | null>(null)
+
+  React.useEffect(() => {
+    if (episodeTitle) setTitle(episodeTitle)
+  }, [episodeTitle])
+
+  const player = useTimelinePlayer({
+    chapters,
+    narrationVolume,
+    originalVolume,
+    originalMuted,
+    onActiveClipChange: (id) => setActiveChapterId(id),
+  })
+
+  React.useEffect(() => {
+    if (!chapters.some((c) => c.id === activeChapterId)) {
+      setActiveChapterId(chapters[0]?.id ?? '')
+    }
+  }, [chapters, activeChapterId])
+
+  const edlTotals = React.useMemo(
+    () => getEdlTotals(chapters, player.sourceDurationSec),
+    [chapters, player.sourceDurationSec]
+  )
+
+  const activeChapter =
+    chapters.find((c) => c.id === activeChapterId) ??
+    player.keepClips[0]?.chapter ??
+    chapters[0]
+
+  const handleSelectChapter = React.useCallback(
+    (id: string) => {
+      setActiveChapterId(id)
+      player.jumpToChapter(id)
+    },
+    [player]
+  )
+
+  const handleSplitAtPlayhead = React.useCallback(() => {
+    const res = onSplitAtTimeline(player.timelineSec)
+    if (res.ok && res.newChapterId) {
+      setActiveChapterId(res.newChapterId)
+    }
+    onNotify(res.message)
+  }, [onNotify, onSplitAtTimeline, player.timelineSec])
+
+  const handleTrimPreview = React.useCallback(
+    (id: string, nextSrcIn: number, nextSrcOut: number) => {
+      if (!trimSnapshotRef.current) {
+        trimSnapshotRef.current = chapters
+      }
+      onTrimPreview(id, nextSrcIn, nextSrcOut, player.sourceDurationSec)
+    },
+    [chapters, onTrimPreview, player.sourceDurationSec]
+  )
+
+  const handleTrimCommit = React.useCallback(
+    (id: string, nextSrcIn: number, nextSrcOut: number) => {
+      const snapshot = trimSnapshotRef.current ?? chapters
+      trimSnapshotRef.current = null
+      onTrimCommit(snapshot, id, nextSrcIn, nextSrcOut, player.sourceDurationSec)
+    },
+    [chapters, onTrimCommit, player.sourceDurationSec]
+  )
+
+  return (
+    <div className="mx-auto max-w-[1440px] space-y-3.5">
+      <WorkbenchHeader
+        title={title}
+        projectName={projectName}
+        styleLabel={categoryName}
+        sourceTotalSec={edlTotals.sourceTotalSec}
+        keptTotalSec={edlTotals.keptTotalSec}
+        compressionRatio={edlTotals.compressionRatio}
+        isPlaying={player.isPlaying}
+        onTitleChange={setTitle}
+        onTogglePreview={() => {
+          const wasPlaying = player.isPlaying
+          player.togglePlay()
+          onNotify(
+            wasPlaying ? '已暂停 EDL 预览播放' : '开始按 EDL 顺序播放（自动跳过已删除段）'
+          )
+        }}
+        onGoExport={onGoExport}
+      />
+
+      <div className="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
+        <ChaptersPanel
+          chapters={chapters}
+          activeChapterId={activeChapter?.id ?? ''}
+          suggestedCount={edlTotals.suggestedCount}
+          suggestedSavedSec={edlTotals.suggestedSavedSec}
+          deletedCount={edlTotals.deletedCount}
+          deletedSec={edlTotals.deletedSec}
+          onSelectChapter={handleSelectChapter}
+          onToggleChapter={onToggleChapter}
+          onApplyAllCuts={onApplyAllCuts}
+          onRestoreAll={onRestoreAllChapters}
+          onAddChapter={handleSplitAtPlayhead}
+        />
+
+        <VideoPreviewStage
+          videoRef={player.videoRef}
+          narrationRef={player.narrationRef}
+          subtitle={activeChapter?.scriptText ?? ''}
+          sceneSummary={
+            activeChapter?.sceneSummary ?? '请点击左侧分段以查看该段画面的简述信息。'
+          }
+          activeChapterTitle={activeChapter?.title ?? '未选中分段'}
+          activeChapterRange={activeChapter?.range ?? '--:--'}
+          isActiveChapterDeleted={activeChapter?.status === 'delete'}
+          timelineSec={player.timelineSec}
+          keptTotalSec={edlTotals.keptTotalSec}
+          isPlaying={player.isPlaying}
+          showSubtitles={showSubtitles}
+          narrationVolume={narrationVolume}
+          originalMuted={originalMuted}
+          originalVolume={originalVolume}
+          aspectRatio={aspectRatio}
+          onTogglePlay={player.togglePlay}
+          onToggleSubtitles={() => setShowSubtitles((s) => !s)}
+          onNarrationVolumeChange={setNarrationVolume}
+          onToggleOriginalMuted={() => setOriginalMuted((m) => !m)}
+          onOriginalVolumeChange={setOriginalVolume}
+          onAspectRatioChange={setAspectRatio}
+        />
+
+        <ScriptVoicePanel
+          chapters={chapters}
+          activeChapterId={activeChapter?.id ?? ''}
+          activeSceneSummary={
+            activeChapter?.sceneSummary ?? '请选择左侧删减建议分段查看画面简述。'
+          }
+          selectedVoiceId={defaultVoiceId}
+          voicePresets={voicePresets}
+          auditioningChapterId={player.auditioningChapterId}
+          onSelectVoiceId={onChangeDefaultVoice}
+          onSelectChapter={handleSelectChapter}
+          onUpdateChapterScript={onUpdateChapterScript}
+          onToggleChapter={onToggleChapter}
+          onAuditionChapter={player.auditionChapterAudio}
+          onNotify={onNotify}
+        />
+      </div>
+
+      <MultiTrackTimeline
+        chapters={chapters}
+        keepClips={player.keepClips}
+        activeChapterId={activeChapter?.id ?? ''}
+        timelineSec={player.timelineSec}
+        sourceTotalSec={edlTotals.sourceTotalSec}
+        keptTotalSec={edlTotals.keptTotalSec}
+        sourceDurationSec={player.sourceDurationSec}
+        deletedCount={edlTotals.deletedCount}
+        compressionRatio={edlTotals.compressionRatio}
+        isPlaying={player.isPlaying}
+        originalMuted={originalMuted}
+        auditioningChapterId={player.auditioningChapterId}
+        canUndo={canUndo}
+        canRedo={canRedo}
+        undoCount={undoCount}
+        redoCount={redoCount}
+        onUndo={onUndo}
+        onRedo={onRedo}
+        onSeek={(sec) => player.seekToTimeline(sec)}
+        onSelectChapter={handleSelectChapter}
+        onToggleChapter={onToggleChapter}
+        onSplitAtPlayhead={handleSplitAtPlayhead}
+        onTrimPreview={handleTrimPreview}
+        onTrimCommit={handleTrimCommit}
+        onReorderChapters={onReorderChapters}
+        onMoveChapterStep={onMoveChapterStep}
+        onToggleOriginalMuted={() => setOriginalMuted((m) => !m)}
+        onAuditionChapter={player.auditionChapterAudio}
+        onNotify={onNotify}
+      />
+    </div>
+  )
+}

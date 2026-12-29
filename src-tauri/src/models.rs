@@ -1,0 +1,1070 @@
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
+
+use crate::error::AppError;
+
+// ---------------------------------------------------------------------------
+// Core domain enums
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaterialStatus {
+    Candidate,
+    Queued,
+    Crawling,
+    WaitingUpload,
+    Ready,
+    Used,
+    Discarded,
+    Failed,
+}
+
+impl MaterialStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Candidate => "candidate",
+            Self::Queued => "queued",
+            Self::Crawling => "crawling",
+            Self::WaitingUpload => "waiting_upload",
+            Self::Ready => "ready",
+            Self::Used => "used",
+            Self::Discarded => "discarded",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl fmt::Display for MaterialStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MaterialStatus {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "candidate" => Ok(Self::Candidate),
+            "queued" => Ok(Self::Queued),
+            "crawling" => Ok(Self::Crawling),
+            "waiting_upload" | "waiting-upload" => Ok(Self::WaitingUpload),
+            "ready" => Ok(Self::Ready),
+            "used" => Ok(Self::Used),
+            "discarded" => Ok(Self::Discarded),
+            "failed" => Ok(Self::Failed),
+            other => Err(AppError::validation(format!(
+                "Unknown material status: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RightsStatus {
+    Unknown,
+    Cc,
+    Authorized,
+    Restricted,
+}
+
+impl RightsStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Cc => "cc",
+            Self::Authorized => "authorized",
+            Self::Restricted => "restricted",
+        }
+    }
+}
+
+impl FromStr for RightsStatus {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "unknown" => Ok(Self::Unknown),
+            "cc" => Ok(Self::Cc),
+            "authorized" => Ok(Self::Authorized),
+            "restricted" => Ok(Self::Restricted),
+            other => Err(AppError::validation(format!(
+                "Unknown rights status: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    Crawl,
+    Analyze,
+    Suggest,
+    Prune,
+    Script,
+    Voice,
+    Subtitle,
+    Render,
+    Export,
+}
+
+impl TaskKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Crawl => "crawl",
+            Self::Analyze => "analyze",
+            Self::Suggest => "suggest",
+            Self::Prune => "prune",
+            Self::Script => "script",
+            Self::Voice => "voice",
+            Self::Subtitle => "subtitle",
+            Self::Render => "render",
+            Self::Export => "export",
+        }
+    }
+}
+
+impl FromStr for TaskKind {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "crawl" => Ok(Self::Crawl),
+            "analyze" => Ok(Self::Analyze),
+            "suggest" => Ok(Self::Suggest),
+            "prune" => Ok(Self::Prune),
+            "script" => Ok(Self::Script),
+            "voice" => Ok(Self::Voice),
+            "subtitle" => Ok(Self::Subtitle),
+            "render" => Ok(Self::Render),
+            "export" => Ok(Self::Export),
+            other => Err(AppError::validation(format!("Unknown task kind: {other}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Queued,
+    Running,
+    Paused,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl TaskStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl fmt::Display for TaskStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TaskStatus {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "queued" => Ok(Self::Queued),
+            "running" => Ok(Self::Running),
+            "paused" => Ok(Self::Paused),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(AppError::validation(format!(
+                "Unknown task status: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasonType {
+    Keep,
+    Filler,
+    Repeat,
+    NoInfo,
+    Slow,
+}
+
+impl ReasonType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Filler => "filler",
+            Self::Repeat => "repeat",
+            Self::NoInfo => "no_info",
+            Self::Slow => "slow",
+        }
+    }
+}
+
+impl FromStr for ReasonType {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "keep" => Ok(Self::Keep),
+            "filler" => Ok(Self::Filler),
+            "repeat" => Ok(Self::Repeat),
+            "no_info" | "noInfo" => Ok(Self::NoInfo),
+            "slow" => Ok(Self::Slow),
+            other => Err(AppError::validation(format!(
+                "Unknown reason type: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SegmentStatus {
+    Keep,
+    Delete,
+}
+
+impl SegmentStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Delete => "delete",
+        }
+    }
+}
+
+impl fmt::Display for SegmentStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SegmentStatus {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "keep" => Ok(Self::Keep),
+            "delete" => Ok(Self::Delete),
+            other => Err(AppError::validation(format!(
+                "Unknown segment status: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EpisodeStatus {
+    Crawling,
+    Exported,
+    Published,
+    Pending,
+}
+
+impl EpisodeStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Crawling => "crawling",
+            Self::Exported => "exported",
+            Self::Published => "published",
+            Self::Pending => "pending",
+        }
+    }
+}
+
+impl FromStr for EpisodeStatus {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "crawling" => Ok(Self::Crawling),
+            "exported" => Ok(Self::Exported),
+            "published" => Ok(Self::Published),
+            "pending" => Ok(Self::Pending),
+            other => Err(AppError::validation(format!(
+                "Unknown episode status: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublishStatus {
+    Draft,
+    Ready,
+    Exported,
+    Published,
+}
+
+impl PublishStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Ready => "ready",
+            Self::Exported => "exported",
+            Self::Published => "published",
+        }
+    }
+}
+
+impl FromStr for PublishStatus {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "draft" => Ok(Self::Draft),
+            "ready" => Ok(Self::Ready),
+            "exported" => Ok(Self::Exported),
+            "published" => Ok(Self::Published),
+            other => Err(AppError::validation(format!(
+                "Unknown publish status: {other}"
+            ))),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core entities
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub group_name: String,
+    pub avatar: String,
+    pub is_favorite: bool,
+    pub budget_used: f64,
+    pub budget_limit: f64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateProjectInput {
+    pub name: String,
+    pub group_name: Option<String>,
+    pub avatar: Option<String>,
+    pub is_favorite: Option<bool>,
+    pub budget_limit: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Category {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    pub subtitle: String,
+    pub cover: String,
+    pub style_version: String,
+    pub episode_count: i64,
+    pub published_count: i64,
+    pub latest_episode: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateCategoryInput {
+    pub project_id: String,
+    pub name: String,
+    pub subtitle: Option<String>,
+    pub cover: Option<String>,
+    pub style_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCategoryInput {
+    pub category_id: String,
+    pub name: Option<String>,
+    pub subtitle: Option<String>,
+    pub cover: Option<String>,
+    pub style_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Episode {
+    pub id: String,
+    pub project_id: String,
+    pub category_id: String,
+    pub episode_number: i64,
+    pub number_label: String,
+    pub title: String,
+    pub description: String,
+    pub status: EpisodeStatus,
+    pub duration: String,
+    pub published_at: String,
+    pub metric_label: String,
+    pub metric_trend: String,
+    pub sparkline: Vec<i32>,
+    pub thumbnail: String,
+    pub material_id: Option<String>,
+    pub cover_path: String,
+    pub publish_title: String,
+    pub publish_tags: Vec<String>,
+    pub ai_disclosure: bool,
+    pub ai_disclosure_text: String,
+    pub publish_status: PublishStatus,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateEpisodeInput {
+    pub project_id: String,
+    pub category_id: String,
+    pub episode_number: Option<i64>,
+    pub number_label: Option<String>,
+    pub title: String,
+    pub description: Option<String>,
+    pub status: Option<EpisodeStatus>,
+    pub duration: Option<String>,
+    pub thumbnail: Option<String>,
+    pub material_id: Option<String>,
+    pub cover_path: Option<String>,
+    pub publish_title: Option<String>,
+    pub publish_tags: Option<Vec<String>>,
+    pub ai_disclosure: Option<bool>,
+    pub ai_disclosure_text: Option<String>,
+    pub publish_status: Option<PublishStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateEpisodeInput {
+    pub episode_id: String,
+    pub category_id: Option<String>,
+    pub episode_number: Option<i64>,
+    pub number_label: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub status: Option<EpisodeStatus>,
+    pub duration: Option<String>,
+    pub published_at: Option<String>,
+    pub thumbnail: Option<String>,
+    pub material_id: Option<String>,
+    pub cover_path: Option<String>,
+    pub publish_title: Option<String>,
+    pub publish_tags: Option<Vec<String>>,
+    pub ai_disclosure: Option<bool>,
+    pub ai_disclosure_text: Option<String>,
+    pub publish_status: Option<PublishStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueEpisodesInput {
+    pub project_id: Option<String>,
+    pub category_id: Option<String>,
+    pub episode_ids: Option<Vec<String>>,
+    pub kind: Option<TaskKind>,
+    pub stage: Option<String>,
+    pub model_used: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Material {
+    pub id: String,
+    pub project_id: String,
+    pub category_id: Option<String>,
+    pub episode_id: Option<String>,
+    pub source_url: String,
+    pub title: String,
+    pub duration_sec: f64,
+    pub thumbnail: String,
+    pub status: MaterialStatus,
+    pub progress: i32,
+    pub error_message: Option<String>,
+    pub rights_status: RightsStatus,
+    pub fingerprint: Option<String>,
+    pub file_path: Option<String>,
+    pub metadata: serde_json::Value,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddMaterialInput {
+    pub project_id: String,
+    pub category_id: Option<String>,
+    pub episode_id: Option<String>,
+    pub source_url: String,
+    pub title: String,
+    pub duration_sec: Option<f64>,
+    pub thumbnail: Option<String>,
+    pub status: Option<MaterialStatus>,
+    pub rights_status: Option<RightsStatus>,
+    pub file_path: Option<String>,
+    pub metadata: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateMaterialStatusInput {
+    pub material_id: String,
+    pub status: MaterialStatus,
+    pub progress: Option<i32>,
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateMaterialMetadataInput {
+    pub material_id: String,
+    pub category_id: Option<String>,
+    pub clear_category: Option<bool>,
+    pub episode_id: Option<String>,
+    pub clear_episode: Option<bool>,
+    pub title: Option<String>,
+    pub thumbnail: Option<String>,
+    pub rights_status: Option<RightsStatus>,
+    pub metadata: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkbenchSegment {
+    pub id: String,
+    pub project_id: String,
+    pub material_id: String,
+    pub idx: i32,
+    pub timeline_order: i32,
+    pub track: String,
+    pub title: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub src_in_sec: f64,
+    pub src_out_sec: f64,
+    pub time_range: String,
+    pub duration_sec: f64,
+    pub thumbnail: String,
+    pub audio_src: String,
+    pub scene_summary: String,
+    pub reason_type: ReasonType,
+    pub reason: String,
+    pub confidence: i32,
+    pub estimated_saved_sec: f64,
+    pub ai_suggested_delete: bool,
+    pub is_kept: bool,
+    pub status: SegmentStatus,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentSnapshotInput {
+    pub id: String,
+    pub title: String,
+    pub src_in_sec: f64,
+    pub src_out_sec: f64,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub timeline_order: i32,
+    pub track: String,
+    pub thumbnail: String,
+    pub audio_src: String,
+    pub scene_summary: String,
+    pub reason_type: ReasonType,
+    pub reason: String,
+    pub confidence: i32,
+    pub estimated_saved_sec: f64,
+    pub ai_suggested_delete: bool,
+    pub status: SegmentStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkbenchSummary {
+    pub material_id: String,
+    pub segments: Vec<WorkbenchSegment>,
+    pub original_duration_sec: f64,
+    pub kept_duration_sec: f64,
+    pub deleted_duration_sec: f64,
+    pub ai_suggested_delete_count: usize,
+    pub ai_suggested_saved_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditSummary {
+    pub material_id: String,
+    pub original_duration_sec: f64,
+    pub edited_duration_sec: f64,
+    pub deleted_duration_sec: f64,
+    pub total_segment_count: usize,
+    pub kept_segment_count: usize,
+    pub deleted_segment_count: usize,
+    pub compression_ratio: f64,
+    pub retention_ratio: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitSegmentResult {
+    pub left: WorkbenchSegment,
+    pub right: WorkbenchSegment,
+    pub summary: WorkbenchSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EdlClip {
+    pub segment_id: String,
+    pub order: i32,
+    pub track: String,
+    pub title: String,
+    pub src_in_sec: f64,
+    pub src_out_sec: f64,
+    pub duration_sec: f64,
+    pub timeline_in_sec: f64,
+    pub timeline_out_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EdlDocument {
+    pub version: String,
+    pub project_id: String,
+    pub material_id: String,
+    pub source_path: Option<String>,
+    pub original_duration_sec: f64,
+    pub edited_duration_sec: f64,
+    pub deleted_duration_sec: f64,
+    pub compression_ratio: f64,
+    pub clips: Vec<EdlClip>,
+    pub generated_at: String,
+}
+
+// ---------------------------------------------------------------------------
+// Python Sidecar Internal Callback Payloads
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskProgressCallback {
+    pub status: Option<TaskStatus>,
+    pub stage: Option<String>,
+    pub progress: i32,
+    pub model_used: Option<String>,
+    pub message: Option<String>,
+    pub payload: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCompleteCallback {
+    pub stage: Option<String>,
+    pub model_used: Option<String>,
+    pub message: Option<String>,
+    pub result_payload: Option<serde_json::Value>,
+    #[serde(default)]
+    pub actual_cost: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskFailCallback {
+    pub error_code: String,
+    pub error_message: String,
+    pub stage: Option<String>,
+    #[serde(default)]
+    pub actual_cost: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaterialResultCallback {
+    pub status: Option<MaterialStatus>,
+    pub file_path: Option<String>,
+    pub duration_sec: Option<f64>,
+    pub fingerprint: Option<String>,
+    pub error_message: Option<String>,
+    pub metadata: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResultCallback {
+    pub status: String,
+    pub package_path: Option<String>,
+    pub metadata: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptLine {
+    pub id: String,
+    pub segment_id: String,
+    pub idx: i32,
+    pub text: String,
+    pub time_range: String,
+    pub char_count: i32,
+    pub target_sec: f64,
+    pub originality_score: i32,
+    pub de_ai_flags: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoicePreset {
+    pub id: String,
+    pub name: String,
+    pub gender_label: String,
+    pub style_tag: String,
+    pub description: String,
+    pub sample_text: String,
+    pub source_model: String,
+    pub is_builtin: bool,
+    pub params: serde_json::Value,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskBudgetState {
+    #[default]
+    None,
+    Reserved,
+    Settled,
+    Released,
+}
+
+impl TaskBudgetState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Reserved => "reserved",
+            Self::Settled => "settled",
+            Self::Released => "released",
+        }
+    }
+}
+
+impl FromStr for TaskBudgetState {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "none" => Ok(Self::None),
+            "reserved" => Ok(Self::Reserved),
+            "settled" => Ok(Self::Settled),
+            "released" => Ok(Self::Released),
+            other => Err(AppError::validation(format!(
+                "Unknown task budget state: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskRecord {
+    pub id: String,
+    pub project_id: String,
+    pub material_id: Option<String>,
+    pub kind: TaskKind,
+    pub status: TaskStatus,
+    pub stage: String,
+    pub progress: i32,
+    pub model_used: Option<String>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub attempt: i32,
+    pub idempotency_key: Option<String>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub payload: serde_json::Value,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub queue_seq: i64,
+    #[serde(default)]
+    pub reserved_budget: f64,
+    #[serde(default)]
+    pub actual_cost: f64,
+    #[serde(default)]
+    pub budget_state: TaskBudgetState,
+    #[serde(default)]
+    pub interrupted: bool,
+    #[serde(default)]
+    pub checkpoint: serde_json::Value,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateTaskInput {
+    pub project_id: String,
+    pub material_id: Option<String>,
+    pub kind: TaskKind,
+    pub stage: Option<String>,
+    pub model_used: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub payload: Option<serde_json::Value>,
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
+    pub estimated_cost: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetState {
+    pub project_id: String,
+    pub budget_limit: f64,
+    pub budget_used: f64,
+    pub budget_reserved: f64,
+    pub budget_available: f64,
+    pub episode_budget_limit: f64,
+    pub monthly_budget_limit: f64,
+    pub cloud_api_enabled: bool,
+    pub active_reserved_task_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueState {
+    pub max_concurrency: usize,
+    pub queue_limit: usize,
+    pub running_count: usize,
+    pub queued_count: usize,
+    pub paused_count: usize,
+    pub running_task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupRecoveryReport {
+    pub recovered_task_ids: Vec<String>,
+    pub reconciled_budget_task_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishMetadataInput {
+    pub title: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub cover_path: Option<String>,
+    pub ai_disclosure: Option<bool>,
+    pub ai_disclosure_text: Option<String>,
+    pub publish_status: Option<PublishStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateExportMetadataInput {
+    pub export_id: String,
+    pub title: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub cover_path: Option<String>,
+    pub ai_disclosure: Option<bool>,
+    pub ai_disclosure_text: Option<String>,
+    pub publish_status: Option<PublishStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportRecord {
+    pub id: String,
+    pub project_id: String,
+    pub material_id: String,
+    pub format: String,
+    pub package_path: String,
+    pub status: String,
+    pub title: String,
+    pub tags: Vec<String>,
+    pub cover_path: String,
+    pub ai_disclosure: bool,
+    pub ai_disclosure_text: String,
+    pub publish_status: PublishStatus,
+    pub metadata: serde_json::Value,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryCrawlResult {
+    pub material: Material,
+    pub task: TaskRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportPlaceholderResult {
+    pub export: ExportRecord,
+    pub planned_files: Vec<String>,
+    pub original_duration_sec: f64,
+    pub kept_duration_sec: f64,
+    pub is_placeholder: bool,
+    pub note: String,
+}
+
+// ---------------------------------------------------------------------------
+// Settings & Local Model Registry
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalModelConfig {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub framework: String,
+    pub quantization: String,
+    pub size_gb: f64,
+    pub memory_gb: f64,
+    pub status: String,
+    pub purpose: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub local_inference_url: String,
+    pub local_service_port: u16,
+    pub models: Vec<LocalModelConfig>,
+    pub cloud_api_enabled: bool,
+    pub default_voice_preset_id: String,
+    pub default_voice_speed: f64,
+    pub default_pause_level: i32,
+    pub default_emotion_level: i32,
+    pub output_dir: String,
+    pub cache_dir: String,
+    pub sidecar_binary_path: Option<String>,
+    pub ffmpeg_binary_path: Option<String>,
+    pub max_heavy_concurrency: usize,
+    pub rights_gate_enabled: bool,
+    pub episode_budget_limit: f64,
+    pub monthly_budget_limit: f64,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            local_inference_url: "http://127.0.0.1:11435".to_string(),
+            local_service_port: 11435,
+            models: vec![
+                LocalModelConfig {
+                    id: "mdl-vlm".to_string(),
+                    name: "Qwen2.5-VL-7B-Instruct".to_string(),
+                    role: "VLM".to_string(),
+                    framework: "MLX".to_string(),
+                    quantization: "4-bit (q4_g64)".to_string(),
+                    size_gb: 4.8,
+                    memory_gb: 6.8,
+                    status: "ready".to_string(),
+                    purpose: "纯画面关键帧理解、画面简述与无效片段识别".to_string(),
+                },
+                LocalModelConfig {
+                    id: "mdl-llm".to_string(),
+                    name: "Qwen2.5-7B-Instruct".to_string(),
+                    role: "LLM".to_string(),
+                    framework: "llama.cpp".to_string(),
+                    quantization: "Q4_K_M".to_string(),
+                    size_gb: 4.4,
+                    memory_gb: 5.4,
+                    status: "ready".to_string(),
+                    purpose: "基于画面简述原创撰写中文解说稿与去 AI 味润色".to_string(),
+                },
+                LocalModelConfig {
+                    id: "mdl-asr".to_string(),
+                    name: "Whisper-large-v3-turbo".to_string(),
+                    role: "ASR".to_string(),
+                    framework: "CoreML".to_string(),
+                    quantization: "FP16".to_string(),
+                    size_gb: 1.6,
+                    memory_gb: 2.2,
+                    status: "ready".to_string(),
+                    purpose: "生成配音音轨时间轴校准与字幕同步误差检测".to_string(),
+                },
+                LocalModelConfig {
+                    id: "mdl-tts".to_string(),
+                    name: "CosyVoice2-0.5B".to_string(),
+                    role: "TTS".to_string(),
+                    framework: "ONNX".to_string(),
+                    quantization: "INT8".to_string(),
+                    size_gb: 1.2,
+                    memory_gb: 2.6,
+                    status: "ready".to_string(),
+                    purpose: "本地现成真人声线合成（支持多声线预设，不做声音克隆）".to_string(),
+                },
+            ],
+            cloud_api_enabled: false,
+            default_voice_preset_id: "voice-docu-male".to_string(),
+            default_voice_speed: 1.0,
+            default_pause_level: 55,
+            default_emotion_level: 60,
+            output_dir: "~/Movies/docuVideo/exports".to_string(),
+            cache_dir: "~/Library/Caches/com.docuvideo.desktop".to_string(),
+            sidecar_binary_path: None,
+            ffmpeg_binary_path: None,
+            max_heavy_concurrency: 1,
+            rights_gate_enabled: true,
+            episode_budget_limit: 1.5,
+            monthly_budget_limit: 50.0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// App & Device diagnostics
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppInfo {
+    pub product_name: String,
+    pub version: String,
+    pub identifier: String,
+    pub data_dir: String,
+    pub db_path: String,
+    pub schema_version: i64,
+    pub os: String,
+    pub arch: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceInfo {
+    pub os: String,
+    pub os_version: String,
+    pub arch: String,
+    pub is_apple_silicon: bool,
+    pub cpu_brand: String,
+    pub total_memory_bytes: u64,
+    pub total_memory_gb: f64,
+    pub recommended_concurrency: usize,
+    pub configured_ffmpeg_path: Option<String>,
+}

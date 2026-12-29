@@ -306,6 +306,19 @@ def test_health_reports_actual_tool_failure(tmp_path):
     }
 
 
+def test_health_reports_kokoro_when_piper_is_unavailable(tmp_path, monkeypatch):
+    from docuvideo_sidecar.pipeline.voice import KokoroProvider
+
+    monkeypatch.setattr(KokoroProvider, "ready", lambda _: True)
+    with serving(SidecarServer(Config(port=0, models_dir=tmp_path,
+                                      piper_model="/missing/preset.onnx", token="test-token"))) as base:
+        tts = get_json(base, "/health", token="")["models"]["tts"]
+        voices = get_json(base, "/voices")["voices"]
+    assert tts["configured"] and tts["available"] and not tts["downloadRequired"]
+    assert tts["modelId"] == "kokoro-zh"
+    assert not voices[0]["available"] and sum(voice["available"] for voice in voices) == 3
+
+
 def test_export_callback_body_matches_package(source, segments, rights, tmp_path):
     delivered = []
     completed = Event()

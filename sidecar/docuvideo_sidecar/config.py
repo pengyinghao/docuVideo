@@ -65,7 +65,7 @@ class Config:
         from .errors import SidecarError
         from .pipeline.providers import local_request
         from .pipeline.subtitle import FasterWhisperProvider
-        from .pipeline.voice import PiperProvider
+        from .pipeline.voice import KokoroProvider, PiperProvider
 
         asr = FasterWhisperProvider(self.whisper_path, self.asr_model, self.asr_python)
         bridge = {}
@@ -95,8 +95,8 @@ class Config:
                     return name
             return None
 
-        def state(role, configured, model, available):
-            entry = default_model(role)
+        def state(role, configured, model, available, entry=None):
+            entry = entry or default_model(role)
             status = model_status(self.models_dir, entry)
             return {"configured": bool(configured), "available": bool(available), "model": model or None,
                     "modelId": entry["id"], "installed": status["installed"], "status": status["status"],
@@ -104,12 +104,17 @@ class Config:
 
         vlm = available(self.vlm_model, "segment") if self.vlm_model else None
         llm = available(self.llm_model, "script") if self.llm_model else None
+        piper_ready = PiperProvider(self).ready()
+        kokoro = KokoroProvider(self)
+        if not piper_ready and kokoro.voices and kokoro.ready():
+            tts = state("tts", True, "kokoro-zh", True, entry=kokoro.model)
+        else:
+            tts = state("tts", self.piper_model or self.tts_url,
+                        "piper:zh_CN-huayan-medium" if self.piper_model else None, piper_ready)
         return {
             "vlm": state("vlm", self.inference_url and self.vlm_model, vlm or self.vlm_model, vlm),
             "llm": state("llm", self.inference_url and self.llm_model, llm or self.llm_model, llm),
             "asr": state("asr", self.whisper_path or self.asr_model, self.whisper_path or self.asr_model,
                          asr.ready()),
-            "tts": state("tts", self.piper_model or self.tts_url,
-                         "piper:zh_CN-huayan-medium" if self.piper_model else None,
-                         PiperProvider(self).ready()),
+            "tts": tts,
         }

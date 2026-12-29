@@ -39,13 +39,31 @@ def group_scenes(samples, duration):
     return groups
 
 
+DEFAULT_MAX_MODEL_SEGMENTS = 6
+
+
 def segment_video(media, path, provider=None, *, material_id=None, sample_interval=1,
-                  allow_fallback=True, progress=None, cancel_event=None):
+                  max_model_segments=DEFAULT_MAX_MODEL_SEGMENTS, allow_fallback=True,
+                  progress=None, cancel_event=None):
+    require(type(max_model_segments) is int and 0 <= max_model_segments <= 100,
+            "maxModelSegments must be an integer between 0 and 100")
     number(sample_interval, 0.25, 10, "sampleInterval")
     duration, samples = media.visual_samples(path, sample_interval, cancel_event)
     require(samples, "No visual samples available", "INVALID_MEDIA")
     digest = fingerprint(path, cancel_event)
     groups = group_scenes(samples, duration)
+    model_indices = set()
+    if provider:
+        count = min(len(groups), max_model_segments or len(groups))
+        # Pick one candidate from each consecutive group of scenes across the clip.
+        # Prefer longer scenes for visual context and break ties in favor of the center.
+        for window in range(count):
+            first = window * len(groups) // count
+            end = (window + 1) * len(groups) // count
+            center = (first + end - 1) / 2
+            model_indices.add(max(range(first, end), key=lambda i: (
+                groups[i][1] - groups[i][0], -abs(i - center),
+            )))
     revision = uuid4().hex
     result = []
     seen = set()
@@ -73,7 +91,7 @@ def segment_video(media, path, provider=None, *, material_id=None, sample_interv
             "reasonType": reason_type, "reason": reason, "confidence": confidence,
             "sceneSummary": "待人工核对关键帧及画面简述", "modelVersion": "visual-heuristic-v1",
         }
-        if provider:
+        if index in model_indices:
             try:
                 visual = infer_with_cancel(provider, "segment", {
                     "materialId": material_id, "srcIn": start, "srcOut": end,

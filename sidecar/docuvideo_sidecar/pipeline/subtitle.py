@@ -149,6 +149,35 @@ def sync_review(cues, asr_cues, output_start, anchored_cues=None):
     }
 
 
+def forced_sync_review(review, cues, transcription, offset, anchored):
+    baseline_max = review["maxErrorMs"]
+    baseline_p95 = review["p95Ms"]
+    fully_anchored = bool(cues) and anchored == len(cues)
+    errors = []
+    if fully_anchored:
+        # Word-derived anchors agree by construction. Cross-check exact,
+        # unambiguous ASR segment matches when their boundaries are available.
+        asr_by_text = {}
+        for segment in transcription:
+            asr_by_text.setdefault(normalized(segment["text"]), []).append(segment)
+        for cue in cues:
+            matches = asr_by_text.get(normalized(cue["text"]), [])
+            if len(matches) == 1:
+                errors.extend(round(abs(cue[key] - (matches[0][key] + offset)) * 1000, 3)
+                              for key in ("start", "end"))
+    errors.sort()
+    max_error = max(errors, default=0) if fully_anchored else None
+    return review | {
+        "baselineMaxErrorMs": baseline_max,
+        "baselineP95Ms": baseline_p95,
+        "baselineWarning": baseline_max is not None and baseline_max > 300,
+        "maxErrorMs": max_error,
+        "p95Ms": errors[math.ceil(len(errors) * 0.95) - 1] if errors else max_error,
+        "hardThresholdExceeded": (not fully_anchored or max_error > 300),
+        "reference": "asrAnchors",
+    }
+
+
 def anchor_to_asr(cues, transcription, offset, duration, *, forced=False):
     """Map finalized text to monotonic ASR word boundaries."""
     chars, bounds, probabilities = [], [], []
@@ -288,6 +317,8 @@ def align_segment(media, payload, *, provider=None, cancel_event=None):
         baseline = cues.copy()
         anchored = anchor_to_asr(cues, transcription, offset, duration, forced=forced)
         review = sync_review(baseline, transcription, offset, anchored_cues=cues)
+        if forced:
+            review = forced_sync_review(review, cues, transcription, offset, anchored)
         review["anchoredCueCount"] = anchored
         transcription = [cue | {"start": round(cue["start"] + offset, 6),
                                 "end": round(cue["end"] + offset, 6),

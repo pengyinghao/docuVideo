@@ -1,8 +1,10 @@
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
+from docuvideo_sidecar.config import Config
 from docuvideo_sidecar.errors import SidecarError
 from docuvideo_sidecar.media.edl import build_edl
 from docuvideo_sidecar.media.ffmpeg import Media
@@ -13,7 +15,7 @@ from docuvideo_sidecar.pipeline.segment import segment_video
 from docuvideo_sidecar.pipeline.subtitle import (
     FasterWhisperProvider, align_fallback, align_segment, remap_cues, srt,
 )
-from docuvideo_sidecar.pipeline.voice import naturalness_check, synthesize
+from docuvideo_sidecar.pipeline.voice import PiperProvider, naturalness_check, synthesize
 
 
 def test_segment_provider_and_offline(source, media):
@@ -32,6 +34,50 @@ def test_segment_provider_and_offline(source, media):
     assert offline["segments"][-1]["srcOut"] == 4
     assert offline["segments"][0]["modelVersion"] == "visual-heuristic-v1"
     assert offline["revisionId"] != real["revisionId"]
+
+
+@pytest.mark.parametrize(("limit", "expected_calls"), [(None, 6), (2, 2), (0, 10)])
+def test_segment_model_budget_preserves_scan(tmp_path, limit, expected_calls):
+    path = tmp_path / "video"
+    path.write_bytes(b"video")
+    calls = []
+
+    class SampleMedia:
+        def visual_samples(self, path, interval, cancel):
+            return 10, [(index, bytes([255 * (index % 2)])) for index in range(10)]
+
+        def jpeg_at(self, path, timestamp, cancel):
+            return b"jpeg"
+
+    class VLM:
+        def infer(self, operation, body):
+            calls.append(body["srcIn"])
+            return {"reasonType": "keep", "reason": "样本", "confidence": .9,
+                    "sceneSummary": "彩条", "modelVersion": "mock-v1"}
+
+    opts = {} if limit is None else {"max_model_segments": limit}
+    segments = segment_video(SampleMedia(), path, VLM(), **opts)["segments"]
+    assert len(calls) == expected_calls
+    assert len(set(calls)) == expected_calls
+    assert [(s["srcIn"], s["srcOut"]) for s in segments] == [(i, i + 1) for i in range(10)]
+    assert all(s["status"] == "keep" and s["evidence"] for s in segments)
+    assert [s["srcIn"] for s in segments if s["modelVersion"] == "mock-v1"] == calls
+    assert all(s["needsReview"] for s in segments if s["modelVersion"] == "visual-heuristic-v1")
+
+
+def test_piper_executable_falls_back_to_interpreter_sibling(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    piper = bin_dir / "piper"
+    piper.touch()
+    piper.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(bin_dir / "python"))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert PiperProvider(Config()).executable() == str(piper)
+    assert PiperProvider(Config(piper_bin=str(tmp_path / "missing"))).executable() is None
+    from_path = tmp_path / "piper"
+    from_path.symlink_to(piper)
+    assert PiperProvider(Config()).executable() == str(from_path)
 
 
 def test_model_errors_and_fallback(media, source):
@@ -141,6 +187,12 @@ def test_ingest_mock_subprocess_and_dedup(media, source, rights, tmp_path):
     assert err.value.code == "DUPLICATE_ASSET"
     local = ingest.import_local(source, tmp_path / "imported.mp4", rights=rights)
     assert local["metadata"]["hasAudio"] and local["fingerprint"] == fingerprint(source)
+    assert local["rawFingerprint"] == local["publishedFingerprint"] == local["fingerprint"]
+    assert local["metadata"]["rawFingerprint"] == local["fingerprint"]
+    with pytest.raises(SidecarError) as err:
+        ingest.import_local(source, tmp_path / "duplicate.mp4", rights=rights,
+                            known_fingerprints=[local["fingerprint"]])
+    assert err.value.code == "DUPLICATE_ASSET"
 
 
 @pytest.mark.parametrize("error,code", [
@@ -330,3 +382,25 @@ def test_forced_subtitles_keep_low_probability_and_missing_asr_on_baseline(media
     assert result["cues"][0]["startMs"] == 0
     assert result["syncReview"]["hardThresholdExceeded"]
     assert result["forcedAlignment"]["fallbackCueCount"] == 1
+
+
+
+@pytest.mark.parametrize(("asr_start", "expected_error"), [(1.0, 0), (.6, 400)])
+def test_fully_forced_subtitles_measure_asr_disagreement(media, tmp_path, asr_start, expected_error):
+    audio = tmp_path / "narration.wav"
+    media.ffmpeg(["-f", "lavfi", "-i", "sine=frequency=700", "-t", "3", str(audio)])
+
+    class Asr:
+        def transcribe(self, path, cancel_event):
+            return [{"text": "画面变化", "start": asr_start, "end": 2,
+                     "words": [{"text": "画面变化", "start": 1., "end": 2., "probability": .96}]}]
+
+    result = align_segment(media, {
+        "text": "画面变化。", "audioPath": str(audio), "confirmed": True, "alignment": "forced",
+    }, provider=Asr())
+    assert result["forcedAlignment"] == {"anchoredCueCount": 1, "fallbackCueCount": 0}
+    review = result["syncReview"]
+    assert review["baselineMaxErrorMs"] == 1000
+    assert review["baselineWarning"] and review["requiresManualReview"]
+    assert review["maxErrorMs"] == expected_error
+    assert review["hardThresholdExceeded"] == (expected_error > 300)

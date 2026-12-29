@@ -310,7 +310,7 @@ class Ingest:
             require(digest not in known_fingerprints, "Duplicate media fingerprint", "DUPLICATE_ASSET")
             check_cancel(cancel_event)
             publish_file(staged, dest)
-        return self._result(dest, digest, media)
+        return self._result(dest, digest, media, raw_digest=digest)
 
     @staticmethod
     def _result(dest, digest, media, raw_digest=None, validator_verified=False):

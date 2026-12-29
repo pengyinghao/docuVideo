@@ -42,6 +42,12 @@ def main():
         binary = os.environ.get("DOCUVIDEO_PIPER_BIN" if name == "piper" else key, name)
         if name == "ollama":
             binary = name  # The server uses DOCUVIDEO_OLLAMA_URL, not a CLI override.
+        if name == "piper" and binary == name and not shutil.which(binary):
+            for interpreter in filter(None, (sys.executable, python)):
+                sibling = Path(interpreter).expanduser().parent / name
+                if shutil.which(str(sibling)):
+                    binary = str(sibling)
+                    break
         error = probe([binary, flag])
         checks.append({"name": name, "path": shutil.which(binary), "ok": error is None,
                        **({"error": error, "fix": fix} if error else {})})

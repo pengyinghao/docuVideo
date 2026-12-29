@@ -21,7 +21,7 @@ from .pipeline.export import export_package
 from .pipeline.ingest import Ingest
 from .pipeline.providers import CloudProvider, LocalHTTPProvider, RoutedProvider
 from .pipeline.script import generate_script_candidates
-from .pipeline.segment import segment_video
+from .pipeline.segment import DEFAULT_MAX_MODEL_SEGMENTS, segment_video
 from .pipeline.style import analyze_style
 from .pipeline.subtitle import FasterWhisperProvider, align_segment, srt
 from .pipeline.voice import (DEFAULT_VOICE, KokoroProvider, LocalTTSProvider, PiperProvider, naturalness_check,
@@ -89,6 +89,7 @@ def operations(media, cloud=None):
         return segment_video(
             media, payload["path"], model_provider(vlm, payload), material_id=payload.get("materialId"),
             sample_interval=payload.get("sampleInterval", 1), progress=progress, cancel_event=cancel,
+            max_model_segments=payload.get("maxModelSegments", DEFAULT_MAX_MODEL_SEGMENTS),
             allow_fallback=payload.get("allowFallback", True),
         )
 

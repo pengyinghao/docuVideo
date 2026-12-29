@@ -32,7 +32,7 @@ FFmpeg 测试需要 `libx264`、AAC 与 libass（烧录字幕）。测试生成�
 | `DOCUVIDEO_MODELS_DIR` | 模型根目录，未设置时为 `~/.docuvideo/models` |
 | `DOCUVIDEO_OLLAMA_MODELS`、`OLLAMA_MODELS` | 默认 `<modelsRoot>/ollama`。显式设置时均须指向该子目录，`OLLAMA_MODELS` 须传给 Ollama 守护进程 |
 | `DOCUVIDEO_OLLAMA_URL`、`DOCUVIDEO_VLM_FALLBACK`、`DOCUVIDEO_LLM_FALLBACK` | 引擎和桥默认连接 `http://127.0.0.1:11435`，默认小模型为 `docuvideo-qwen3-vl:2b`、`docuvideo-qwen3:1.7b` |
-| `DOCUVIDEO_PIPER_MODEL`、`DOCUVIDEO_PIPER_BIN` | 默认 `<modelsRoot>/tts/piper-huayan/zh_CN-huayan-medium.onnx`，可显式指定 ONNX 路径。Piper CLI 默认从 PATH 查找 |
+| `DOCUVIDEO_PIPER_MODEL`、`DOCUVIDEO_PIPER_BIN` | 默认 `<modelsRoot>/tts/piper-huayan/zh_CN-huayan-medium.onnx`，可显式指定 ONNX 路径。Piper CLI 默认先查 PATH，再查当前 Python 同目录和 `DOCUVIDEO_ASR_PYTHON` 同目录。显式指定路径时按该路径查找 |
 | `DOCUVIDEO_TTS_URL` | 已获审核许可的其他声线槽位可调用的本机 TTS 桥 |
 | `DOCUVIDEO_WHISPER_PATH`、`DOCUVIDEO_ASR_MODEL` | 默认 `<modelsRoot>/asr/faster-whisper-small`，可显式指定权重路径。若提供旧版仓库 ID，权重目录不全时可读取旧 Hugging Face 快照 |
 | `DOCUVIDEO_ASR_PYTHON` | ASR 与 Kokoro 辅助进程的 Python 路径，开发模式默认当前解释器。冻结版设置为独立 venv 的 Python |
@@ -44,7 +44,7 @@ FFmpeg 测试需要 `libx264`、AAC 与 libass（烧录字幕）。测试生成�
 
 | 路径 | 返回 |
 |---|---|
-| `GET /health` | `service:"docuvideo-engine",version,ffmpegOk,models,cloud`。依次执行 FFmpeg 和 ffprobe 的 `-version`。 `models` 含 `vlm,llm,asr,tts`，各为 `{configured,available,model,modelId,installed,status,downloadRequired}`（模型未知时 `model:null`）。VLM/LLM 根据本机桥报告的安装及能力检查主模型和回退模型。ASR 检查权重及 Python 运行时，Piper 检查可执行文件和全部依赖资源。自定义 TTS 桥缺少可探测的模型状态，返回已配置但可用性未确认（`available:false`） |
+| `GET /health` | `service:"docuvideo-engine",version,ffmpegOk,models,cloud`。依次执行 FFmpeg 和 ffprobe 的 `-version`。 `models` 含 `vlm,llm,asr,tts`，各为 `{configured,available,model,modelId,installed,status,downloadRequired}`（模型未知时 `model:null`）。VLM/LLM 根据本机桥报告的安装及能力检查主模型和回退模型。ASR 检查权重及 Python 运行时，Piper 检查可执行文件和合成资源。Piper 可用时 TTS 状态报告 Piper，否则在 Kokoro 预置可用时报告 `kokoro-zh`。各声线的状态见 `/voices`。自定义 TTS 桥缺少可探测的模型状态，返回已配置但可用性未确认（`available:false`） |
 | `GET /models[?verify=1]` | 模型目录、剩余空间、已安装文件占用及模型状态，见下文 |
 | `GET /voices` | `{voices:[{id,name,status,available,description,sourceModel,licenseStatus}]}`。四个 canonical ID 见下文 |
 | `POST /tasks` | 202 和任务快照。建议直接传 Rust 已落库的 `taskId` |
@@ -81,7 +81,7 @@ FFmpeg 测试需要 `libx264`、AAC 与 libass（烧录字幕）。测试生成�
 | `ingest.download` | `url,dest,rights`，`dest` 使用新 `.mkv` 路径，可选 `materialId,knownSourceIds,knownFingerprints,knownRawFingerprints,resumeIdentity` |
 | `ingest.importLocal` | `path,dest,rights`，可选 `materialId,knownFingerprints`，校验并复制本地文件 |
 | `pipeline.style` | `videoPaths`，可选 `sampleText,useModel,allowFallback`，返回 `{styleProfile:{...}}` |
-| `pipeline.segment` | `path`，可选 `materialId,sampleInterval,useModel,allowFallback`，返回新建议修订，状态初始均为 `keep` |
+| `pipeline.segment` | `path`，可选 `materialId,sampleInterval,useModel,maxModelSegments,allowFallback`，返回新建议修订，状态初始均为 `keep` |
 | `pipeline.script` | `segment,planConfirmed`，可选 `authorizedNotes,draft,charsPerSec,pauseSec,useModel,allowFallback,allowCloudFallback,useCloud`，返回段级候选、规则提示及字速预算 |
 | `pipeline.voice`、`pipeline.voiceRegenerate` | `segment:{id,text,confirmed,locked?,availableSec?},voiceId,outPath`，可选 `params,fallbackVoiceId,voiceRightsApproved`。每次生成仅写本段新 WAV/MP3 路径 |
 | `pipeline.naturalness` | `path`，可选 `text`，返回静音比例、响度范围、削波、估计字速与试听提示 |
@@ -94,7 +94,7 @@ EDL 段为 `{id,srcIn,srcOut,order,status}`。按 `order` 排列 `keep/pending`�
 
 抓取、导入和导出接收由 Rust 核验的快照 `rights:{status,evidenceRef,scopeApproved,validNow}`。状态只允许 `authorized,owned,licensed,cc`（大小写不敏感），需要非空字符串证据引用，以及 `scopeApproved:true,validNow:true`。 `unknown` 会阻断，平台下载另需 `platformPathApproved:true`。导出在 `meta.json` 保存权限快照与 `rightsSnapshotSha256`，摘要覆盖 `rights`、存在的关联 ID 和 `editPlanVersion`，供追溯 Rust 审核输入。
 
-下载返回 `rawFingerprint`（原始字节 SHA-256）、`publishedFingerprint`（发布 MKV SHA-256）和 `fingerprint`（等于发布指纹）。物料回调原样携带这些字段，`metadata.rawFingerprint` 可用于保留旧抓取指纹。本地导入按发布文件字节去重，`rawFingerprint:null`。 `knownFingerprints` 用于发布指纹，`knownRawFingerprints` 用于下载原始指纹。Rust 在落库时按项目复查发布指纹和来源 ID。yt-dlp 下载限 HTTPS video-only，发布仅保留视频流。
+下载返回 `rawFingerprint`（原始字节 SHA-256）、`publishedFingerprint`（发布 MKV SHA-256）和 `fingerprint`（等于发布指纹）。物料回调原样携带这些字段，`metadata.rawFingerprint` 可用于保留旧抓取指纹。本地导入原样复制文件，`rawFingerprint`、`publishedFingerprint` 和 `fingerprint` 都等于复制文件的字节 SHA-256，`metadata` 中的两种指纹同样相等。去重仍按发布指纹。 `knownFingerprints` 用于发布指纹，`knownRawFingerprints` 用于下载原始指纹。Rust 在落库时按项目复查发布指纹和来源 ID。yt-dlp 下载限 HTTPS video-only，发布仅保留视频流。
 
 续传请求可带 `resumeIdentity:{sourceUrl,formatId,rangeSupported,validator}`，在签名 URL、格式、快照和大小相符时才复用本地检查点。sidecar 在 YouTube 直链支持时，以无跳转 HTTPS HEAD 取得 ETag（优先）或 Last-Modified，与请求和已有检查点比对，发现变化即清除旧片段。无法探测时，保持满足快照条件的续传并返回 `metadata.validatorVerified:false`。 `true` 表示所选直链的响应验证值匹配，此值只覆盖检查点验证。下载结果有实测值时返回 `validator`，有平台稳定 ID 时返回 `sourceId`。
 
@@ -110,7 +110,7 @@ EDL 段为 `{id,srcIn,srcOut,order,status}`。按 `order` 排列 `keep/pending`�
 Piper 中文目录还有小雅和超文。小雅的训练数据限非商业使用。超文新增数据为 CC0，但从小雅微调，评估商业使用时需要核对完整训练链，因此两者均未映射。 [小雅模型卡](https://huggingface.co/rhasspy/piper-voices/blob/a60bfb1358818a92675b3a2d9d48fb8ea47035c1/zh/zh_CN/xiao_ya/medium/MODEL_CARD) [超文模型卡](https://huggingface.co/rhasspy/piper-voices/blob/a60bfb1358818a92675b3a2d9d48fb8ea47035c1/zh/zh_CN/chaowen/medium/MODEL_CARD) [Piper 许可说明](https://github.com/OHF-Voice/piper1-gpl/blob/main/docs/LICENSING.md)
 声线参数为 `{speed,pitch,pauseMs,pronunciations?}`，范围分别为 0.25–4 倍、-24–24 半音和 0–5000 毫秒，发音替换为文本到文本的映射。旧 `zh-*` ID 或 `pauseLevel/emotionLevel` 等旧参数键返回 `BAD_REQUEST`。
 
-导出要求方案和预算已确认，以及 `quality.approved:true` 和 `quality.subtitleSync:{maxErrorMs,crossSegment:false,overlap:false}`。字幕跨剪辑边界、越界、重叠或误差超过 300 ms 会阻断。原创性、去 AI 味、自然度等审核记录通过 `quality` 存入元数据。适用许可的署名文本通过 `rights.attribution` 提交。渲染选项包括 `narrationPath,sourceVolume,narrationVolume,fadeSec,vertical,burnSubtitles`，原声默认为 0，启用需 `rights.localSourceAudioApproved:true`。导出目录采用 `项目-合集-E003-r02/`，内含 `video.mp4`、UTF-8 `zh-Hans.srt`、`meta.json` 和适用时的 `attribution.txt`。
+导出要求方案和预算已确认，以及 `quality.approved:true` 和 `quality.subtitleSync:{maxErrorMs,crossSegment:false,overlap:false}`。字幕跨剪辑边界、越界、重叠或误差超过 300 ms 会阻断。原创性、去 AI 味、自然度等审核记录通过 `quality` 存入元数据。适用许可的署名文本通过 `rights.attribution` 提交。渲染选项包括 `narrationPath,sourceVolume,narrationVolume,fadeSec,vertical,burnSubtitles`，`meta.json` 的 `render.width/height` 记录对实际生成的 MP4 探测所得尺寸，原声默认为 0，启用需 `rights.localSourceAudioApproved:true`。导出目录采用 `项目-合集-E003-r02/`，内含 `video.mp4`、UTF-8 `zh-Hans.srt`、`meta.json` 和适用时的 `attribution.txt`。
 
 #### OpenAI 兼容云端回退
 
@@ -200,8 +200,8 @@ scripts/serve_ollama.sh
 |---|---|
 | 分段与画面建议 | 长片在抽样灰度帧上确定候选边界，再可将时间码与 JPEG 提交 VLM 逐段简述及评分。使用 Qwen3-VL 2B Instruct Q4_K_M、FP16 投影实测三帧，可返回结构化结果。模型置信度仅供复核，候选的删减要经确认。20 分钟稀疏采样结果见下文。逐镜头建议准确率待验收。 |
 | 文案 | 本机 Qwen3 1.7B Q8_0 返回中文段级候选。输入仅包含画面、用户草稿与备注及字数预算。润色质量和口播仍需人工审阅。 |
-| 声线 | Piper 1.9.3 的单人 Huayan 预置映射至 `voice-docu-male`，已生成 WAV 和局部重生成 MP3。Piper 模型卡将训练数据许可标为 Unknown，测试声线的使用和分发权利待核。Kokoro 两条中文声线也已通过真实 WAV 合成。MOS 待验收。[Huayan 模型卡](https://huggingface.co/rhasspy/piper-voices/blob/b35e8d70c72a6e090b48d2886a80bce91d8a9593/zh/zh_CN/huayan/medium/MODEL_CARD) |
-| ASR | faster-whisper 1.2.1/small CPU int8，固定 PyAV 16.1.0。存在本机权重、运行时和音频时，默认以词级时码锚定匹配的原文句子。显式 `checkAsr:false` 使用时长分摊。自动 ASR 可在模型缺失、内存不足或推理不可用时回退。显式 `checkAsr:true` 将这些错误返回调用方。未匹配处保留低置信度时码。同步报告对比时长分摊基线和 ASR，300 ms 的阻断阈值保留。合成样本边界误差见下文。强制模式可容忍部分识别错字和漏字。 |
+| 声线 | Piper 1.9.3 的单人 Huayan 预置映射至 `voice-docu-male`，已生成 WAV 和局部重生成 MP3。Piper 模型卡将训练数据许可标为 Unknown，测试声线的使用和分发权利待核。Kokoro 三条中文声线也已通过真实 WAV 合成。MOS 待验收。[Huayan 模型卡](https://huggingface.co/rhasspy/piper-voices/blob/b35e8d70c72a6e090b48d2886a80bce91d8a9593/zh/zh_CN/huayan/medium/MODEL_CARD) |
+| ASR | faster-whisper 1.2.1/small CPU int8，固定 PyAV 16.1.0。存在本机权重、运行时和音频时，默认以词级时码锚定匹配的原文句子。显式 `checkAsr:false` 使用时长分摊。自动 ASR 可在模型缺失、内存不足或推理不可用时回退。显式 `checkAsr:true` 将这些错误返回调用方。未匹配处保留低置信度时码。默认锚定模式保留与时长分摊基线的对比。强制模式的同步门禁口径见下文。合成样本边界误差见下文。强制模式可容忍部分识别错字和漏字。 |
 | 回退与状态 | 结构化字段缺失、超时或不可用时尝试已安装的小模型，允许降级的任务可返回启发式建议或带来源的脚本文案占位。桥支持取消时断开 Ollama 请求。缺权重和内存错误有独立代码。引擎 `/health.models` 提供各模型配置和可用性。真实设备 OOM 待验收。 |
 
 桥保留原协议 `POST /infer {operation,model,input}`。只接收回环请求，Ollama 默认启用本地模式。`segment` 输出 `sceneSummary,reasonType,reason,confidence`，`script` 输出 `candidates`。两者都返回实际 `modelVersion`，改用其他模型时桥另带 `routedFrom`。引擎及任务接口路径与既有 payload 兼容，`pipeline.subtitle` 的 `asrCues[].words` 以成片时码返回。Rust 可继续送入复核过的 `quality.subtitleSync` 阈值快照。使用自定义 TTS 桥时，`available` 仍只表示已检测到的本机预置状态。
@@ -236,7 +236,15 @@ dist/docuvideo-engine/docuvideo-engine --port 8765
 
 - 在空的临时模型根目录通过鉴权的 `models.download` 下载 Kokoro 的 9 个文件，共 176,390,815 字节。任务 NDJSON 到达 `installed`，随后 `GET /models?verify=1` 返回相同安装状态与字节数，`sha256Verified:true`。从提交到 HTTP 全量校验读完为 65.41 秒。公开端点中途取消后实测保留 1,048,576 字节的 `.part`。再次提交从该字节偏移继续传输，安装后 SHA-256 核对通过。第三次安装只校验已存在的文件。首轮续传尝试未取得成功终态，第二轮通过。证据见 `.tmp/remaining/download.ndjson`、`.tmp/remaining/public-models.json` 与 `.tmp/remaining/public-resume.json`。
 - Apple M4、24 GiB 内存，使用原 1,200 秒 640×360 合成片，从首至尾分 10 个连续的 120 秒窗口，每窗取中点 JPEG，经同一 Ollama bridge 的 `segment` 推理调用本地 Qwen3-VL 2B Q4_K_M。总耗时 54.67 秒，抽帧合计 0.78 秒，每窗中位耗时 5.32 秒（4.58–7.69 秒）。Ollama runner 各次调用后的 RSS 采样最大 3,510 MiB，Metal 独立分配与瞬时峰值未纳入该口径。
-- 10/10 返回 `reasonType,reason,sceneSummary,confidence,modelVersion`，无错误回退。九个窗口置信度为 0.99，纯黑窗为 0.0。相似测试信号被判成 `keep`、`filler` 和 `repeat`，置信度并不能预测建议的一致性。建议默认启发式全片扫描，再选至多 10 个候选段各取 1–3 帧精判。首轮预览建议总预算 60 秒，连续两次失败、预算耗尽或内存错误时保留启发式建议，并将低于 0.8 的建议交人工复核。这些预算是部署建议。证据见 `.tmp/remaining/vlm.json`、`vlm-ollama.log`。
+- 10/10 返回 `reasonType,reason,sceneSummary,confidence,modelVersion`，无错误回退。九个窗口置信度为 0.99，纯黑窗为 0.0。相似测试信号被判成 `keep`、`filler` 和 `repeat`，置信度并不能预测建议的一致性。当前分段默认见下文。分段置信度低于 0.8 时需人工复核。证据见 `.tmp/remaining/vlm.json`、`vlm-ollama.log`。
+
+### 默认分段推理预算
+
+`pipeline.segment` 默认先按 `sampleInterval:1` 秒启发式扫描全片，保留全部候选段及原边界。配置模型时，将按候选段顺序分成最多 6 组，每组选最长候选段做 VLM 推理，等长时优先选中间段。每次推理发送该段的 1–3 张关键帧。其余段保留启发式建议，标记为待复核。该预算限制提交给模型路由的候选段数，同一候选段的模型回退可能产生额外请求。
+
+常规预览使用默认值。需要细评时可设置 `maxModelSegments` 为 1–100，或传 `useModel:true,maxModelSegments:0` 逐段推理。显式 `useModel:false` 全程只用启发式。对 146 秒真实片源，历史逐段模式为 53 次、403.740 秒。按历史均速估算，默认 6 次推理约需 46 秒，另计扫描、模型启动及回退开销。
+
+本地 Qwen3-VL 2B 预热后，同一 10 秒合成片保留全部 10 个候选段。默认模式获得 6 条模型描述，耗时 31.857 秒。全量模式获得 10 条模型描述，耗时 35.659 秒。该轮减少 40% 的模型调用，总耗时下降 10.7%。未送模型的 4 段只有启发式建议。小样本只验证时延与候选保留，真实素材的描述覆盖率与建议准确率待人工验收。证据见 `.tmp/selfcheck/smoke.json`。
 
 ### 合成样本字幕边界验证
 
@@ -244,9 +252,9 @@ dist/docuvideo-engine/docuvideo-engine --port 8765
 
 `alignment:"forced"` 将定稿文案与本机 faster-whisper 的单调词级时码做字符匹配。高覆盖且两端能定位的行可容忍部分错字、漏字和多字。短边缘替换仅在能用相邻且时间接近的 ASR 词定位时纳入。置信度由匹配覆盖率与 ASR 词概率共同确定。低置信或无法定位两端的行在相邻锚点间按字数分摊，标为 `durationWeighted`。返回 `forcedAlignment.{anchoredCueCount,fallbackCueCount}`，成功锚定时顶层 `alignment:"forced"`，否则为 `"durationWeighted"`。强制模式的 cue 提供兼容的秒字段 `start,end` 和整数毫秒字段 `startMs,endMs`，以及 `confidence,timingSource,needsReview`。默认模式继续使用原有的精确 ASR 锚定。强制模式保留 `checkAsr` 行为。缺少音频路径时只做时长分摊，`checkAsr:true` 时仍要求音频及模型。
 
-`syncReview` 保留时长分摊基线与 ASR 边界的差值统计及 300 ms 阈值。这个差值衡量基线偏移。强制模式的算法依赖 ASR 识别和词边界，词内时间按字符分摊。长停顿、词首尾漏读、发音替换和噪声仍须用人工标注样本验收，合成样本只能验证流程。
+强制模式有 ASR 结果时，`syncReview.baselineMaxErrorMs`、`baselineP95Ms` 和 cue 的 `asrBoundaryErrorsMs` 保留粗排基线偏移。偏移超过 300 ms 时记录 `baselineWarning:true`。全部 cue 均通过锚定置信度和覆盖率校验时，`maxErrorMs` 和 `p95Ms` 记录结果与 ASR 的边界差异。能唯一匹配完整台词时，另校验该 ASR 段的起止边界。只有词级锚点可用时，报告 0 ms 表示与锚点一致，人工听审仍必需。任何 cue 未锚定时 `maxErrorMs:null`、`hardThresholdExceeded:true`，需人工复核后提交审核值。可比对的 ASR 边界差超过 300 ms 时仍阻断。导出仍要求审核通过，并独立检查字幕越段、重叠及成片边界。强制模式的算法依赖 ASR 识别和词边界，词内时间按字符分摊。长停顿、词首尾漏读、发音替换和噪声仍须用人工标注样本验收，合成样本只能验证流程。
 
-本机冒烟用 Kokoro 合成三句普通话并插入静音，以拼接的有声区间为参考边界。faster-whisper small 实测六个边界的平均绝对误差为时长分摊 666.67 ms、默认 ASR 锚定 423.75 ms、强制对齐 134.71 ms。强制对齐最大误差为 260.00 ms，三句均获得锚点。基线和 ASR 锚点的差异仍触发 300 ms 审核门禁。该样本也通过 `/voices` 和 NDJSON 任务验证了四条真实声线。证据见 `.tmp/sidecar-finish/final/voice-alignment.json`。
+本机冒烟用 Kokoro 合成三句普通话并插入静音，以拼接的有声区间为参考边界。faster-whisper small 实测六个边界的平均绝对误差为时长分摊 666.67 ms、默认 ASR 锚定 423.75 ms、强制对齐 134.71 ms。强制对齐最大误差为 260.00 ms，三句均获得锚点。该历史样本的基线与 ASR 锚点差异在当前版本记为警告。该样本也通过 `/voices` 和 NDJSON 任务验证了四条真实声线。证据见 `.tmp/sidecar-finish/final/voice-alignment.json`。
 
 ### 冻结版辅助运行时安装
 
@@ -263,4 +271,4 @@ export DOCUVIDEO_PIPER_BIN="$HOME/.docuvideo/runtime/bin/piper"
 
 macOS arm64 实测安装非 editable wheel 到全新辅助 venv，从空工作目录及独立 HOME 启动冻结入口。检查脚本全部通过，该轮 HTTP/NDJSON 生成三条 WAV，默认 ASR 返回 `asrAnchored`。证据见 `.tmp/remaining/clean-host/check-runtime.json` 与 `voice-alignment.json`。
 
-检查脚本执行五个宿主命令并验证同一辅助解释器能导入 ASR 与 Kokoro。缺项时输出修复提示并退出 1。模型仍走统一根目录的 `models.download`。离线安装可在同系统及架构上准备 wheelhouse，再用 `pip install --no-index --find-links /path/to/wheelhouse` 安装同一 wheel 的 runtime extra。辅助环境按目标机器生成。发布仍需验证安装器传递环境变量、许可证随包分发、签名、公证及干净系统环境。
+检查脚本执行五个宿主命令并验证辅助解释器能导入 ASR 与 Kokoro。PATH 未包含 Piper 时，检查脚本也会查当前 Python 和指定辅助 Python 的同目录。缺项时输出修复提示并退出 1。模型仍走统一根目录的 `models.download`。离线安装可在同系统及架构上准备 wheelhouse，再用 `pip install --no-index --find-links /path/to/wheelhouse` 安装同一 wheel 的 runtime extra。辅助环境按目标机器生成。发布仍需验证安装器传递环境变量、许可证随包分发、签名、公证及干净系统环境。

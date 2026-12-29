@@ -111,7 +111,7 @@ def test_advanced_export_speed_vertical_bgm_and_narration(media, source, tmp_pat
         media.ffmpeg(["-f", "lavfi", "-i", f"sine=frequency={freq}", "-t", str(length), str(path)])
     payload = _export_payload(source, segments, rights, tmp_path)
     payload["render"] = {"speed": 2, "timing": "beforeSpeed", "vertical": True, "sourceVolume": 0.2,
-                         "narrationPath": str(voice), "bgmPath": str(bgm),
+                         "narrationPath": str(voice), "bgmPath": str(bgm), "width": 1920, "height": 1080,
                          "bgmVolume": 0.2, "bgmFadeSec": 0.1}
     payload["rights"] |= {"localSourceAudioApproved": True}
     with pytest.raises(SidecarError) as missing_rights:
@@ -130,6 +130,7 @@ def test_advanced_export_speed_vertical_bgm_and_narration(media, source, tmp_pat
     assert out["duration"] == pytest.approx(1.5, abs=1 / 25)
     assert "00:00:00,600 --> 00:00:01,400" in (destination / "zh-Hans.srt").read_text()
     meta = json.loads((destination / "meta.json").read_text())
+    assert (meta["render"]["width"], meta["render"]["height"]) == (out["width"], out["height"])
     assert meta["bgm"] == {"volume": 0.2, "fadeSec": 0.1, "path": str(bgm), "rights": payload["rights"]}
     assert meta["outputDuration"] == 1.5 and meta["removedDuration"] == 1
 

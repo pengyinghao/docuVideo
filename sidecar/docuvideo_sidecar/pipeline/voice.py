@@ -98,6 +98,16 @@ class PiperProvider:
         self.media = media
         self.model = Path(config.piper_model).expanduser().resolve() if config.piper_model else None
 
+    def executable(self):
+        binary = shutil.which(self.config.piper_bin)
+        if binary or self.config.piper_bin != "piper":
+            return binary
+        piper = Path(sys.executable).parent / "piper"
+        binary = shutil.which(str(piper))
+        if not binary and self.config.asr_python:
+            binary = shutil.which(str(Path(self.config.asr_python).expanduser().parent / "piper"))
+        return binary
+
     def ready(self):
         if self.model is None:
             return False
@@ -105,7 +115,7 @@ class PiperProvider:
         bert = directory / "g2pW/bert"
         if not bert.is_dir():  # Older explicitly configured Piper directory.
             bert = directory / "bert"
-        return bool(shutil.which(self.config.piper_bin) and all(path.is_file() for path in (
+        return bool(self.executable() and all(path.is_file() for path in (
             self.model, Path(str(self.model) + ".json"), bert / "vocab.txt", bert / "config.json", bert / "tokenizer_config.json",
             *(directory / "g2pW" / name for name in
               ("g2pw.onnx", "config.py", "MONOPHONIC_CHARS.txt", "POLYPHONIC_CHARS.txt",
@@ -120,7 +130,7 @@ class PiperProvider:
         with TemporaryDirectory(dir=output.parent) as directory:
             source, wave = Path(directory) / "text.txt", Path(directory) / "voice.wav"
             source.write_text(text, encoding="utf-8")
-            args = [str(Path(shutil.which(self.config.piper_bin)).resolve()), "-m", str(self.model),
+            args = [str(Path(self.executable()).resolve()), "-m", str(self.model),
                     "-i", str(source), "-f", str(wave), "--extra-models-dir", str(self.model.parent),
                     "--length-scale", str(1 / params.get("speed", 1)),
                     "--sentence-silence", str(params.get("pauseMs", 0) / 1000)]

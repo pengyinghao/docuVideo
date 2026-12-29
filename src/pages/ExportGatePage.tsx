@@ -15,12 +15,13 @@ import {
 } from '@/components/features/export/ExportOutputSection'
 import type {
   ExportOptionsInput,
+  ExportQualityReport,
   ExportRecord,
   PublishMetadataInput,
   UpdateExportMetadataInput,
 } from '@/lib/tauriBindings'
 import { computeCutStats, detectDeAiFlags } from '@/lib/workbench'
-import type { PublishStatus, WorkbenchChapter, WorkbenchScriptLine } from '@/types/app'
+import type { BatchTaskItem, PublishStatus, WorkbenchChapter, WorkbenchScriptLine } from '@/types/app'
 
 interface ExportGatePageProps {
   projectName: string
@@ -37,7 +38,10 @@ interface ExportGatePageProps {
   bgmFadeSec?: number
   bgmApproved?: boolean
   exportsList?: ExportRecord[]
+  exportQuality?: ExportQualityReport | null
+  batchTasks?: BatchTaskItem[]
   isTauri?: boolean
+  onRefreshQuality?: () => void
   onPickFile?: (kind: 'video' | 'audio' | 'image') => Promise<string | null>
   onUpdateExportOptions?: (patch: {
     exportSpeed?: number
@@ -73,7 +77,10 @@ export function ExportGatePage({
   bgmFadeSec = 0,
   bgmApproved = false,
   exportsList = [],
+  exportQuality = null,
+  batchTasks = [],
   isTauri = false,
+  onRefreshQuality,
   onPickFile,
   onUpdateExportOptions,
   onConfirmExport,
@@ -113,9 +120,19 @@ export function ExportGatePage({
   const [savingMeta, setSavingMeta] = React.useState(false)
   const [gateOpen, setGateOpen] = React.useState(false)
   const [gateConfirmed, setGateConfirmed] = React.useState(false)
-  const [progress, setProgress] = React.useState(
-    latestExport?.status === 'completed' ? 100 : 0
-  )
+  const activeExportTask = latestExport?.taskId
+    ? batchTasks.find((t) => t.id === latestExport.taskId)
+    : undefined
+  const [demoProgress, setDemoProgress] = React.useState(0)
+  const progress = isTauri
+    ? latestExport?.status === 'completed'
+      ? 100
+      : (activeExportTask?.progress ?? 0)
+    : demoProgress
+
+  React.useEffect(() => {
+    if (isTauri && onRefreshQuality) onRefreshQuality()
+  }, [isTauri])
 
   React.useEffect(() => {
     if (!latestExport) return
@@ -139,12 +156,13 @@ export function ExportGatePage({
     return texts.reduce((acc, t) => acc + detectDeAiFlags(t).length, 0)
   }, [keptChapters, scripts])
   const originalityAvg = React.useMemo(() => {
+    if (exportQuality) return exportQuality.originalityChecked ? exportQuality.originalityScore : null
     const scores = keptChapters.some((c) => c.scriptText)
-      ? keptChapters.map((c) => c.originalityScore ?? 94)
-      : scripts.map((s) => s.originalityScore ?? 94)
-    if (scores.length === 0) return 95
+      ? keptChapters.map((c) => c.originalityScore).filter((s): s is number => typeof s === 'number')
+      : scripts.map((s) => s.originalityScore).filter((s): s is number => typeof s === 'number')
+    if (scores.length === 0) return null
     return Math.round(scores.reduce((a, b) => a + b, 0) / scores.length)
-  }, [keptChapters, scripts])
+  }, [exportQuality, keptChapters, scripts])
 
   const buildPublishMeta = (): PublishMetadataInput => ({
     title: publishTitle.trim(),
@@ -199,17 +217,16 @@ export function ExportGatePage({
         }
         setGateConfirmed(true)
         setGateOpen(false)
-        setProgress(5)
         return
       }
       setGateConfirmed(true)
       setGateOpen(false)
       onNotify(
-        `预览模式：已确认权利并模拟导出（${exportSpeed.toFixed(2)}×${
+        `演示模式：已确认权利并模拟导出（${exportSpeed.toFixed(2)}×${
           exportVertical ? ' · 竖屏 9:16' : ''
         }${bgmPath.trim() ? ' · 含 BGM' : ''}）`
       )
-      setProgress(100)
+      setDemoProgress(100)
     }
     void run()
   }
@@ -228,8 +245,14 @@ export function ExportGatePage({
             sourceTotalSec={cutStats.sourceTotalSec}
             keptTotalSec={cutStats.keptTotalSec}
             deletedCount={cutStats.deletedCount}
-            deAiHitCount={deAiHitCount}
+            deAiHitCount={exportQuality?.deAiHitCount ?? deAiHitCount}
             originalityAvg={originalityAvg}
+            naturalnessScore={exportQuality?.naturalnessScore ?? null}
+            naturalnessStatus={exportQuality?.naturalnessStatus ?? null}
+            subtitleSyncMaxErrorMs={exportQuality?.subtitleSyncMaxErrorMs ?? null}
+            subtitleSyncChecked={exportQuality?.subtitleSyncChecked ?? false}
+            subtitleAnchoredCount={exportQuality?.subtitleAnchoredCount ?? null}
+            subtitleFallbackCount={exportQuality?.subtitleFallbackCount ?? null}
             exportSpeed={exportSpeed}
             exportVertical={exportVertical}
             bgmEnabled={Boolean(bgmPath.trim())}

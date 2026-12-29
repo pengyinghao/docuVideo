@@ -43,7 +43,7 @@ fn test_migrations_wal_foreign_keys_and_seed_idempotency() {
 
     assert_eq!(db.journal_mode().unwrap().to_lowercase(), "wal");
     assert!(db.foreign_keys_enabled().unwrap());
-    assert_eq!(db.schema_version().unwrap(), 7);
+    assert_eq!(db.schema_version().unwrap(), 9);
 
     assert!(seed_demo_data(&db).unwrap());
     assert!(!seed_demo_data(&db).unwrap(), "second seed must be a no-op");
@@ -1089,7 +1089,7 @@ fn test_rs04_wal_checkpoint_backup_and_restore_including_corruption_rejection() 
         .create_backup(Some("测试 WAL 检查点备份".to_string()), None)
         .unwrap();
     assert_eq!(bkp.integrity_status, "ok");
-    assert_eq!(bkp.schema_version, 7);
+    assert_eq!(bkp.schema_version, 9);
     assert!(bkp.size_bytes > 0);
     assert!(std::path::Path::new(&bkp.file_path).is_file());
 
@@ -1156,7 +1156,7 @@ fn test_rs04_wal_checkpoint_backup_and_restore_including_corruption_rejection() 
 
     // Restore valid backup -> data reverts to backup point, rollback snapshot created.
     let restored = backups.restore_backup(&bkp.id).unwrap();
-    assert_eq!(restored.schema_version, 7);
+    assert_eq!(restored.schema_version, 9);
     assert_eq!(repo.list_projects().unwrap().len(), 3);
     assert_eq!(
         repo.get_script("ws-1").unwrap().text,
@@ -1453,9 +1453,9 @@ async fn test_rv01_executor_submit_stream_artifacts_and_autonext_with_stub_sidec
     let emitter = Arc::new(RecordingEmitter::new());
     let tasks = TaskService::new(repo.clone(), emitter.clone());
 
-    // Free the single slot and clear seeded queued demo `task-28` so only our test tasks run.
-    let _ = tasks.cancel("task-27").unwrap();
-    let _ = tasks.cancel("task-28").unwrap();
+    // Ensure single slot is free (fresh seed no longer inserts fake demo tasks).
+    let _ = tasks.cancel("task-27");
+    let _ = tasks.cancel("task-28");
 
     let mat_file = dir.path().join("projects/proj-batie/media/source.mp4");
     std::fs::create_dir_all(mat_file.parent().unwrap()).unwrap();
@@ -1863,7 +1863,7 @@ async fn test_models_list_fallback_and_model_missing_gate() {
     let dead_client = SidecarClient::new("http://127.0.0.1:1", "tok").unwrap();
     let list = mgr.list_models(&dead_client).await.unwrap();
     assert!(!list.sidecar_available);
-    assert_eq!(list.models.len(), 4);
+    assert_eq!(list.models.len(), 5); // qwen3-vl-2b, qwen3-1.7b, faster-whisper-small, piper-huayan, kokoro-zh
     assert!(list.message.as_deref().unwrap_or("").contains("未就绪"));
 
     let summary = summarize_models(&list);
@@ -2805,6 +2805,352 @@ async fn test_in03_ed03_and_style_training_with_stub_sidecar() {
         repo.get_latest_style_profile("proj-batie").unwrap().unwrap().version,
         2
     );
+
+    stub_handle.abort();
+}
+
+#[test]
+fn test_real_category_aggregation_and_no_seeded_fake_tasks() {
+    let (_dir, repo) = setup_seeded_repo();
+    assert!(
+        repo.list_tasks(None, None).unwrap().is_empty(),
+        "fresh seed must not contain fake running/queued tasks"
+    );
+
+    let cats = repo.list_categories(Some("proj-batie")).unwrap();
+    let truck = cats.iter().find(|c| c.id == "cat-truck").unwrap();
+    assert_eq!(truck.episode_count, 4);
+    assert_eq!(truck.exported_count, 2); // ep-26 exported + ep-25 published
+    assert_eq!(truck.published_count, 1); // ep-25 published
+    assert!(truck.material_count >= 3);
+    assert_eq!(truck.latest_episode, "第28集");
+
+    // Newly seeded episodes must not carry fabricated view/completion labels
+    let eps = repo.list_episodes(Some("cat-truck"), Some("proj-batie")).unwrap();
+    assert!(eps.iter().all(|e| e.metric_label == "--" || e.metric_label == "未统计"));
+    assert!(eps.iter().all(|e| e.sparkline.is_empty() || e.id == "ep-27"));
+}
+
+#[test]
+fn test_creator_profile_v9_and_real_weekly_stats() {
+    let (_dir, repo) = setup_seeded_repo();
+    let initial = repo.get_creator_profile().unwrap();
+    assert_eq!(initial.id, "local");
+    assert!(initial.joined_days >= 1);
+
+    let err = repo
+        .update_creator_profile(docuvideo_lib::models::UpdateCreatorProfileInput {
+            nickname: Some("   ".to_string()),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationError);
+
+    let err_page = repo
+        .update_creator_profile(docuvideo_lib::models::UpdateCreatorProfileInput {
+            default_landing_page: Some("invalid-page".to_string()),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err_page.code, ErrorCode::ValidationError);
+
+    let updated = repo
+        .update_creator_profile(docuvideo_lib::models::UpdateCreatorProfileInput {
+            nickname: Some("阿明工作室".to_string()),
+            role_title: Some("机械纪实剪辑".to_string()),
+            bio: Some("专注真实记录".to_string()),
+            location: Some("成都".to_string()),
+            default_landing_page: Some("workbench".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(updated.nickname, "阿明工作室");
+    assert_eq!(updated.default_landing_page, "workbench");
+    assert_eq!(repo.get_creator_profile().unwrap().nickname, "阿明工作室");
+
+    // Insert 1 real task today and confirm weekly stats reflects it on the latest day bucket
+    let _task = repo
+        .create_task(docuvideo_lib::models::CreateTaskInput {
+            project_id: "proj-batie".to_string(),
+            material_id: Some("mat-batie-27".to_string()),
+            kind: TaskKind::Analyze,
+            stage: Some("画面分析".to_string()),
+            model_used: None,
+            idempotency_key: Some("stats-test-1".to_string()),
+            payload: None,
+            priority: None,
+            estimated_cost: None,
+        })
+        .unwrap();
+    let stats = repo.get_creation_stats(Some("proj-batie")).unwrap();
+    assert_eq!(stats.weekly.len(), 7);
+    assert_eq!(stats.total_tasks, 1);
+    assert_eq!(stats.weekly.last().unwrap().tasks_count, 1);
+}
+
+#[test]
+fn test_export_quality_report_reports_unverified_until_real_results_exist() {
+    let (_dir, repo) = setup_seeded_repo();
+    let emitter = Arc::new(RecordingEmitter::new());
+    let tasks = TaskService::new(repo.clone(), emitter);
+
+    let before = repo.get_export_quality_report("mat-batie-27").unwrap();
+    assert!(before.originality_checked);
+    assert!(before.naturalness_score.is_none());
+    assert!(!before.subtitle_sync_checked);
+    assert!(before.subtitle_sync_max_error_ms.is_none());
+
+    // Record real completed voice & subtitle task results
+    let vt = tasks
+        .enqueue(docuvideo_lib::models::CreateTaskInput {
+            project_id: "proj-batie".to_string(),
+            material_id: Some("mat-batie-27".to_string()),
+            kind: TaskKind::Voice,
+            stage: Some("配音合成".to_string()),
+            model_used: Some("kokoro:zm_010".to_string()),
+            idempotency_key: None,
+            payload: None,
+            priority: None,
+            estimated_cost: None,
+        })
+        .unwrap();
+    tasks.dispatch_next().unwrap();
+    tasks
+        .apply_complete_callback(
+            &vt.id,
+            docuvideo_lib::models::TaskCompleteCallback {
+                stage: Some("配音合成".to_string()),
+                model_used: Some("kokoro:zm_010".to_string()),
+                message: None,
+                seq: Some(1),
+                result_payload: Some(serde_json::json!({
+                    "result": { "quality": { "score": 88.5, "status": "review" } }
+                })),
+                actual_cost: None,
+            },
+        )
+        .unwrap();
+
+    let st = tasks
+        .enqueue(docuvideo_lib::models::CreateTaskInput {
+            project_id: "proj-batie".to_string(),
+            material_id: Some("mat-batie-27".to_string()),
+            kind: TaskKind::Subtitle,
+            stage: Some("字幕对齐".to_string()),
+            model_used: None,
+            idempotency_key: None,
+            payload: None,
+            priority: None,
+            estimated_cost: None,
+        })
+        .unwrap();
+    tasks.dispatch_next().unwrap();
+    tasks
+        .apply_complete_callback(
+            &st.id,
+            docuvideo_lib::models::TaskCompleteCallback {
+                stage: Some("字幕对齐".to_string()),
+                model_used: None,
+                message: None,
+                seq: Some(1),
+                result_payload: Some(serde_json::json!({
+                    "result": {
+                        "syncReview": { "maxErrorMs": 140.0, "crossSegment": false, "overlap": false },
+                        "forcedAlignment": { "anchoredCueCount": 7, "fallbackCueCount": 1 }
+                    }
+                })),
+                actual_cost: None,
+            },
+        )
+        .unwrap();
+
+    let after = repo.get_export_quality_report("mat-batie-27").unwrap();
+    assert_eq!(after.naturalness_score, Some(88.5));
+    assert_eq!(after.naturalness_status.as_deref(), Some("review"));
+    assert!(after.subtitle_sync_checked);
+    assert_eq!(after.subtitle_sync_max_error_ms, Some(140.0));
+    assert_eq!(after.subtitle_anchored_count, Some(7));
+    assert_eq!(after.subtitle_fallback_count, Some(1));
+}
+
+#[tokio::test]
+async fn test_stub_cloud_fallback_script_candidates_import_local_and_four_voices() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let (dir, repo) = setup_seeded_repo();
+    let emitter = Arc::new(RecordingEmitter::new());
+    let tasks = TaskService::new(repo.clone(), emitter);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}");
+    let captured_script_payloads: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured_clone = captured_script_payloads.clone();
+
+    let stub_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let captured_inner = captured_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let body = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+
+                if path == "/health" {
+                    let resp = serde_json::json!({
+                        "status": "ok",
+                        "version": "0.1.0",
+                        "ffmpegOk": true,
+                        "modelsReady": false,
+                        "llmReady": false,
+                        "cloud": { "enabled": true, "configured": true, "available": true }
+                    })
+                    .to_string();
+                    let http = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", resp.len(), resp);
+                    let _ = socket.write_all(http.as_bytes()).await;
+                } else if path == "/voices" {
+                    let resp = serde_json::json!({
+                        "voices": [
+                            { "id": "voice-docu-male", "name": "纪录片旁白", "available": true, "licenseStatus": "unverified", "sourceModel": "piper:zh_CN-huayan-medium", "description": "sidecar desc" },
+                            { "id": "voice-warm-female", "name": "温暖女声", "available": true, "licenseStatus": "verified", "sourceModel": "kokoro:zf_001", "description": "温和解说" },
+                            { "id": "voice-casual-host", "name": "口语主持", "available": true, "licenseStatus": "verified", "sourceModel": "kokoro:zm_009", "description": "口语主持" },
+                            { "id": "voice-news-anchor", "name": "新闻播报", "available": true, "licenseStatus": "verified", "sourceModel": "kokoro:zm_010", "description": "新闻播报" }
+                        ]
+                    })
+                    .to_string();
+                    let http = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", resp.len(), resp);
+                    let _ = socket.write_all(http.as_bytes()).await;
+                } else if path == "/tasks" {
+                    let req: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                    let kind = req["kind"].as_str().unwrap_or("");
+                    let tid = req["taskId"].as_str().unwrap_or("t-stub");
+                    if kind == "pipeline.script" {
+                        captured_inner.lock().unwrap().push(req["payload"].clone());
+                    }
+                    let resp = serde_json::json!({ "taskId": tid, "status": "queued", "seq": 0 }).to_string();
+                    let http = format!("HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", resp.len(), resp);
+                    let _ = socket.write_all(http.as_bytes()).await;
+                } else if path.starts_with("/tasks/polish-") && path.contains("/events") {
+                    let evt = serde_json::json!({
+                        "taskId": "polish-1",
+                        "seq": 1,
+                        "status": "completed",
+                        "stage": "script",
+                        "progress": 100,
+                        "result": {
+                            "stub": false,
+                            "modelVersion": "gpt-4o-mini",
+                            "inferenceSource": "cloud",
+                            "candidates": [
+                                { "text": "重卡停在坡边，师傅拿起撬棍检查断轴。", "deAi": { "hits": [], "needsReview": false }, "timing": { "estimatedSec": 4.2, "fits": true } }
+                            ]
+                        }
+                    });
+                    let line = format!("{evt}\n");
+                    let http = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", line.len(), line);
+                    let _ = socket.write_all(http.as_bytes()).await;
+                } else if path.starts_with("/tasks/import-") && path.contains("/events") {
+                    let evt = serde_json::json!({
+                        "taskId": "import-1",
+                        "seq": 1,
+                        "status": "completed",
+                        "stage": "ingest.importLocal",
+                        "progress": 100,
+                        "result": {
+                            "materialStatus": "ready",
+                            "filePath": "/tmp/imported-ok.mp4",
+                            "fingerprint": "sha256-unique-abc",
+                            "publishedFingerprint": "sha256-unique-abc",
+                            "durationSec": 42.5,
+                            "metadata": { "videoCodec": "h264" }
+                        }
+                    });
+                    let line = format!("{evt}\n");
+                    let http = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", line.len(), line);
+                    let _ = socket.write_all(http.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    // 1. Health check parses cloud.{enabled,configured,available}
+    let health = SidecarManager::health_check(&base_url, 2000).await.unwrap();
+    assert_eq!(health.cloud_enabled, Some(true));
+    assert_eq!(health.cloud_configured, Some(true));
+    assert_eq!(health.cloud_available, Some(true));
+
+    // 2. Sync all 4 voices including voice-news-anchor (kokoro:zm_010)
+    let exec = TaskExecutor::new(repo.clone(), tasks, dir.path().to_path_buf(), "tok".to_string())
+        .with_base_url(&base_url);
+    exec.set_cloud_fallback_active(true);
+
+    let voices = exec.sync_voices_from_sidecar().await.unwrap();
+    assert_eq!(voices.len(), 4);
+    for v in &voices {
+        assert!(v.available, "voice {} must be available", v.id);
+        assert!(v.rights_verified, "voice {} must be allowed after sync", v.id);
+    }
+    let anchor = voices.iter().find(|v| v.id == "voice-news-anchor").unwrap();
+    assert_eq!(anchor.source_model, "kokoro:zm_010");
+    let docu = voices.iter().find(|v| v.id == "voice-docu-male").unwrap();
+    assert!(docu.description.contains("Huayan") || !docu.description.eq("sidecar desc"));
+
+    // 3. Script candidates sends useModel:true + allowCloudFallback:true when cloud enabled even if llmReady:false
+    let cand_res = exec
+        .generate_script_candidates_now("ch-1", Some("口语化".to_string()), None)
+        .await
+        .unwrap();
+    assert_eq!(cand_res.inference_source.as_deref(), Some("cloud"));
+    assert_eq!(cand_res.candidates.len(), 1);
+    let sent = captured_script_payloads.lock().unwrap().first().unwrap().clone();
+    assert_eq!(sent["useModel"], serde_json::json!(true));
+    assert_eq!(sent["allowCloudFallback"], serde_json::json!(true));
+
+    // 4. build_sidecar_request also sets useModel:true + allowCloudFallback:true for Analyze when cloud enabled
+    let analyze_task = repo
+        .create_task(docuvideo_lib::models::CreateTaskInput {
+            project_id: "proj-batie".to_string(),
+            material_id: Some("mat-batie-27".to_string()),
+            kind: TaskKind::Analyze,
+            stage: Some("画面分析".to_string()),
+            model_used: None,
+            idempotency_key: None,
+            payload: None,
+            priority: None,
+            estimated_cost: None,
+        })
+        .unwrap();
+    let analyze_req = exec.build_sidecar_request(&analyze_task).unwrap();
+    assert_eq!(analyze_req.payload["useModel"], serde_json::json!(true));
+    assert_eq!(analyze_req.payload["allowCloudFallback"], serde_json::json!(true));
+
+    // 5. import_local_material copies file, calls ingest.importLocal, persists ready material & fingerprint
+    let src_vid = dir.path().join("manual-clip.mp4");
+    std::fs::write(&src_vid, b"fake-mp4-bytes").unwrap();
+    let imported = exec
+        .import_local_material(
+            "proj-batie",
+            &src_vid.display().to_string(),
+            None,
+            Some("cat-truck"),
+            Some("手动导入测试视频"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(imported.status, MaterialStatus::Ready);
+    assert_eq!(imported.published_fingerprint.as_deref(), Some("sha256-unique-abc"));
+    assert_eq!(imported.duration_sec, 42.5);
 
     stub_handle.abort();
 }

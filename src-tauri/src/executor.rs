@@ -56,6 +56,7 @@ pub struct TaskExecutor {
     override_base_url: Option<String>,
     token: Arc<std::sync::Mutex<String>>,
     dispatch_running: Arc<AtomicBool>,
+    cloud_fallback_active: Arc<AtomicBool>,
 }
 
 impl TaskExecutor {
@@ -67,7 +68,16 @@ impl TaskExecutor {
             override_base_url: None,
             token: Arc::new(std::sync::Mutex::new(token)),
             dispatch_running: Arc::new(AtomicBool::new(false)),
+            cloud_fallback_active: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn set_cloud_fallback_active(&self, active: bool) {
+        self.cloud_fallback_active.store(active, Ordering::SeqCst);
+    }
+
+    pub fn cloud_fallback_active(&self) -> bool {
+        self.cloud_fallback_active.load(Ordering::SeqCst)
     }
 
     /// Overrides the sidecar base URL (used in integration tests with a stub loopback HTTP sidecar).
@@ -101,11 +111,13 @@ impl TaskExecutor {
     }
 
     /// Syncs `/voices` availability and license metadata from the running sidecar into SQLite.
+    /// Sidecar returns `licenseStatus: "verified"` (Kokoro presets) rather than `rightsVerified`,
+    /// and permits `voice-docu-male` as the default built-in preset when Piper is ready.
     pub async fn sync_voices_from_sidecar(&self) -> AppResult<Vec<VoicePreset>> {
         let client = self.sidecar_client()?;
         let remote = client.list_voices().await?;
         for v in remote {
-            let lic = v
+            let raw_lic = v
                 .license_status
                 .as_deref()
                 .unwrap_or(if v.rights_verified {
@@ -113,14 +125,142 @@ impl TaskExecutor {
                 } else {
                     "unverified"
                 });
-            let _ = self.repo.sync_voice_preset_status(
+            let is_default_ready = v.id == "voice-docu-male" && v.available;
+            let effective_verified =
+                v.rights_verified || raw_lic == "verified" || is_default_ready;
+            let effective_lic = if raw_lic == "verified" {
+                "verified"
+            } else if is_default_ready {
+                "preset"
+            } else {
+                raw_lic
+            };
+            let _ = self.repo.sync_voice_preset_metadata(
                 &v.id,
                 v.available,
-                v.rights_verified,
-                lic,
+                effective_verified,
+                effective_lic,
+                v.source_model.as_deref(),
+                v.description.as_deref(),
             );
         }
         self.repo.list_voice_presets()
+    }
+
+    /// Generates (or reuses cached) short voice preview audio via sidecar `pipeline.voice`
+    /// into `<data_dir>/cache/voice-previews/` so the Settings page can play real audio.
+    /// Uses canonical sidecar params `{ speed, pitch, pauseMs }` (no illegal keys like `emotionLevel`).
+    pub async fn preview_voice(
+        &self,
+        voice_id: &str,
+        text_override: Option<&str>,
+    ) -> AppResult<crate::models::VoicePreviewResult> {
+        let preset = self.ensure_voice_allowed(voice_id)?;
+        let settings = self.repo.get_settings()?;
+        let text = text_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&preset.sample_text);
+        if text.is_empty() {
+            return Err(AppError::validation("试听文本不能为空"));
+        }
+        if text.chars().count() > 300 {
+            return Err(AppError::validation("试听文本不能超过 300 个字符"));
+        }
+
+        let params = Self::build_canonical_voice_params(
+            Some(settings.default_voice_speed),
+            Some(0.0),
+            Some(settings.default_pause_level),
+            None,
+            None,
+        );
+        let speed_val = params.get("speed").and_then(|v| v.as_f64()).unwrap_or(1.0);
+        let pause_ms = params.get("pauseMs").and_then(|v| v.as_i64()).unwrap_or(400);
+
+        let cache_dir = self.data_dir.join("cache").join("voice-previews");
+        std::fs::create_dir_all(&cache_dir).map_err(|e| {
+            AppError::io(format!("创建声线试听缓存目录失败：{e}"))
+        })?;
+
+        let key_material = format!(
+            "{}|{}|{:.3}|{}",
+            preset.id, text, speed_val, pause_ms
+        );
+        let hash_hex = fnv1a_64_hex(&key_material);
+        let file_name = format!("{}-{}.wav", sanitize_path_component(&preset.id), hash_hex);
+        let out_path = cache_dir.join(file_name);
+
+        if let Ok(meta) = std::fs::metadata(&out_path) {
+            if meta.is_file() && meta.len() > 44 {
+                return Ok(crate::models::VoicePreviewResult {
+                    voice_id: preset.id,
+                    audio_path: out_path.display().to_string(),
+                    cached: true,
+                    params,
+                    duration_sec: None,
+                    model_version: Some(preset.source_model),
+                });
+            }
+            let _ = std::fs::remove_file(&out_path);
+        }
+
+        let client = self.sidecar_client()?;
+        let task_id = format!("preview-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let payload = serde_json::json!({
+            "segment": {
+                "id": format!("preview-{}", preset.id),
+                "text": text,
+                "confirmed": true,
+            },
+            "voiceId": preset.id,
+            "params": params,
+            "outPath": out_path.display().to_string(),
+        });
+
+        let snap = client.submit_task(&task_id, "pipeline.voice", payload).await?;
+        let final_evt = tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            client.stream_events(&snap.task_id, 0, |_| {}),
+        )
+        .await
+        .map_err(|_| {
+            AppError::new(
+                crate::error::ErrorCode::ProcessTimeout,
+                "声线试听合成超时（45s）",
+            )
+        })??;
+
+        let evt = final_evt.ok_or_else(|| {
+            AppError::sidecar_unavailable("Sidecar 事件流在试听合成完成前关闭")
+        })?;
+        if evt.status == "failed" {
+            return Err(sidecar_event_error(&evt, "声线试听合成失败"));
+        }
+        let result = evt.result.unwrap_or(serde_json::Value::Null);
+        let resolved_path = result
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| out_path.display().to_string());
+        let duration_sec = result
+            .get("quality")
+            .and_then(|q| q.get("duration"))
+            .and_then(|v| v.as_f64());
+        let model_version = result
+            .get("modelVersion")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .or(Some(preset.source_model));
+
+        Ok(crate::models::VoicePreviewResult {
+            voice_id: preset.id,
+            audio_path: resolved_path,
+            cached: false,
+            params,
+            duration_sec,
+            model_version,
+        })
     }
 
     /// Validates that a voice preset is allowed for synthesis.
@@ -168,10 +308,6 @@ impl TaskExecutor {
     /// Maps an application `TaskRecord` + SQLite state into a Python sidecar request.
     pub fn build_sidecar_request(&self, task: &TaskRecord) -> AppResult<SidecarTaskRequest> {
         let settings = self.repo.get_settings()?;
-        let use_model = settings
-            .models
-            .iter()
-            .any(|m| m.status == "ready" && matches!(m.role.as_str(), "VLM" | "LLM"));
 
         match task.kind {
             TaskKind::Crawl => {
@@ -196,6 +332,10 @@ impl TaskExecutor {
                     "url": mat.source_url,
                     "dest": dest.display().to_string(),
                     "rights": rights,
+                    "rightsGateEnabled": settings.rights_gate_enabled,
+                    "quality": settings.yt_quality,
+                    "manualFallback": settings.yt_manual_fallback,
+                    "maxConcurrency": settings.max_heavy_concurrency,
                     "knownSourceIds": known_source_ids,
                     "knownFingerprints": known_fingerprints,
                 });
@@ -225,12 +365,14 @@ impl TaskExecutor {
                     .models
                     .iter()
                     .any(|m| m.role == "VLM" && m.status == "ready");
+                let cloud_active = self.cloud_fallback_active();
                 Ok(SidecarTaskRequest {
                     kind: "pipeline.segment",
                     payload: serde_json::json!({
                         "materialId": mat.id,
                         "path": source_path,
-                        "useModel": vlm_ready && use_model,
+                        "useModel": vlm_ready || cloud_active,
+                        "allowCloudFallback": true,
                         "allowFallback": true,
                         "sampleInterval": task.payload.get("sampleInterval").and_then(|v| v.as_f64()).unwrap_or(1.0),
                     }),
@@ -285,6 +427,7 @@ impl TaskExecutor {
                     .models
                     .iter()
                     .any(|m| m.role == "LLM" && m.status == "ready");
+                let cloud_active = self.cloud_fallback_active();
                 Ok(SidecarTaskRequest {
                     kind: "pipeline.script",
                     payload: serde_json::json!({
@@ -294,7 +437,8 @@ impl TaskExecutor {
                         "draft": draft,
                         "charsPerSec": 3.5,
                         "pauseSec": 0.3,
-                        "useModel": llm_ready,
+                        "useModel": llm_ready || cloud_active,
+                        "allowCloudFallback": true,
                         "allowFallback": true,
                     }),
                 })
@@ -329,7 +473,10 @@ impl TaskExecutor {
                         &Uuid::new_v4().simple().to_string()[..8]
                     ));
                 let params = Self::build_canonical_voice_params(
-                    Some(settings.default_voice_speed),
+                    task.payload
+                        .get("speed")
+                        .and_then(|v| v.as_f64())
+                        .or(Some(settings.default_voice_speed)),
                     task.payload.get("pitch").and_then(|v| v.as_f64()),
                     Some(settings.default_pause_level),
                     task.payload.get("pauseMs").and_then(|v| v.as_i64()).map(|v| v as i32),
@@ -448,12 +595,16 @@ impl TaskExecutor {
                     .get("cues")
                     .cloned()
                     .unwrap_or_else(|| serde_json::json!([]));
+                let (default_w, default_h, default_vert) =
+                    parse_export_resolution(&settings.export_resolution);
                 let render = task.payload.get("render").cloned().unwrap_or_else(|| {
                     serde_json::json!({
                         "sourceVolume": 0,
                         "narrationVolume": 1,
                         "fadeSec": 0.1,
-                        "vertical": false,
+                        "width": default_w,
+                        "height": default_h,
+                        "vertical": settings.export_vertical || default_vert,
                         "burnSubtitles": false,
                     })
                 });
@@ -762,7 +913,9 @@ impl TaskExecutor {
                 e.message
             ))
         })?;
-        let use_model = health.llm_ready.unwrap_or(health.models_ready);
+        let cloud_active = self.cloud_fallback_active()
+            || (health.cloud_enabled.unwrap_or(false) && health.cloud_configured.unwrap_or(false));
+        let use_model = health.llm_ready.unwrap_or(health.models_ready) || cloud_active;
 
         let task_id = format!("script-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let payload = serde_json::json!({
@@ -780,6 +933,7 @@ impl TaskExecutor {
             "charsPerSec": 3.5,
             "pauseSec": 0.3,
             "useModel": use_model,
+            "allowCloudFallback": true,
             "allowFallback": true,
         });
 
@@ -802,6 +956,319 @@ impl TaskExecutor {
             AppError::inference_unavailable("Sidecar returned no script candidates")
         })?;
         self.repo.update_script(script_id, &text)
+    }
+
+    /// Generates script/polish candidate options via sidecar `pipeline.script` without auto-overwriting DB,
+    /// preserving `inferenceSource` (`local`/`cloud`), `routedFrom`, and `fallbackError`.
+    pub async fn generate_script_candidates_now(
+        &self,
+        segment_id: &str,
+        instruction: Option<String>,
+        draft_override: Option<String>,
+    ) -> AppResult<crate::models::ScriptCandidatesResult> {
+        let seg = self.repo.get_workbench_segment(segment_id)?;
+        let existing_script = self
+            .repo
+            .list_scripts(&seg.material_id)?
+            .into_iter()
+            .find(|s| s.segment_id == segment_id);
+        let script_id = existing_script.as_ref().map(|s| s.id.clone());
+        let draft = draft_override
+            .or_else(|| existing_script.map(|s| s.text))
+            .unwrap_or_default();
+
+        let client = self.sidecar_client()?;
+        let health = client.health(2000).await.map_err(|e| {
+            AppError::inference_unavailable(format!(
+                "Python sidecar 不可用，无法生成候选文案：{}",
+                e.message
+            ))
+        })?;
+        let cloud_active = self.cloud_fallback_active()
+            || (health.cloud_enabled.unwrap_or(false) && health.cloud_configured.unwrap_or(false));
+        let use_model = health.llm_ready.unwrap_or(health.models_ready) || cloud_active;
+
+        let task_id = format!("polish-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let payload = serde_json::json!({
+            "segment": {
+                "id": seg.id,
+                "title": seg.title,
+                "status": seg.status.as_str(),
+                "sceneSummary": seg.scene_summary,
+                "srcIn": seg.src_in_sec,
+                "srcOut": seg.src_out_sec,
+                "availableSec": (seg.src_out_sec - seg.src_in_sec).max(0.5),
+            },
+            "planConfirmed": true,
+            "authorizedNotes": instruction.unwrap_or_default(),
+            "draft": draft,
+            "charsPerSec": 3.5,
+            "pauseSec": 0.3,
+            "useModel": use_model,
+            "allowCloudFallback": true,
+            "allowFallback": true,
+        });
+
+        let snap = client.submit_task(&task_id, "pipeline.script", payload).await?;
+        let final_evt = client.stream_events(&snap.task_id, 0, |_| {}).await?;
+        let evt = final_evt.ok_or_else(|| {
+            AppError::inference_unavailable("Sidecar stream closed before candidates returned")
+        })?;
+        if evt.status == "failed" {
+            return Err(sidecar_event_error(&evt, "AI 辅助润色失败"));
+        }
+        let result = evt.result.unwrap_or(serde_json::Value::Null);
+        let raw_cands = result
+            .get("candidates")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let mut candidates = Vec::new();
+        for item in raw_cands {
+            if let Some(s) = item.as_str() {
+                if !s.trim().is_empty() {
+                    candidates.push(crate::models::ScriptCandidateItem {
+                        text: s.trim().to_string(),
+                        de_ai_hits: Vec::new(),
+                        needs_review: false,
+                        timing: None,
+                    });
+                }
+            } else if let Some(s) = item.get("text").and_then(|v| v.as_str()) {
+                if !s.trim().is_empty() {
+                    let de_ai = item.get("deAi");
+                    let hits = de_ai
+                        .and_then(|d| d.get("hits"))
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let needs_review = de_ai
+                        .and_then(|d| d.get("needsReview"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(!hits.is_empty());
+                    candidates.push(crate::models::ScriptCandidateItem {
+                        text: s.trim().to_string(),
+                        de_ai_hits: hits,
+                        needs_review,
+                        timing: item.get("timing").cloned(),
+                    });
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return Err(AppError::inference_unavailable("Sidecar 返回候选文案为空"));
+        }
+
+        Ok(crate::models::ScriptCandidatesResult {
+            segment_id: segment_id.to_string(),
+            script_id,
+            candidates,
+            stub: result
+                .get("stub")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            model_version: result
+                .get("modelVersion")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string(),
+            inference_source: result
+                .get("inferenceSource")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            routed_from: result
+                .get("routedFrom")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            fallback_error: result
+                .get("fallbackError")
+                .filter(|v| !v.is_null())
+                .cloned(),
+        })
+    }
+
+    /// Imports a local video file into the project pool via sidecar `ingest.importLocal`
+    /// (validating container, copying to project imports dir, computing fingerprint, enforcing dedup).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn import_local_material(
+        &self,
+        project_id: &str,
+        file_path: &str,
+        material_id: Option<&str>,
+        category_id: Option<&str>,
+        title: Option<&str>,
+        rights_status: Option<RightsStatus>,
+        evidence_ref: Option<&str>,
+    ) -> AppResult<crate::models::Material> {
+        let _ = self.repo.get_project(project_id)?;
+        let imports_dir = self
+            .data_dir
+            .join("projects")
+            .join(project_id)
+            .join("imports");
+        let copied = validate_and_import_media_file(
+            file_path,
+            &imports_dir,
+            FilePickKind::Video,
+            MAX_VIDEO_IMPORT_BYTES,
+        )?;
+        let dest_dir = self
+            .data_dir
+            .join("projects")
+            .join(project_id)
+            .join("media");
+        std::fs::create_dir_all(&dest_dir)
+            .map_err(|e| AppError::io(format!("创建项目媒体目录失败：{e}")))?;
+        let ext = copied
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mp4");
+        let target_id = material_id
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("mat-local-{}", &Uuid::new_v4().simple().to_string()[..8]));
+        let dest = dest_dir.join(format!("{}.{}", sanitize_path_component(&target_id), ext));
+
+        let (_, known_fingerprints) = self
+            .repo
+            .list_project_dedup_sets(project_id, material_id)?;
+
+        let eff_rights = rights_status.unwrap_or(RightsStatus::Authorized);
+        let eff_evidence = evidence_ref
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("local-manual-upload");
+        let rights_json = serde_json::json!({
+            "status": match eff_rights {
+                RightsStatus::Cc => "CC",
+                RightsStatus::Authorized => "AUTHORIZED",
+                RightsStatus::Restricted => "RESTRICTED",
+                RightsStatus::Unknown => "UNKNOWN",
+            },
+            "evidenceRef": eff_evidence,
+            "scopeApproved": matches!(eff_rights, RightsStatus::Cc | RightsStatus::Authorized),
+            "validNow": matches!(eff_rights, RightsStatus::Cc | RightsStatus::Authorized),
+        });
+
+        let client = self.sidecar_client()?;
+        let task_id = format!("import-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let payload = serde_json::json!({
+            "path": copied.display().to_string(),
+            "dest": dest.display().to_string(),
+            "rights": rights_json,
+            "knownFingerprints": known_fingerprints,
+        });
+        let snap = client
+            .submit_task(&task_id, "ingest.importLocal", payload)
+            .await?;
+        let final_evt = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            client.stream_events(&snap.task_id, 0, |_| {}),
+        )
+        .await
+        .map_err(|_| AppError::new(crate::error::ErrorCode::ProcessTimeout, "本地视频导入超时"))??;
+
+        let evt = final_evt
+            .ok_or_else(|| AppError::sidecar_unavailable("Sidecar 事件流在导入完成前关闭"))?;
+        if evt.status == "failed" {
+            let _ = std::fs::remove_file(&copied);
+            return Err(sidecar_event_error(&evt, "本地视频导入失败"));
+        }
+        let result = evt.result.unwrap_or(serde_json::Value::Null);
+        let out_file = result
+            .get("filePath")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&dest.display().to_string())
+            .to_string();
+        let pub_fp = result
+            .get("publishedFingerprint")
+            .or_else(|| result.get("fingerprint"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let raw_fp = result
+            .get("rawFingerprint")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let dur_sec = result.get("durationSec").and_then(|v| v.as_f64());
+        let meta = result.get("metadata").cloned();
+
+        // Remove staged copy if sidecar published a separate file.
+        if out_file != copied.display().to_string() {
+            let _ = std::fs::remove_file(&copied);
+        }
+
+        if let Some(existing_id) = material_id.filter(|s| !s.trim().is_empty()) {
+            let existing = self.repo.get_material(existing_id)?;
+            if matches!(
+                existing.status,
+                MaterialStatus::Failed | MaterialStatus::Queued | MaterialStatus::Candidate
+            ) {
+                let _ = self.repo.update_material_status(UpdateMaterialStatusInput {
+                    material_id: existing_id.to_string(),
+                    status: MaterialStatus::WaitingUpload,
+                    progress: Some(0),
+                    error_message: None,
+                })?;
+            }
+            self.repo.apply_material_result(
+                existing_id,
+                MaterialResultCallback {
+                    task_id: None,
+                    status: Some(MaterialStatus::Ready),
+                    file_path: Some(out_file),
+                    duration_sec: dur_sec,
+                    fingerprint: pub_fp.clone(),
+                    raw_fingerprint: raw_fp,
+                    published_fingerprint: pub_fp,
+                    source_id: None,
+                    validator: None,
+                    error_message: None,
+                    metadata: meta,
+                },
+            )
+        } else {
+            let fallback_title = std::path::Path::new(file_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("本地导入视频");
+            let created = self.repo.add_material_to_pool(crate::models::AddMaterialInput {
+                project_id: project_id.to_string(),
+                category_id: category_id.map(|s| s.to_string()),
+                episode_id: None,
+                source_url: format!("local://{target_id}"),
+                title: title
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(fallback_title)
+                    .to_string(),
+                duration_sec: dur_sec,
+                thumbnail: None,
+                status: Some(MaterialStatus::WaitingUpload),
+                rights_status: Some(eff_rights),
+                file_path: Some(out_file.clone()),
+                metadata: Some(serde_json::json!({
+                    "evidenceRef": eff_evidence,
+                    "source": "manual-upload",
+                })),
+            })?;
+            self.repo.apply_material_result(
+                &created.id,
+                MaterialResultCallback {
+                    task_id: None,
+                    status: Some(MaterialStatus::Ready),
+                    file_path: Some(out_file),
+                    duration_sec: dur_sec,
+                    fingerprint: pub_fp.clone(),
+                    raw_fingerprint: raw_fp,
+                    published_fingerprint: pub_fp,
+                    source_id: None,
+                    validator: None,
+                    error_message: None,
+                    metadata: meta,
+                },
+            )
+        }
     }
 
     /// IN-03: Searches YouTube candidates interactively via sidecar `ingest.search` without
@@ -1182,7 +1649,11 @@ impl TaskExecutor {
                 format!("导出倍速必须在 0.5–2.0 之间（当前：{speed}）"),
             ));
         }
-        let vertical = opts.vertical.unwrap_or(settings.export_vertical);
+        let (default_w, default_h, res_is_vertical) =
+            parse_export_resolution(&settings.export_resolution);
+        let vertical = opts
+            .vertical
+            .unwrap_or(settings.export_vertical || res_is_vertical);
         let raw_bgm = opts
             .bgm_path
             .as_deref()
@@ -1274,6 +1745,12 @@ impl TaskExecutor {
         });
         render_map.insert("speed".to_string(), serde_json::json!(speed));
         render_map.insert("vertical".to_string(), serde_json::json!(vertical));
+        render_map
+            .entry("width".to_string())
+            .or_insert_with(|| serde_json::json!(default_w));
+        render_map
+            .entry("height".to_string())
+            .or_insert_with(|| serde_json::json!(default_h));
         render_map.insert("timing".to_string(), serde_json::json!(timing));
         if let Some(b) = opts.burn_subtitles {
             render_map.insert("burnSubtitles".to_string(), serde_json::json!(b));
@@ -1762,4 +2239,30 @@ pub fn ensure_parent_dir(path: &Path) -> AppResult<()> {
         std::fs::create_dir_all(parent)?;
     }
     Ok(())
+}
+
+/// Deterministic 64-bit FNV-1a hex digest for voice preview cache filenames (zero extra deps).
+pub fn fnv1a_64_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in input.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Parses an export resolution setting (`"1920x1080"`, `"1080x1920"`, `"3840x2160"`, or label strings)
+/// into `(width, height, is_vertical)`.
+pub fn parse_export_resolution(raw: &str) -> (u32, u32, bool) {
+    let normalized = raw.to_ascii_lowercase();
+    if normalized.contains("3840") || normalized.contains("2160") || normalized.contains("4k") {
+        (3840, 2160, false)
+    } else if normalized.contains("1080x1920")
+        || normalized.contains("1080 × 1920")
+        || normalized.contains("9:16")
+    {
+        (1080, 1920, true)
+    } else {
+        (1920, 1080, false)
+    }
 }

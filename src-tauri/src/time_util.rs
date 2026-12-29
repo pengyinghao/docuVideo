@@ -43,3 +43,57 @@ pub fn format_mmss(total_sec: f64) -> String {
         format!("{mins:02}:{secs:02}")
     }
 }
+
+/// Converts a civil UTC date `(year, month, day)` to Unix days since 1970-01-01.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Parses `YYYY-MM-DD...` prefix from an ISO-8601 string and returns days since epoch.
+fn parse_iso_day(iso: &str) -> Option<i64> {
+    let date = iso.get(..10)?;
+    let mut parts = date.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(days_from_civil(y, m, d))
+}
+
+/// Returns inclusive day count since `created_at` (minimum 1 day).
+pub fn days_since_iso8601(created_at: &str) -> i64 {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let today_day = now_secs.div_euclid(86_400);
+    match parse_iso_day(created_at) {
+        Some(start_day) => (today_day - start_day + 1).max(1),
+        None => 1,
+    }
+}
+
+/// Returns the last `n` UTC dates in ascending order as `YYYY-MM-DD`.
+pub fn last_n_utc_dates(n: usize) -> Vec<String> {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let today_day = now_secs.div_euclid(86_400);
+    let mut out = Vec::with_capacity(n);
+    for offset in (0..n).rev() {
+        let day_secs = (today_day - offset as i64) * 86_400;
+        let iso = format_unix_seconds_utc(day_secs);
+        out.push(iso[..10].to_string());
+    }
+    out
+}

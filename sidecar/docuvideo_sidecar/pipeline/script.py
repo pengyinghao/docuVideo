@@ -62,7 +62,7 @@ def generate_script_candidates(segment, provider=None, *, confirmed=False, autho
     payload = {key: segment[key] for key in ("srcIn", "srcOut", "sceneSummary") if key in segment}
     payload.update({"authorizedNotes": authorized_notes, "draft": draft,
                     "budgetChars": timing("", duration, chars_per_sec, pause_sec)["budgetChars"]})
-    error = None
+    error, inference_source = None, None
     candidates, model_version, routed_from = None, None, None
     if provider:
         try:
@@ -71,6 +71,8 @@ def generate_script_candidates(segment, provider=None, *, confirmed=False, autho
             require(isinstance(candidates, list) and 0 < len(candidates) <= 10
                     and all(isinstance(item, str) and item.strip() for item in candidates),
                     "Invalid script response", "INFERENCE_UNAVAILABLE")
+            error = response.get("fallbackError")
+            inference_source = response.get("inferenceSource")
             model_version = response.get("modelVersion")
             routed_from = response.get("routedFrom")
         except SidecarError as exc:
@@ -83,6 +85,7 @@ def generate_script_candidates(segment, provider=None, *, confirmed=False, autho
     return {"segmentId": segment["id"], "stub": stub, "fallbackError": error,
             "modelVersion": model_version or ("script-placeholder-v1" if stub else "local"),
             **({"routedFrom": routed_from} if isinstance(routed_from, str) else {}),
+            **({"inferenceSource": inference_source} if inference_source in ("local", "cloud") else {}),
             "requiresApproval": True, "candidates": [
                 {"text": text, "deAi": de_ai_check(text),
                  "timing": timing(text, duration, chars_per_sec, pause_sec)} for text in candidates

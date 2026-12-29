@@ -25,6 +25,10 @@ class ProcessRunner:
     def __call__(self, argv, *, cancel_event=None, on_line=None, cwd=None,
                  missing_code="FFMPEG_NOT_FOUND", timeout=3600, env=None):
         check_cancel(cancel_event)
+        child_env = os.environ if env is None else env
+        if "DOCUVIDEO_CLOUD_API_KEY" in child_env:
+            env = dict(child_env)
+            env.pop("DOCUVIDEO_CLOUD_API_KEY")
         try:
             child = subprocess.Popen(
                 argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

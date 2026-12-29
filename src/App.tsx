@@ -29,9 +29,11 @@ export function App() {
         activeCategory={store.activeCategory}
         onSelectCategory={store.selectCategory}
         userProfile={store.userProfile}
-        budgetUsed={store.activeProject.budgetUsed}
-        budgetLimit={store.settings.episodeBudgetLimit}
+        budgetUsed={store.budgetSummary?.monthlyUsed ?? store.activeProject.budgetUsed}
+        budgetLimit={store.budgetSummary?.episodeBudgetLimit ?? store.settings.episodeBudgetLimit}
         taskCount={store.batchTasks.length}
+        tasks={store.batchTasks}
+        isTauri={store.isTauri}
         toast={store.toast}
       >
         {store.isTauri && store.isBootstrapping && (
@@ -182,6 +184,7 @@ export function App() {
               store.setActivePage('workbench')
             }}
             onManualUpload={store.manualUploadCrawl}
+            onImportLocal={store.importNewLocalMaterial}
             onDiscardTask={store.discardCrawlTask}
             onRestoreTask={store.restoreCrawlTask}
             onChangeCollection={store.updateCrawlCollection}
@@ -194,6 +197,9 @@ export function App() {
             projectName={store.activeProject.name}
             categoryName={store.activeCategory.name}
             defaultVoiceId={store.settings.defaultVoiceId}
+            defaultVoiceSpeed={store.settings.voiceSpeed ? parseFloat(store.settings.voiceSpeed) || 1.0 : 1.0}
+            defaultPauseLevel={store.settings.defaultPauseLevel}
+            defaultEmotionLevel={store.settings.defaultEmotionLevel}
             voicePresets={store.voicePresets}
             chapters={store.chapters}
             canUndo={store.canUndoEdl}
@@ -203,6 +209,12 @@ export function App() {
             isTauri={store.isTauri}
             modelStatus={store.modelStatus}
             onGoSettings={() => store.setActivePage('settings')}
+            onGenerateScriptCandidates={store.generateScriptCandidatesForSegment}
+            onGenerateSegmentVoice={store.generateSegmentVoiceTask}
+            onReanalyze={store.triggerWorkbenchAnalyze}
+            isAnalyzing={store.batchTasks.some(
+              (t) => t.stage === 'vision' && (t.status === 'vision' || t.status === 'queued')
+            )}
             onUndo={store.undoEdl}
             onRedo={store.redoEdl}
             onToggleChapter={store.toggleChapter}
@@ -238,7 +250,10 @@ export function App() {
             bgmFadeSec={store.settings.bgmFadeSec ?? 0}
             bgmApproved={store.settings.bgmApproved ?? false}
             exportsList={store.exportsList}
+            exportQuality={store.exportQuality}
+            batchTasks={store.batchTasks}
             isTauri={store.isTauri}
+            onRefreshQuality={() => void store.refreshExportQuality()}
             onPickFile={store.pickNativeFile}
             onUpdateExportOptions={(patch) => store.updateSettings(patch, true)}
             onConfirmExport={store.exportPlaceholder}
@@ -255,8 +270,8 @@ export function App() {
         {store.activePage === 'tasks' && (
           <TaskCenterPage
             tasks={store.batchTasks}
-            budgetUsed={store.activeProject.budgetUsed}
-            budgetLimit={store.settings.episodeBudgetLimit}
+            budgetUsed={store.budgetSummary?.monthlyUsed ?? store.activeProject.budgetUsed}
+            budgetLimit={store.budgetSummary?.monthlyBudgetLimit ?? store.settings.monthlyBudgetLimit}
             cloudApiEnabled={store.settings.cloudApiEnabled}
             modelStatus={store.isTauri ? store.modelStatus : null}
             sidecarHealthy={store.sidecarHealth?.healthy ?? null}
@@ -289,6 +304,7 @@ export function App() {
             sidecarHealth={store.sidecarHealth}
             sidecarLogs={store.sidecarLogs}
             onUpdateSettings={store.updateSettings}
+            onVoicePresetsLoaded={store.setVoicePresets}
             onRefreshModels={() => void store.refreshModels()}
             onDownloadModel={(id) => void store.downloadModel(id)}
             onDownloadAllMissing={() => void store.downloadAllMissingModels()}
@@ -314,6 +330,7 @@ export function App() {
             activeProjectId={store.activeProjectId}
             categories={store.categories}
             settings={store.settings}
+            creationStats={store.creationStats}
             isTauri={store.isTauri}
             appInfo={store.appInfo}
             onUpdateProfile={store.updateProfile}

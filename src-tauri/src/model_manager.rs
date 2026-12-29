@@ -572,6 +572,20 @@ const FALLBACK_CATALOG: &[FallbackModelSpec] = &[
         match_hints: &["zh_CN-huayan-medium.onnx", "g2pW"],
         ollama_model: None,
     },
+    FallbackModelSpec {
+        id: "kokoro-zh",
+        role: "tts",
+        name: "Kokoro 1.1 中文预置",
+        description: "Sherpa-ONNX INT8 中文与英语预置声线",
+        required: false,
+        license: "Apache-2.0",
+        source: "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_1",
+        version: "155831f1b4ba23b1f5c058be6a61df90cefb2a37",
+        total_bytes: 176_390_815,
+        subdir: "tts/kokoro-zh",
+        match_hints: &["model.int8.onnx", "voices.bin", "lexicon-zh.txt"],
+        ollama_model: None,
+    },
 ];
 
 /// Scans the local `<modelsRoot>` subdirectories when the Python sidecar is unavailable.
@@ -1196,4 +1210,131 @@ fn sanitize_id(raw: &str) -> String {
         })
         .take(32)
         .collect()
+}
+
+/// Real disk usage breakdown returned to Settings storage card.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageSummary {
+    pub models_root: String,
+    pub models_bytes: u64,
+    pub installed_model_count: usize,
+    pub temp_cache_bytes: u64,
+    pub temp_cache_paths: Vec<String>,
+    pub total_bytes: u64,
+    pub disk_free_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearTempCacheResult {
+    pub freed_bytes: u64,
+    pub removed_entries: usize,
+    pub storage: StorageSummary,
+}
+
+/// Computes actual filesystem bytes for temp caches (`<data_dir>/tmp`, `<data_dir>/cache`)
+/// and unified `models_root` (plus installed model count from local scan or sidecar list).
+pub fn compute_storage_summary(
+    data_dir: &Path,
+    settings: &AppSettings,
+    sidecar_models: Option<&[ModelItem]>,
+) -> StorageSummary {
+    let models_root = resolve_models_root(data_dir, settings);
+    let tmp_dir = data_dir.join("tmp");
+    let cache_dir = data_dir.join("cache");
+    let temp_cache_bytes = dir_size_bytes(&tmp_dir).saturating_add(dir_size_bytes(&cache_dir));
+
+    let (models_bytes, installed_model_count) = if let Some(items) = sidecar_models {
+        let count = items
+            .iter()
+            .filter(|m| m.installed || m.status == "installed" || m.status == "ready")
+            .count();
+        let disk_bytes = dir_size_bytes(&models_root);
+        let reported_bytes: u64 = items
+            .iter()
+            .filter(|m| m.installed || m.status == "installed" || m.status == "ready")
+            .map(|m| m.installed_bytes)
+            .fold(0u64, u64::saturating_add);
+        (disk_bytes.max(reported_bytes), count)
+    } else {
+        let empty = HashMap::new();
+        let scanned = scan_local_models(&models_root, &empty, None);
+        let count = scanned
+            .models
+            .iter()
+            .filter(|m| m.installed || m.status == "installed")
+            .count();
+        let disk_bytes = dir_size_bytes(&models_root);
+        (disk_bytes.max(scanned.total_installed_bytes), count)
+    };
+
+    StorageSummary {
+        models_root: models_root.display().to_string(),
+        models_bytes,
+        installed_model_count,
+        temp_cache_bytes,
+        temp_cache_paths: vec![
+            tmp_dir.display().to_string(),
+            cache_dir.display().to_string(),
+        ],
+        total_bytes: models_bytes.saturating_add(temp_cache_bytes),
+        disk_free_bytes: disk_free_bytes(&models_root),
+    }
+}
+
+/// Deletes ONLY contents inside `<data_dir>/tmp` and `<data_dir>/cache`.
+/// Never touches `models/`, `exports/`, `backups/`, `projects/`, `imports/`, or rights evidence.
+pub fn clear_temp_cache_dirs(
+    data_dir: &Path,
+    settings: &AppSettings,
+    sidecar_models: Option<&[ModelItem]>,
+) -> AppResult<ClearTempCacheResult> {
+    let mut freed_bytes = 0u64;
+    let mut removed_entries = 0usize;
+
+    for sub in ["tmp", "cache"] {
+        let dir = data_dir.join(sub);
+        if !dir.exists() {
+            continue;
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            // Refuse to follow symlinks outside tmp/cache.
+            if meta.file_type().is_symlink() {
+                if std::fs::remove_file(&path).is_ok() {
+                    removed_entries += 1;
+                }
+                continue;
+            }
+            if meta.is_dir() {
+                let sz = dir_size_bytes(&path);
+                if std::fs::remove_dir_all(&path).is_ok() {
+                    freed_bytes = freed_bytes.saturating_add(sz);
+                    removed_entries += 1;
+                }
+            } else if meta.is_file() {
+                let sz = meta.len();
+                if std::fs::remove_file(&path).is_ok() {
+                    freed_bytes = freed_bytes.saturating_add(sz);
+                    removed_entries += 1;
+                }
+            }
+        }
+        let _ = std::fs::create_dir_all(&dir);
+    }
+
+    let storage = compute_storage_summary(data_dir, settings, sidecar_models);
+    Ok(ClearTempCacheResult {
+        freed_bytes,
+        removed_entries,
+        storage,
+    })
 }

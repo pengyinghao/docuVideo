@@ -164,6 +164,45 @@ export function formatSpeedLabel(speed: number): string {
   return '1.0×（正常）'
 }
 
+export function formatYtQualityLabel(q?: string): string {
+  const norm = (q ?? '').toLowerCase()
+  if (norm.includes('4k') || norm.includes('2160')) return '4K 超清'
+  if (norm.includes('720')) return '720p 省流'
+  return '1080p（推荐）'
+}
+
+export function parseYtQualityValue(label: string): string {
+  const norm = label.toLowerCase()
+  if (norm.includes('4k') || norm.includes('2160')) return '4k'
+  if (norm.includes('720')) return '720p'
+  return '1080p'
+}
+
+export function formatExportResolutionLabel(res?: string): string {
+  const norm = (res ?? '').toLowerCase()
+  if (norm.includes('3840') || norm.includes('2160') || norm.includes('4k')) {
+    return '3840 × 2160（4K 横屏）'
+  }
+  if (norm.includes('1080x1920') || norm.includes('1080 × 1920') || norm.includes('9:16')) {
+    return '1080 × 1920（竖屏裁切 9:16）'
+  }
+  return '1920 × 1080（跟随源视频 16:9）'
+}
+
+export function parseExportResolutionValue(label: string): {
+  resolution: string
+  vertical: boolean
+} {
+  const norm = label.toLowerCase()
+  if (norm.includes('3840') || norm.includes('2160') || norm.includes('4k')) {
+    return { resolution: '3840x2160', vertical: false }
+  }
+  if (norm.includes('1080x1920') || norm.includes('1080 × 1920') || norm.includes('9:16')) {
+    return { resolution: '1080x1920', vertical: true }
+  }
+  return { resolution: '1920x1080', vertical: false }
+}
+
 // ---------------------------------------------------------------------------
 // Domain Entity Mappers (Rust -> Frontend)
 // ---------------------------------------------------------------------------
@@ -187,10 +226,13 @@ export function mapCategoryFromRust(c: Category): CategoryItem {
     subtitle: c.subtitle,
     episodeCount: c.episodeCount,
     publishedCount: c.publishedCount,
+    exportedCount: c.exportedCount ?? c.publishedCount,
+    materialCount: c.materialCount ?? 0,
     latestEpisode: c.latestEpisode || '暂无',
+    latestUpdatedAt: c.latestUpdatedAt || c.updatedAt,
     styleVersion: c.styleVersion || 'v1.0',
-    totalViews: '--',
-    avgCompletion: '--',
+    totalViews: '未统计',
+    avgCompletion: '未统计',
     cover: c.cover || '/images/cat-docu.webp',
   }
 }
@@ -205,9 +247,9 @@ export function mapEpisodeFromRust(e: Episode): EpisodeItem {
     status: e.status,
     duration: e.duration || '00:00',
     publishedAt: e.publishedAt || '--',
-    metricLabel: e.metricLabel || '--',
+    metricLabel: e.metricLabel || '未统计',
     metricTrend: e.metricTrend === 'up' ? 'up' : 'flat',
-    sparkline: e.sparkline?.length ? e.sparkline : [20, 22, 24, 24, 25, 26, 26],
+    sparkline: e.sparkline ?? [],
     thumbnail: e.thumbnail || '/images/cat-docu.webp',
     materialId: e.materialId ?? undefined,
     coverPath: e.coverPath || undefined,
@@ -409,6 +451,8 @@ export function taskStatusToFrontend(status: TaskStatus, kind: TaskKind): {
   }
 }
 
+const LEGACY_DEMO_TASK_IDS = new Set(['task-27', 'task-28', 'task-30'])
+
 export function mapTaskFromRust(t: TaskRecord): BatchTaskItem {
   const payload = t.payload ?? {}
   const stageMeta = TASK_KIND_TO_STAGE[t.kind]
@@ -422,6 +466,7 @@ export function mapTaskFromRust(t: TaskRecord): BatchTaskItem {
   const memoryGb = typeof payload.memoryGb === 'number' ? payload.memoryGb : 0
   const thumbnail =
     typeof payload.thumbnail === 'string' ? payload.thumbnail : '/images/ep-26.webp'
+  const cost = typeof t.actualCost === 'number' ? t.actualCost : 0
 
   return {
     id: t.id,
@@ -430,13 +475,15 @@ export function mapTaskFromRust(t: TaskRecord): BatchTaskItem {
     status: statusMeta.status,
     statusText: statusMeta.text,
     progress: t.progress,
-    cost: 0,
+    cost,
     thumbnail,
     stage: stageMeta.stage,
     stageLabel: t.stage || stageMeta.label,
     modelName: t.modelUsed ?? '本地默认管线',
     failureReason: t.errorMessage ?? undefined,
     memoryGb,
+    materialId: t.materialId ?? undefined,
+    isDemo: LEGACY_DEMO_TASK_IDS.has(t.id),
   }
 }
 
@@ -559,12 +606,19 @@ export function mapSettingsFromRust(
     episodeBudgetLimit: rust.episodeBudgetLimit,
     monthlyBudgetLimit: rust.monthlyBudgetLimit,
     cloudApiEnabled: rust.cloudApiEnabled,
+    cloudApiBaseUrl: rust.cloudApiBaseUrl ?? base.cloudApiBaseUrl ?? '',
+    cloudApiModel: rust.cloudApiModel ?? base.cloudApiModel ?? '',
     deviceProfile: opts?.deviceProfile ?? base.deviceProfile,
     localServiceRunning: opts?.sidecarRunning ?? base.localServiceRunning,
     localServicePort: rust.localServicePort,
     modelsRoot: rust.modelsRoot ?? base.modelsRoot,
     localModels,
+    ytQuality: formatYtQualityLabel(rust.ytQuality),
+    ytConcurrency: `${Math.max(1, rust.maxHeavyConcurrency)} 路（本地单槽约束）`,
+    ytManualFallback: rust.ytManualFallback ?? base.ytManualFallback ?? true,
+    exportResolution: formatExportResolutionLabel(rust.exportResolution),
     rightsGateEnabled: rust.rightsGateEnabled,
+    maxHeavyConcurrency: rust.maxHeavyConcurrency,
     modelCacheGb: Math.round(modelCacheGb * 10) / 10,
     exportSpeed: rust.exportSpeed ?? base.exportSpeed ?? 1.0,
     exportVertical: rust.exportVertical ?? base.exportVertical ?? false,
@@ -579,19 +633,26 @@ export function mapSettingsToRust(
   ui: AppSettings,
   baseRust: RustAppSettings
 ): RustAppSettings {
+  const parsedExportRes = parseExportResolutionValue(ui.exportResolution)
   return {
     ...baseRust,
     localServicePort: ui.localServicePort,
     cloudApiEnabled: ui.cloudApiEnabled,
+    cloudApiBaseUrl: ui.cloudApiBaseUrl?.trim() ? ui.cloudApiBaseUrl.trim() : null,
+    cloudApiModel: ui.cloudApiModel?.trim() ? ui.cloudApiModel.trim() : null,
     defaultVoicePresetId: ui.defaultVoiceId,
     defaultVoiceSpeed: parseSpeedString(ui.voiceSpeed),
     defaultPauseLevel: Math.round(ui.defaultPauseLevel),
     defaultEmotionLevel: Math.round(ui.defaultEmotionLevel),
+    ytQuality: parseYtQualityValue(ui.ytQuality),
+    ytManualFallback: ui.ytManualFallback,
+    exportResolution: parsedExportRes.resolution,
     rightsGateEnabled: ui.rightsGateEnabled,
     episodeBudgetLimit: ui.episodeBudgetLimit,
     monthlyBudgetLimit: ui.monthlyBudgetLimit,
     exportSpeed: ui.exportSpeed ?? baseRust.exportSpeed ?? 1.0,
-    exportVertical: ui.exportVertical ?? baseRust.exportVertical ?? false,
+    exportVertical:
+      ui.exportVertical !== undefined ? ui.exportVertical : parsedExportRes.vertical,
     bgmPath: ui.bgmPath ?? null,
     bgmVolume: ui.bgmVolume ?? baseRust.bgmVolume ?? 0.15,
     bgmFadeSec: ui.bgmFadeSec ?? baseRust.bgmFadeSec ?? 0,

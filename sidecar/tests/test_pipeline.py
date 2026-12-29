@@ -225,7 +225,7 @@ def test_ingest_checkpoint_identity(media, source, rights, tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize(("voice", "params", "code"), [
-    ("voice-news-anchor", {}, "VOICE_UNVERIFIED"),
+    ("voice-news-anchor", {}, "MODEL_MISSING"),
     ("zh-gentle", {}, "BAD_REQUEST"),
     ("voice-docu-male", {"pauseLevel": 1}, "BAD_REQUEST"),
     ("voice-docu-male", {"speed": True}, "BAD_REQUEST"),
@@ -276,3 +276,57 @@ def test_default_subtitle_word_anchor(media, tmp_path, opt_out):
     cue = result["cues"][0]
     assert (cue["start"], cue["end"]) == ((0, 2) if opt_out else (.5, 1))
     assert result["alignment"] == ("durationWeighted" if opt_out else "asrAnchored")
+
+
+def test_forced_subtitles_tolerate_asr_edits_and_use_known_text(media, tmp_path):
+    audio = tmp_path / "narration.wav"
+    media.ffmpeg(["-f", "lavfi", "-i", "sine=frequency=700", "-t", "8", str(audio)])
+    truth = [(1.0, 2.0), (4.5, 5.5)]
+    text = "清晨列车准时到站。工作人员开始检查。完全漏识一段。"
+
+    class Asr:
+        def transcribe(self, path, cancel_event):
+            return [{"text": line, "start": start, "end": end, "words": [
+                {"text": char, "start": start + i / len(line),
+                 "end": start + (i + 1) / len(line), "probability": .96}
+                for i, char in enumerate(line)
+            ]} for line, (start, end) in zip(("晴晨列车准石到站", "工作员开始检查"), truth)]
+
+    payload = {"text": text, "audioPath": str(audio), "confirmed": True, "alignment": "forced"}
+    baseline = align_segment(media, payload | {"checkAsr": False}, provider=Asr())
+    result = align_segment(media, payload, provider=Asr())
+
+    def boundary_error(cues):
+        return sum(abs(cue["start"] - start) + abs(cue["end"] - end)
+                   for cue, (start, end) in zip(cues, truth))
+
+    assert result["alignment"] == "forced"
+    assert "".join(cue["text"] for cue in result["cues"]) == text
+    assert boundary_error(result["cues"]) < boundary_error(baseline["cues"])
+    assert result["forcedAlignment"] == {"anchoredCueCount": 2, "fallbackCueCount": 1}
+    assert [cue["timingSource"] for cue in result["cues"]] == [
+        "forcedAsr", "forcedAsr", "durationWeighted",
+    ]
+    assert result["cues"][0]["startMs"] == 1000
+    assert result["cues"][1]["endMs"] == 5500
+    assert result["cues"][2]["confidence"] == .35
+    assert result["syncReview"]["hardThresholdExceeded"]
+
+
+def test_forced_subtitles_keep_low_probability_and_missing_asr_on_baseline(media, tmp_path):
+    audio = tmp_path / "narration.wav"
+    media.ffmpeg(["-f", "lavfi", "-i", "sine=frequency=700", "-t", "2", str(audio)])
+
+    class Asr:
+        def transcribe(self, path, cancel_event):
+            return [{"text": "画面", "start": .5, "end": 1,
+                     "words": [{"text": "画面", "start": .5, "end": 1, "probability": .1}]}]
+
+    payload = {"text": "画面。", "audioPath": str(audio), "confirmed": True, "alignment": "forced"}
+    result = align_segment(media, payload, provider=Asr())
+    missing = align_segment(media, {"text": "画面。", "audioDuration": 2,
+                                    "confirmed": True, "alignment": "forced"})
+    assert result["alignment"] == missing["alignment"] == "durationWeighted"
+    assert result["cues"][0]["startMs"] == 0
+    assert result["syncReview"]["hardThresholdExceeded"]
+    assert result["forcedAlignment"]["fallbackCueCount"] == 1

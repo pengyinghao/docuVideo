@@ -72,6 +72,10 @@ pub struct SidecarVoiceInfo {
     #[serde(default)]
     pub license_status: Option<String>,
     #[serde(default)]
+    pub source_model: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
     pub model_hint: Option<String>,
 }
 

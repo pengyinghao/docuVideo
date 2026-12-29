@@ -78,6 +78,12 @@ pub struct SidecarHealth {
     pub ollama: Option<RuntimeServiceStatus>,
     #[serde(default)]
     pub bridge: Option<RuntimeServiceStatus>,
+    #[serde(default)]
+    pub cloud_enabled: Option<bool>,
+    #[serde(default)]
+    pub cloud_configured: Option<bool>,
+    #[serde(default)]
+    pub cloud_available: Option<bool>,
     pub latency_ms: u64,
     pub payload: serde_json::Value,
     pub message: String,
@@ -825,6 +831,17 @@ impl SidecarManager {
             "Python sidecar 健康，FFmpeg 与模型就绪".to_string()
         };
 
+        let cloud_obj = payload.get("cloud").and_then(|v| v.as_object());
+        let cloud_enabled = cloud_obj
+            .and_then(|c| c.get("enabled"))
+            .and_then(|v| v.as_bool());
+        let cloud_configured = cloud_obj
+            .and_then(|c| c.get("configured"))
+            .and_then(|v| v.as_bool());
+        let cloud_available = cloud_obj
+            .and_then(|c| c.get("available"))
+            .and_then(|v| v.as_bool());
+
         Ok(SidecarHealth {
             endpoint: url,
             healthy: true,
@@ -837,6 +854,9 @@ impl SidecarManager {
             asr_ready,
             ollama: None,
             bridge: None,
+            cloud_enabled,
+            cloud_configured,
+            cloud_available,
             latency_ms,
             payload,
             message,

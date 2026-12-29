@@ -94,6 +94,168 @@ def local_request(url, payload, *, timeout, work_dir, cancel_event=None):
 
 
 def infer_with_cancel(provider, operation, payload, cancel_event):
-    if isinstance(provider, LocalHTTPProvider):
+    if isinstance(provider, (LocalHTTPProvider, RoutedProvider, CloudProvider)):
         return provider.infer(operation, payload, cancel_event=cancel_event)
     return provider.infer(operation, payload)
+
+
+class CloudProvider:
+    """OpenAI-compatible transport shared by the text and vision routes."""
+
+    def __init__(self, config, timeout=45):
+        from threading import Lock
+        from urllib.parse import urlsplit
+
+        self.enabled = config.cloud_enabled == "true"
+        self.model = config.cloud_model.strip()
+        self._key = config.cloud_api_key
+        self.timeout = timeout
+        self._lock = Lock()
+        self._reachable = None
+        self.url = ""
+        try:
+            base = config.cloud_base_url.strip().rstrip("/")
+            target = urlsplit(base)
+            target.port  # Validate explicit ports too.
+            if (target.hostname and target.scheme in ("http", "https")
+                    and target.username is None and "?" not in base and "#" not in base
+                    and self._key and self._key not in base):
+                self.url = base + "/chat/completions"
+        except ValueError:
+            pass
+
+    @property
+    def configured(self):
+        return bool(self.url and self.model and self._key not in self.model)
+
+    def health(self):
+        return {"enabled": self.enabled, "configured": self.configured,
+                "available": self.enabled and self.configured and self._reachable is not False}
+
+    def infer(self, operation, payload, *, cancel_event=None):
+        from concurrent.futures import Future, TimeoutError
+        from threading import Event, Thread
+        from time import monotonic
+
+        from ..bridge import inference_prompt, response_object, validate_result
+        from ..runner import check_cancel
+
+        check_cancel(cancel_event)
+        require(self.enabled and self.configured, "Cloud model is not configured", "MODEL_MISSING")
+        system, message, images, fields = inference_prompt(operation, payload)
+        system += " 只返回包含以下字段的 JSON 对象：" + "、".join(fields) + "。"
+        if images:
+            message["content"] = [{"type": "text", "text": message["content"]}, *(
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + image}}
+                for image in images
+            )]
+        request = {"model": self.model, "messages": [{"role": "system", "content": system}, message]}
+        require(self._lock.acquire(blocking=False), "Cloud inference is busy", "INFERENCE_UNAVAILABLE")
+        stopped = Event()
+        future = Future()
+        deadline = monotonic() + self.timeout
+
+        def run():
+            try:
+                content = self._complete(request, stopped, deadline)
+                parsed = validate_result(operation, response_object(content), self.model)
+                values = parsed["candidates"] if operation == "script" else (
+                    parsed["reason"], parsed["sceneSummary"], parsed["reasonType"])
+                require(all(self._key not in value for value in values),
+                        "Cloud response contained a credential", "INFERENCE_UNAVAILABLE")
+                future.set_result(parsed | {"inferenceSource": "cloud"})
+            except SidecarError as exc:
+                future.set_exception(exc)
+            except MemoryError:
+                future.set_exception(SidecarError("MEMORY_INSUFFICIENT", "Cloud inference memory insufficient"))
+            except Exception:
+                future.set_exception(SidecarError("INFERENCE_UNAVAILABLE", "Cloud inference failed"))
+            finally:
+                self._lock.release()
+
+        try:
+            Thread(target=run, daemon=True).start()
+        except RuntimeError:
+            self._lock.release()
+            raise SidecarError("INFERENCE_UNAVAILABLE", "Cloud inference could not start") from None
+        try:
+            while True:
+                check_cancel(cancel_event)
+                remaining = deadline - monotonic()
+                require(remaining > 0, "Cloud inference timed out", "INFERENCE_UNAVAILABLE")
+                try:
+                    result = future.result(timeout=min(remaining, 0.05))
+                except TimeoutError:
+                    continue
+                check_cancel(cancel_event)
+                self._reachable = True
+                return result
+        except SidecarError as exc:
+            if exc.code != "CANCELLED":
+                self._reachable = False
+            raise
+        finally:
+            stopped.set()
+
+    def _complete(self, request, stopped, deadline):
+        from time import monotonic
+
+        import requests
+
+        with requests.Session() as session:
+            session.trust_env = False
+            with session.post(self.url, json=request, timeout=(min(5, self.timeout), self.timeout),
+                              headers={"Authorization": "Bearer " + self._key},
+                              stream=True, allow_redirects=False) as response:
+                status = response.status_code
+                error = {
+                    401: ("INFERENCE_UNAVAILABLE", "Cloud authentication failed"),
+                    403: ("INFERENCE_UNAVAILABLE", "Cloud access denied"),
+                    404: ("MODEL_MISSING", "Cloud model or endpoint unavailable"),
+                    429: ("INFERENCE_UNAVAILABLE", "Cloud rate limit exceeded"),
+                    507: ("MEMORY_INSUFFICIENT", "Cloud inference memory insufficient"),
+                }.get(status)
+                if error:
+                    raise SidecarError(*error)
+                data = bytearray()
+                for chunk in response.iter_content(chunk_size=8192):
+                    require(not stopped.is_set() and monotonic() < deadline,
+                            "Cloud inference timed out", "INFERENCE_UNAVAILABLE")
+                    require(len(data) + len(chunk) <= 1024 * 1024,
+                            "Cloud response exceeded size limit", "INFERENCE_UNAVAILABLE")
+                    data.extend(chunk)
+                if status != 200:
+                    if status >= 500 and provider_error(data.decode(errors="replace")).code == "MEMORY_INSUFFICIENT":
+                        raise SidecarError("MEMORY_INSUFFICIENT", "Cloud inference memory insufficient")
+                    raise SidecarError("INFERENCE_UNAVAILABLE", "Cloud endpoint rejected the request")
+                return json.loads(data)["choices"][0]["message"]["content"]
+
+
+LOCAL_FAILURES = ("MODEL_MISSING", "MEMORY_INSUFFICIENT", "INFERENCE_UNAVAILABLE")
+
+
+class RoutedProvider:
+    def __init__(self, local, cloud, *, cloud_first, local_fallback):
+        self.local = local
+        self.cloud = cloud
+        self.cloud_first = cloud_first
+        self.local_fallback = local_fallback
+
+    def infer(self, operation, payload, *, cancel_event=None):
+        first, second = ((self.cloud, self.local) if self.cloud_first else (self.local, self.cloud))
+        try:
+            return first.infer(operation, payload, cancel_event=cancel_event)
+        except SidecarError as exc:
+            if exc.code not in LOCAL_FAILURES:
+                raise
+            if self.cloud_first:
+                if not self.local_fallback or not (self.local.url and self.local.model):
+                    raise
+                try:
+                    result = second.infer(operation, payload, cancel_event=cancel_event)
+                except SidecarError as local_error:
+                    if local_error.code not in LOCAL_FAILURES:
+                        raise
+                    raise exc from None
+                return result | {"inferenceSource": "local", "fallbackError": exc.as_dict()}
+        return second.infer(operation, payload, cancel_event=cancel_event)

@@ -32,6 +32,7 @@ interface CrawlTaskListProps {
   onRetry: (id: string) => void
   onSendToWorkbench: (task: CrawlTaskItem) => void
   onManualUpload: (id: string) => void
+  onImportLocal?: (categoryId?: string) => void
   onDiscard: (id: string) => void
   onRestore: (id: string) => void
   onChangeCollection: (id: string, collection: string, categoryId?: string) => void
@@ -69,6 +70,7 @@ export function CrawlTaskList({
   onRetry,
   onSendToWorkbench,
   onManualUpload,
+  onImportLocal,
   onDiscard,
   onRestore,
   onChangeCollection,
@@ -102,10 +104,18 @@ export function CrawlTaskList({
           </Badge>
         </div>
 
-        <span className="inline-flex items-center gap-1.5 rounded-full bg-[#edf9f4] px-3 py-1 text-[11px] font-medium text-[#0b6b5c]">
-          <Info className="h-3.5 w-3.5 text-[#0e9f8a]" />
-          仅获取视频画面，不抓取源站字幕/文案
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          {onImportLocal && (
+            <Button size="sm" variant="outline" onClick={() => onImportLocal()}>
+              <Upload className="h-3.5 w-3.5" />
+              导入本地视频
+            </Button>
+          )}
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-[#edf9f4] px-3 py-1 text-[11px] font-medium text-[#0b6b5c]">
+            <Info className="h-3.5 w-3.5 text-[#0e9f8a]" />
+            仅获取视频画面，不抓取源站字幕/文案
+          </span>
+        </div>
       </div>
 
       <div className="mb-3 flex flex-wrap items-center gap-1.5">

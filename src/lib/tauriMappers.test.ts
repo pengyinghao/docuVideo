@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import {
   formatAppError,
   formatBytes,
+  formatExportResolutionLabel,
   formatSpeedLabel,
+  formatYtQualityLabel,
   isModelMissingError,
   mapChaptersToSnapshotInputs,
   mapEpisodeFromRust,
@@ -19,7 +21,9 @@ import {
   materialStatusToFrontend,
   materialStatusToRust,
   parseClockDurationSec,
+  parseExportResolutionValue,
   parseSpeedString,
+  parseYtQualityValue,
   reasonTypeToFrontend,
   reasonTypeToRust,
 } from './tauriMappers.ts'
@@ -56,6 +60,13 @@ describe('tauriMappers enum conversions', () => {
     assert.equal(formatSpeedLabel(1.0), '1.0×（正常）')
     assert.equal(formatSpeedLabel(0.9), '0.9×（舒缓）')
     assert.equal(formatSpeedLabel(1.25), '1.25×（快节奏）')
+    assert.equal(parseYtQualityValue('4K 超清'), '4k')
+    assert.equal(formatYtQualityLabel('4k'), '4K 超清')
+    assert.deepEqual(parseExportResolutionValue('1080 × 1920（竖屏裁切 9:16）'), {
+      resolution: '1080x1920',
+      vertical: true,
+    })
+    assert.equal(formatExportResolutionLabel('3840x2160'), '3840 × 2160（4K 横屏）')
   })
 })
 

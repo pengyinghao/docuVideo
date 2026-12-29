@@ -41,8 +41,8 @@ import {
   TabsTrigger,
   Textarea,
 } from '@/components/ui'
-import { AVATAR_PRESETS, CREATION_WEEKLY_STATS } from '@/data/mockData'
-import type { AppInfo, BackupRecord } from '@/lib/tauriBindings'
+import { AVATAR_PRESETS } from '@/data/mockData'
+import type { AppInfo, BackupRecord, CreationStatsSummary } from '@/lib/tauriBindings'
 import { tauriApi } from '@/lib/tauriBridge'
 import { formatAppError } from '@/lib/tauriMappers'
 import { cn } from '@/lib/utils'
@@ -60,6 +60,7 @@ interface ProfilePageProps {
   activeProjectId: string
   categories: CategoryItem[]
   settings: AppSettings
+  creationStats?: CreationStatsSummary | null
   isTauri?: boolean
   appInfo?: AppInfo | null
   onUpdateProfile: (patch: Partial<UserProfile>, message?: string) => void
@@ -83,6 +84,7 @@ export function ProfilePage({
   activeProjectId,
   categories,
   settings,
+  creationStats = null,
   isTauri = false,
   appInfo,
   onUpdateProfile,
@@ -93,7 +95,17 @@ export function ProfilePage({
   onNotify,
 }: ProfilePageProps) {
   const [activeTab, setActiveTab] = React.useState('overview')
-  const [selectedDayIdx, setSelectedDayIdx] = React.useState(CREATION_WEEKLY_STATS.length - 1)
+  const weeklyStats = React.useMemo(
+    () =>
+      creationStats?.weekly ?? [
+        { date: '--', label: '无数据', tasksCount: 0, exportsCount: 0, materialsCount: 0, episodesCount: 0 },
+      ],
+    [creationStats]
+  )
+  const [selectedDayIdx, setSelectedDayIdx] = React.useState(0)
+  React.useEffect(() => {
+    setSelectedDayIdx(Math.max(0, weeklyStats.length - 1))
+  }, [weeklyStats.length])
 
   const [formNickname, setFormNickname] = React.useState(profile.nickname)
   const [formRoleTitle, setFormRoleTitle] = React.useState(profile.roleTitle)
@@ -200,8 +212,11 @@ export function ProfilePage({
     () => categories.reduce((sum, c) => sum + c.publishedCount, 0),
     [categories]
   )
-  const activeDay = CREATION_WEEKLY_STATS[selectedDayIdx] ?? CREATION_WEEKLY_STATS[0]
-  const chartMax = Math.max(...CREATION_WEEKLY_STATS.map((d) => d.episodes), 6)
+  const activeDay = weeklyStats[selectedDayIdx] ?? weeklyStats[0]
+  const dayTotal = (d: typeof activeDay) =>
+    d.tasksCount + d.exportsCount + d.materialsCount + d.episodesCount
+  const chartMax = Math.max(...weeklyStats.map(dayTotal), 4)
+  const hasAnyWeeklyActivity = weeklyStats.some((d) => dayTotal(d) > 0)
 
   const handleCopy = async (text: string, label: string) => {
     try {
@@ -305,15 +320,9 @@ export function ProfilePage({
                 <Badge variant="default" className="px-2.5 py-0.5 font-semibold">
                   macOS 本地单机版
                 </Badge>
-                <button
-                  type="button"
-                  aria-label="复制创作者 ID"
-                  onClick={() => void handleCopy(profile.uid, '创作者 ID')}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[var(--muted)] px-2.5 py-0.5 text-xs font-medium text-[var(--ink-secondary)] tabular-nums transition-colors hover:bg-[var(--secondary)] hover:text-[var(--secondary-foreground)]"
-                >
-                  <span>{profile.uid}</span>
-                  <Copy className="h-3 w-3" />
-                </button>
+                <span className="inline-flex items-center gap-1 rounded-full bg-[var(--muted)] px-2.5 py-0.5 text-xs font-medium text-[var(--ink-secondary)]">
+                  工作区：{profile.uid === 'UID-802941' ? '演示预览' : '本地 SQLite'}
+                </span>
               </div>
 
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--ink-secondary)]">
@@ -322,7 +331,9 @@ export function ProfilePage({
                   <MapPin className="h-3.5 w-3.5 text-[var(--primary)]" />
                   {profile.location}
                 </span>
-                <span className="tabular-nums">已持续创作 {profile.joinedDays} 天</span>
+                <span className="tabular-nums">
+                  {isTauri ? `本地启用第 ${profile.joinedDays} 天` : '浏览器演示模式'}
+                </span>
               </div>
 
               <p className="max-w-2xl text-sm leading-relaxed text-[var(--ink-secondary)]">
@@ -404,51 +415,68 @@ export function ProfilePage({
             <Card className="p-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h2 className="text-base font-bold text-[var(--foreground)]">近 7 日成片产出统计</h2>
+                  <h2 className="text-base font-bold text-[var(--foreground)]">近 7 日本地创作活动</h2>
                   <p className="mt-0.5 text-xs text-[var(--muted-foreground)]">
-                    基于本地项目创作记录，点击柱条查看当日详情
+                    汇总 SQLite 真实新增任务、导出、素材与集数，点击柱条查看详情
                   </p>
                 </div>
                 <Badge variant="neutral" className="tabular-nums">
-                  {activeDay.day} · {activeDay.episodes} 集
+                  {activeDay.label} · 共 {dayTotal(activeDay)} 项
                 </Badge>
               </div>
 
-              <div className="mt-5 grid h-44 grid-cols-7 items-end gap-3 px-2 pt-4">
-                {CREATION_WEEKLY_STATS.map((item, idx) => {
-                  const pct = Math.max(16, Math.round((item.episodes / chartMax) * 100))
-                  const isSelected = idx === selectedDayIdx
-                  return (
-                    <button
-                      key={item.day}
-                      type="button"
-                      onClick={() => setSelectedDayIdx(idx)}
-                      className="group flex h-full cursor-pointer flex-col items-center justify-end gap-2 outline-none"
-                    >
-                      <span
-                        className={cn(
-                          'text-xs font-semibold tabular-nums',
-                          isSelected ? 'text-[var(--primary-hover)]' : 'text-[var(--ink-subtle)]'
-                        )}
+              {!hasAnyWeeklyActivity ? (
+                <div className="mt-5 flex h-44 items-center justify-center rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface-subtle)] px-4 text-center text-xs text-[var(--muted-foreground)]">
+                  近 7 日暂无新增任务、导出或素材记录（真实数据，无演示填充）。
+                </div>
+              ) : (
+                <div className="mt-5 grid h-44 grid-cols-7 items-end gap-3 px-2 pt-4">
+                  {weeklyStats.map((item, idx) => {
+                    const count = dayTotal(item)
+                    const pct = count === 0 ? 6 : Math.max(16, Math.round((count / chartMax) * 100))
+                    const isSelected = idx === selectedDayIdx
+                    return (
+                      <button
+                        key={item.date + idx}
+                        type="button"
+                        onClick={() => setSelectedDayIdx(idx)}
+                        className="group flex h-full cursor-pointer flex-col items-center justify-end gap-2 outline-none"
                       >
-                        {item.episodes}集
-                      </span>
-                      <div className="flex w-full max-w-[46px] flex-1 items-end">
-                        <div
-                          style={{ height: `${pct}%` }}
+                        <span
                           className={cn(
-                            'w-full rounded-t-xl transition-[background-color,transform] duration-200',
-                            isSelected
-                              ? 'bg-gradient-to-t from-[#0e9f8a] to-[#26c7ab]'
-                              : 'bg-[#d8efe6] group-hover:bg-[#a9dfce]'
+                            'text-xs font-semibold tabular-nums',
+                            isSelected ? 'text-[var(--primary-hover)]' : 'text-[var(--ink-subtle)]'
                           )}
-                        />
-                      </div>
-                      <span className="text-xs text-[var(--ink-subtle)] tabular-nums">{item.day}</span>
-                    </button>
-                  )
-                })}
-              </div>
+                        >
+                          {count}
+                        </span>
+                        <div className="flex w-full max-w-[46px] flex-1 items-end">
+                          <div
+                            style={{ height: `${pct}%` }}
+                            className={cn(
+                              'w-full rounded-t-xl transition-[background-color,transform] duration-200',
+                              isSelected
+                                ? 'bg-gradient-to-t from-[#0e9f8a] to-[#26c7ab]'
+                                : count > 0
+                                  ? 'bg-[#d8efe6] group-hover:bg-[#a9dfce]'
+                                  : 'bg-[#eef4f1]'
+                            )}
+                          />
+                        </div>
+                        <span className="text-[11px] text-[var(--ink-subtle)] tabular-nums">{item.label}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+              {activeDay && (
+                <div className="mt-3 flex flex-wrap gap-3 border-t border-[var(--surface-divider)] pt-3 text-[11px] text-[var(--ink-secondary)] tabular-nums">
+                  <span>任务：{activeDay.tasksCount}</span>
+                  <span>导出：{activeDay.exportsCount}</span>
+                  <span>素材：{activeDay.materialsCount}</span>
+                  <span>集数：{activeDay.episodesCount}</span>
+                </div>
+              )}
             </Card>
           </div>
 

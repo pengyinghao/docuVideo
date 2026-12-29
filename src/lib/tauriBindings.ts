@@ -129,7 +129,10 @@ export interface Category {
   styleVersion: string
   episodeCount: number
   publishedCount: number
+  exportedCount?: number
+  materialCount?: number
   latestEpisode: string
+  latestUpdatedAt?: string
   createdAt: string
   updatedAt: string
 }
@@ -427,6 +430,8 @@ export interface RustAppSettings {
   localServicePort: number
   models: LocalModelConfig[]
   cloudApiEnabled: boolean
+  cloudApiBaseUrl?: string | null
+  cloudApiModel?: string | null
   defaultVoicePresetId: string
   defaultVoiceSpeed: number
   defaultPauseLevel: number
@@ -439,6 +444,9 @@ export interface RustAppSettings {
   sidecarBinaryPath: string | null
   ffmpegBinaryPath: string | null
   maxHeavyConcurrency: number
+  ytQuality?: string
+  ytManualFallback?: boolean
+  exportResolution?: string
   rightsGateEnabled: boolean
   episodeBudgetLimit: number
   monthlyBudgetLimit: number
@@ -492,6 +500,93 @@ export interface BudgetState {
   monthlyBudgetLimit: number
   cloudApiEnabled: boolean
   activeReservedTaskCount: number
+}
+
+export interface BudgetSummary {
+  month: string
+  currency: string
+  currencyNote: string
+  episodeBudgetLimit: number
+  monthlyBudgetLimit: number
+  monthlyUsed: number
+  monthlyReserved: number
+  monthlyRemaining: number
+  activeReservedTaskCount: number
+  settledTaskCount: number
+  cloudApiEnabled: boolean
+}
+
+export interface VoicePreviewResult {
+  voiceId: string
+  audioPath: string
+  cached: boolean
+  params: Record<string, unknown>
+  durationSec: number | null
+  modelVersion: string | null
+}
+
+export interface CloudApiTestResult {
+  ok: boolean
+  endpoint: string
+  statusCode: number | null
+  latencyMs: number
+  modelCount: number | null
+  message: string
+  checkedAt: string
+}
+
+export interface SaveCloudApiConfigResult {
+  settings: RustAppSettings
+  sidecarRestarted: boolean
+  cloudEnvActive: boolean
+  message: string
+}
+
+export interface StorageSummary {
+  modelsRoot: string
+  modelsBytes: number
+  installedModelCount: number
+  tempCacheBytes: number
+  tempCachePaths: string[]
+  totalBytes: number
+  diskFreeBytes: number
+}
+
+export interface ClearTempCacheResult {
+  freedBytes: number
+  removedEntries: number
+  storage: StorageSummary
+}
+
+export type ExternalAgentId = 'codex' | 'agy'
+export type ExternalAgentLoginStatus = 'logged_in' | 'logged_out' | 'unknown'
+
+export interface ExternalAgentInfo {
+  id: ExternalAgentId | string
+  enabled: boolean
+  executablePath: string | null
+  homeDir: string | null
+  model: string | null
+  extraArgs: string[]
+  detectedVersion: string | null
+  loginStatus: ExternalAgentLoginStatus | string
+  loginIdentity: string | null
+  lastCheckedAt: string | null
+  lastMessage: string | null
+  updatedAt: string
+  defaultExecutablePath: string | null
+  defaultHomeDir: string | null
+  effectiveExecutablePath: string | null
+  executableFound: boolean
+  suggestedLoginCommand: string
+}
+
+export interface ExternalAgentPatch {
+  enabled?: boolean
+  executablePath?: string
+  homeDir?: string
+  model?: string
+  extraArgs?: string[]
 }
 
 export interface QueueState {
@@ -713,6 +808,9 @@ export interface SidecarHealth {
   asrReady?: boolean | null
   ollama?: RuntimeServiceStatus | null
   bridge?: RuntimeServiceStatus | null
+  cloudEnabled?: boolean | null
+  cloudConfigured?: boolean | null
+  cloudAvailable?: boolean | null
   latencyMs: number
   payload: Record<string, unknown>
   message: string
@@ -853,6 +951,87 @@ export interface SidecarLogEvent {
   timestamp: string
 }
 
+export interface CreatorProfile {
+  id: string
+  nickname: string
+  roleTitle: string
+  bio: string
+  avatar: string
+  location: string
+  defaultLandingPage: string
+  timezone: string
+  joinedDays: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface UpdateCreatorProfileInput {
+  nickname?: string
+  roleTitle?: string
+  bio?: string
+  avatar?: string
+  location?: string
+  defaultLandingPage?: string
+  timezone?: string
+}
+
+export interface DailyCreationStat {
+  date: string
+  label: string
+  tasksCount: number
+  exportsCount: number
+  materialsCount: number
+  episodesCount: number
+}
+
+export interface CreationStatsSummary {
+  totalProjects: number
+  totalCategories: number
+  totalEpisodes: number
+  totalExported: number
+  totalPublished: number
+  totalMaterials: number
+  totalTasks: number
+  weekly: DailyCreationStat[]
+}
+
+export interface ScriptCandidateItem {
+  text: string
+  deAiHits: Array<Record<string, unknown>>
+  needsReview: boolean
+  timing?: Record<string, unknown> | null
+}
+
+export interface ScriptCandidatesResult {
+  segmentId: string
+  scriptId: string | null
+  candidates: ScriptCandidateItem[]
+  stub: boolean
+  modelVersion: string
+  inferenceSource?: string | null
+  routedFrom?: string | null
+  fallbackError?: Record<string, unknown> | null
+}
+
+export interface ExportQualityReport {
+  materialId: string
+  scriptCount: number
+  originalityScore: number | null
+  originalityChecked: boolean
+  deAiHitCount: number
+  naturalnessScore: number | null
+  naturalnessStatus: string | null
+  naturalnessCheckedCount: number
+  naturalnessTotalSegments: number
+  subtitleSyncMaxErrorMs: number | null
+  subtitleSyncCrossSegment: boolean | null
+  subtitleSyncOverlap: boolean | null
+  subtitleSyncChecked: boolean
+  subtitleAnchoredCount: number | null
+  subtitleFallbackCount: number | null
+  notes: string[]
+}
+
 export interface TauriCommands {
   get_app_info: { args: Record<string, never>; result: AppInfo }
   detect_device: { args: Record<string, never>; result: DeviceInfo }
@@ -871,6 +1050,18 @@ export interface TauriCommands {
   queue_episodes: { args: { input: QueueEpisodesInput }; result: TaskRecord[] }
   list_materials: { args: { projectId?: string; status?: MaterialStatus }; result: Material[] }
   add_material_to_pool: { args: { input: AddMaterialInput }; result: Material }
+  import_local_material: {
+    args: {
+      projectId: string
+      filePath: string
+      materialId?: string
+      categoryId?: string
+      title?: string
+      rightsStatus?: RightsStatus
+      evidenceRef?: string
+    }
+    result: Material
+  }
   update_material_status: { args: { input: UpdateMaterialStatusInput }; result: Material }
   update_material_metadata: { args: { input: UpdateMaterialMetadataInput }; result: Material }
   retry_crawl: { args: { materialId: string }; result: RetryCrawlResult }
@@ -880,10 +1071,13 @@ export interface TauriCommands {
   }
   parse_youtube_url: { args: { url: string }; result: YoutubeCandidate }
   pick_files: {
-    args: { kind: 'video' | 'audio' | 'image'; multiple?: boolean }
+    args: { kind: 'video' | 'audio' | 'image' | 'executable' | 'directory'; multiple?: boolean }
     result: string[]
   }
-  pick_file: { args: { kind: 'video' | 'audio' | 'image' }; result: string | null }
+  pick_file: {
+    args: { kind: 'video' | 'audio' | 'image' | 'executable' | 'directory' }
+    result: string | null
+  }
   run_style_training: {
     args: {
       projectId: string
@@ -927,7 +1121,16 @@ export interface TauriCommands {
     args: { scriptId: string; instruction?: string }
     result: ScriptLine
   }
+  generate_script_candidates: {
+    args: { segmentId: string; instruction?: string; draft?: string }
+    result: ScriptCandidatesResult
+  }
   list_voice_presets: { args: Record<string, never>; result: VoicePreset[] }
+  sync_voice_presets: { args: Record<string, never>; result: VoicePreset[] }
+  preview_voice: {
+    args: { voiceId: string; text?: string }
+    result: VoicePreviewResult
+  }
   get_settings: { args: Record<string, never>; result: RustAppSettings }
   update_settings: { args: { settings: RustAppSettings }; result: RustAppSettings }
   list_tasks: { args: { projectId?: string; status?: TaskStatus }; result: TaskRecord[] }
@@ -938,6 +1141,19 @@ export interface TauriCommands {
   dispatch_next_task: { args: Record<string, never>; result: TaskRecord | null }
   get_queue_state: { args: Record<string, never>; result: QueueState }
   get_budget_state: { args: { projectId: string }; result: BudgetState }
+  get_budget_summary: { args: Record<string, never>; result: BudgetSummary }
+  get_creator_profile: { args: Record<string, never>; result: CreatorProfile }
+  update_creator_profile: { args: { input: UpdateCreatorProfileInput }; result: CreatorProfile }
+  get_creation_stats: { args: { projectId?: string }; result: CreationStatsSummary }
+  get_export_quality_report: { args: { materialId: string }; result: ExportQualityReport }
+  save_cloud_api_config: {
+    args: { baseUrl?: string; model?: string; enabled: boolean }
+    result: SaveCloudApiConfigResult
+  }
+  test_cloud_api_connection: {
+    args: { baseUrl?: string; model?: string }
+    result: CloudApiTestResult
+  }
   create_backup: { args: { note?: string; destDir?: string }; result: BackupRecord }
   list_backups: { args: Record<string, never>; result: BackupRecord[] }
   restore_backup: { args: { backupId: string }; result: RestoreBackupResult }
@@ -983,6 +1199,9 @@ export interface TauriCommands {
       text: string
       voiceId?: string
       regenerate?: boolean
+      speed?: number
+      pitch?: number
+      pauseMs?: number
     }
     result: TaskRecord
   }
@@ -1005,4 +1224,12 @@ export interface TauriCommands {
   delete_model: { args: { modelId: string }; result: ModelActionResult }
   verify_model: { args: { modelId: string }; result: ModelActionResult }
   open_models_dir: { args: Record<string, never>; result: string }
+  get_storage_summary: { args: Record<string, never>; result: StorageSummary }
+  clear_temp_cache: { args: Record<string, never>; result: ClearTempCacheResult }
+  list_external_agents: { args: Record<string, never>; result: ExternalAgentInfo[] }
+  update_external_agent_config: {
+    args: { agentId: string; patch: ExternalAgentPatch }
+    result: ExternalAgentInfo
+  }
+  check_external_agent: { args: { agentId: string }; result: ExternalAgentInfo }
 }

@@ -62,17 +62,23 @@ export function CategoryCard({ category, onEnter, onEdit, onDelete }: CategoryCa
         <h2 className="text-[20px] font-bold tracking-tight text-[var(--foreground)]">{category.name}</h2>
         <p className="mt-1 line-clamp-1 text-xs text-[var(--ink-subtle)]">{category.subtitle}</p>
 
-        <div className="mt-5 grid grid-cols-2 gap-3 border-t border-[#edf5f1] pt-4">
+        <div className="mt-5 grid grid-cols-3 gap-2 border-t border-[#edf5f1] pt-4">
           <div>
-            <div className="text-xs text-[var(--ink-subtle)]">最新集</div>
-            <div className="mt-1 text-[16px] font-bold text-[var(--foreground)] tabular-nums">
-              {category.latestEpisode}
+            <div className="text-[11px] text-[var(--ink-subtle)]">素材</div>
+            <div className="mt-1 text-[15px] font-bold text-[var(--foreground)] tabular-nums">
+              {category.materialCount ?? 0}
             </div>
           </div>
           <div>
-            <div className="text-xs text-[var(--ink-subtle)]">风格档案</div>
-            <div className="mt-1 text-[16px] font-bold text-[var(--foreground)] tabular-nums">
-              {category.styleVersion}
+            <div className="text-[11px] text-[var(--ink-subtle)]">已导出</div>
+            <div className="mt-1 text-[15px] font-bold text-[var(--primary)] tabular-nums">
+              {category.exportedCount ?? category.publishedCount}
+            </div>
+          </div>
+          <div>
+            <div className="text-[11px] text-[var(--ink-subtle)]">最新 / 风格</div>
+            <div className="mt-1 truncate text-[13px] font-bold text-[var(--foreground)] tabular-nums" title={`${category.latestEpisode} · ${category.styleVersion}`}>
+              {category.latestEpisode}
             </div>
           </div>
         </div>

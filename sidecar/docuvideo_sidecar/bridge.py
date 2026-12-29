@@ -57,6 +57,41 @@ def validate_result(operation, result, model):
     return {key: result[key] for key in fields} | {"modelVersion": model}
 
 
+def inference_prompt(operation, payload):
+    require(operation in ("segment", "script") and isinstance(payload, dict),
+            "Invalid inference request")
+    if operation == "segment":
+        frames = payload.get("frames")
+        require(isinstance(frames, list) and 1 <= len(frames) <= 8, "Expected 1–8 sampled frames")
+        images, times = [], []
+        for frame in frames:
+            require(isinstance(frame, dict) and type(frame.get("time")) in (float, int),
+                    "Invalid frame timestamp")
+            encoded = frame.get("jpegBase64")
+            require(isinstance(encoded, str) and len(encoded) <= 700000, "Invalid JPEG size")
+            try:
+                jpeg = base64.b64decode(encoded, validate=True)
+            except binascii.Error as exc:
+                raise SidecarError("BAD_REQUEST", "Invalid JPEG encoding") from exc
+            require(jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9"), "Expected JPEG frame")
+            images.append(encoded)
+            times.append(frame["time"])
+        system = ("按顺序观察时间戳对应的图片。用简体中文简述可见画面并判断是否冗余。"
+                  "reasonType 只能选 keep、filler、repeat、no_info、slow。"
+                  "缺少对照画面时不要猜测跨镜头重复。confidence 在 0 和 1 之间。原因与简述各写一句。")
+        user = {"frameTimes": times, "srcIn": payload.get("srcIn"), "srcOut": payload.get("srcOut")}
+        fields = VISION
+    else:
+        images = []
+        system = ("根据画面简述与用户备注，润色草稿或生成一到三个原创普通话口播候选。"
+                  "遵守 budgetChars 字数限制，不添加无法确认的事实。返回 candidates 字符串数组。")
+        user = {key: payload[key] for key in ("sceneSummary", "authorizedNotes", "draft", "budgetChars")
+                if key in payload}
+        fields = SCRIPT
+    message = {"role": "user", "content": json.dumps(user, ensure_ascii=False)}
+    return system, message, images, fields
+
+
 class OllamaBridge:
     def __init__(self):
         self.base = os.environ.get("DOCUVIDEO_OLLAMA_URL", "http://127.0.0.1:11435").rstrip("/")
@@ -92,37 +127,8 @@ class OllamaBridge:
                            else ollama_manifest(self.models_root, tag).is_file()))
 
     def infer(self, operation, model, payload, cancel):
-        require(operation in ("segment", "script") and isinstance(model, str) and model
-                and isinstance(payload, dict), "Invalid inference request")
-        if operation == "segment":
-            frames = payload.get("frames")
-            require(isinstance(frames, list) and 1 <= len(frames) <= 8, "Expected 1–8 sampled frames")
-            images, times = [], []
-            for frame in frames:
-                require(isinstance(frame, dict) and type(frame.get("time")) in (float, int),
-                        "Invalid frame timestamp")
-                encoded = frame.get("jpegBase64")
-                require(isinstance(encoded, str) and len(encoded) <= 700000, "Invalid JPEG size")
-                try:
-                    jpeg = base64.b64decode(encoded, validate=True)
-                except binascii.Error as exc:
-                    raise SidecarError("BAD_REQUEST", "Invalid JPEG encoding") from exc
-                require(jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9"), "Expected JPEG frame")
-                images.append(encoded)
-                times.append(frame["time"])
-            system = ("按顺序观察时间戳对应的图片。用简体中文简述可见画面并判断是否冗余。"
-                      "reasonType 只能选 keep、filler、repeat、no_info、slow。"
-                      "缺少对照画面时不要猜测跨镜头重复。confidence 在 0 和 1 之间。原因与简述各写一句。")
-            user = {"frameTimes": times, "srcIn": payload.get("srcIn"), "srcOut": payload.get("srcOut")}
-            fields = VISION
-        else:
-            images = []
-            system = ("根据画面简述与用户备注，润色草稿或生成一到三个原创普通话口播候选。"
-                      "遵守 budgetChars 字数限制，不添加无法确认的事实。返回 candidates 字符串数组。")
-            user = {key: payload[key] for key in ("sceneSummary", "authorizedNotes", "draft", "budgetChars")
-                    if key in payload}
-            fields = SCRIPT
-        message = {"role": "user", "content": json.dumps(user, ensure_ascii=False)}
+        require(isinstance(model, str) and model, "Invalid inference model")
+        system, message, images, fields = inference_prompt(operation, payload)
         if images:
             message["images"] = images
         schema = {"type": "object", "properties": fields, "required": list(fields)}

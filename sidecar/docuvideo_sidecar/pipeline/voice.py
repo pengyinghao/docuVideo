@@ -241,6 +241,7 @@ def synthesize(media, segment, voice_id, params, out_path, provider, *, fallback
         staged = Path(work) / path.name
         check_cancel(cancel_event)
         def generate(preset, selected_provider):
+            require(selected_provider is not None, "Voice provider is not configured", "MODEL_MISSING")
             if isinstance(selected_provider, (PiperProvider, KokoroProvider)):
                 selected_provider.synthesize(segment["text"], preset, params, staged,
                                              cancel_event=cancel_event)

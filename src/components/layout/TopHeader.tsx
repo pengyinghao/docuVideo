@@ -20,7 +20,7 @@ import {
 import { cn } from '@/lib/utils'
 import { ProjectSwitcher } from './ProjectSwitcher'
 import { NotificationsPopover } from './NotificationsPopover'
-import type { CategoryItem, PageId, ProjectAccount, UserProfile } from '@/types/app'
+import type { BatchTaskItem, CategoryItem, PageId, ProjectAccount, UserProfile } from '@/types/app'
 
 interface TopHeaderProps {
   activePage: PageId
@@ -35,6 +35,8 @@ interface TopHeaderProps {
   userProfile: UserProfile
   budgetUsed: number
   budgetLimit: number
+  tasks?: BatchTaskItem[]
+  isTauri?: boolean
 }
 
 export function TopHeader({
@@ -50,6 +52,8 @@ export function TopHeader({
   userProfile,
   budgetUsed,
   budgetLimit,
+  tasks = [],
+  isTauri = false,
 }: TopHeaderProps) {
   const budgetPct = Math.min(100, Math.round((budgetUsed / Math.max(budgetLimit, 0.01)) * 100))
 
@@ -145,7 +149,7 @@ export function TopHeader({
           </span>
         </div>
 
-        <NotificationsPopover onNavigate={onNavigate} />
+        <NotificationsPopover onNavigate={onNavigate} tasks={tasks} isTauri={isTauri} />
 
         <DropdownMenu>
           <DropdownMenuTrigger

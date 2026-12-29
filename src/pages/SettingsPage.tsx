@@ -1,4 +1,5 @@
 import { LocalModelCard } from '@/components/features/settings/LocalModelCard'
+import { ExternalAgentsSection } from '@/components/features/settings/ExternalAgentsCard'
 import {
   ApiBudgetCard,
   VoiceSettingsCard,
@@ -36,6 +37,7 @@ interface SettingsPageProps {
   sidecarHealth?: SidecarHealth | null
   sidecarLogs?: SidecarLogEvent[]
   onUpdateSettings: (patch: Partial<AppSettings>) => void
+  onVoicePresetsLoaded?: (voices: VoicePresetItem[]) => void
   onRefreshModels?: () => void
   onDownloadModel?: (modelId: string) => void
   onDownloadAllMissing?: () => void
@@ -70,6 +72,7 @@ export function SettingsPage({
   sidecarHealth,
   sidecarLogs,
   onUpdateSettings,
+  onVoicePresetsLoaded,
   onRefreshModels,
   onDownloadModel,
   onDownloadAllMissing,
@@ -94,7 +97,7 @@ export function SettingsPage({
     <div className="mx-auto max-w-[1440px] space-y-5">
       <div className="flex flex-wrap items-baseline gap-3">
         <h1 className="text-[30px] font-bold tracking-tight text-[#173342]">设置</h1>
-        <p className="text-sm text-[#5a7280]">管理本机统一模型目录、开源模型下载、预设声线与导出偏好</p>
+        <p className="text-sm text-[#5a7280]">管理本机统一模型目录、开源模型、声线试听、云端回退与外部智能体（Codex / AGY）</p>
       </div>
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
@@ -131,11 +134,15 @@ export function SettingsPage({
         <VoiceSettingsCard
           settings={settings}
           voicePresets={voicePresets}
+          isTauri={isTauri}
           onUpdate={onUpdateSettings}
+          onVoicePresetsLoaded={onVoicePresetsLoaded}
+          onNotify={onNotify}
         />
         <ApiBudgetCard
           settings={settings}
           isTauri={isTauri}
+          sidecarHealth={sidecarHealth}
           onUpdate={onUpdateSettings}
           onNotify={onNotify}
         />
@@ -149,8 +156,11 @@ export function SettingsPage({
           onOpenModelsDir={onOpenModelsDir}
           modelsRoot={modelsDirInfo?.modelsRoot}
           installedModelCount={installedCount}
+          storageRefreshKey={installedCount}
           isTauri={isTauri}
+          onNotify={onNotify}
         />
+        <ExternalAgentsSection isTauri={isTauri} onNotify={onNotify} />
       </div>
     </div>
   )

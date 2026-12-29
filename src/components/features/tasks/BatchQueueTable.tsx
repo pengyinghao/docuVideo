@@ -179,7 +179,14 @@ export function BatchQueueTable({
                         className="h-11 w-16 shrink-0 rounded-xl object-cover ring-1 ring-[#ddebe4]"
                       />
                       <div className="min-w-0">
-                        <div className="text-sm font-bold text-[#173342]">{task.episodeLabel}</div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-sm font-bold text-[#173342]">{task.episodeLabel}</span>
+              {task.isDemo && (
+                <Badge variant="warning" className="px-1.5 py-0 text-[9px]">
+                  示例
+                </Badge>
+              )}
+            </div>
                         <div className="text-xs text-[var(--ink-subtle)]">{task.projectLabel}</div>
                         {task.failureReason && (
                           <div className="mt-1 max-w-[240px] break-words text-[11px] leading-snug text-[#b33838]">
@@ -265,6 +272,13 @@ export function BatchQueueTable({
                 </tr>
               )
             })}
+            {filtered.length === 0 && (
+              <tr>
+                <td colSpan={6} className="py-12 text-center text-sm text-[#7a929e]">
+                  当前暂无真实队列任务，在素材中心抓取、工作台分析/配音或导出页发起任务后会在此显示。
+                </td>
+              </tr>
+            )}
           </tbody>
         </table>
       </div>

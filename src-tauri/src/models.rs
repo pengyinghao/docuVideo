@@ -383,7 +383,13 @@ pub struct Category {
     pub style_version: String,
     pub episode_count: i64,
     pub published_count: i64,
+    #[serde(default)]
+    pub exported_count: i64,
+    #[serde(default)]
+    pub material_count: i64,
     pub latest_episode: String,
+    #[serde(default)]
+    pub latest_updated_at: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -886,6 +892,33 @@ pub struct BudgetState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BudgetSummary {
+    pub month: String,
+    pub currency: String,
+    pub currency_note: String,
+    pub episode_budget_limit: f64,
+    pub monthly_budget_limit: f64,
+    pub monthly_used: f64,
+    pub monthly_reserved: f64,
+    pub monthly_remaining: f64,
+    pub active_reserved_task_count: usize,
+    pub settled_task_count: usize,
+    pub cloud_api_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoicePreviewResult {
+    pub voice_id: String,
+    pub audio_path: String,
+    pub cached: bool,
+    pub params: serde_json::Value,
+    pub duration_sec: Option<f64>,
+    pub model_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct QueueState {
     pub max_concurrency: usize,
     pub queue_limit: usize,
@@ -1069,6 +1102,18 @@ pub struct LocalModelConfig {
     pub purpose: String,
 }
 
+fn default_yt_quality() -> String {
+    "1080p".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_export_resolution() -> String {
+    "1920x1080".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -1076,6 +1121,10 @@ pub struct AppSettings {
     pub local_service_port: u16,
     pub models: Vec<LocalModelConfig>,
     pub cloud_api_enabled: bool,
+    #[serde(default)]
+    pub cloud_api_base_url: Option<String>,
+    #[serde(default)]
+    pub cloud_api_model: Option<String>,
     pub default_voice_preset_id: String,
     pub default_voice_speed: f64,
     pub default_pause_level: i32,
@@ -1091,6 +1140,12 @@ pub struct AppSettings {
     pub sidecar_binary_path: Option<String>,
     pub ffmpeg_binary_path: Option<String>,
     pub max_heavy_concurrency: usize,
+    #[serde(default = "default_yt_quality")]
+    pub yt_quality: String,
+    #[serde(default = "default_true")]
+    pub yt_manual_fallback: bool,
+    #[serde(default = "default_export_resolution")]
+    pub export_resolution: String,
     pub rights_gate_enabled: bool,
     pub episode_budget_limit: f64,
     pub monthly_budget_limit: f64,
@@ -1160,6 +1215,8 @@ impl Default for AppSettings {
                 },
             ],
             cloud_api_enabled: false,
+            cloud_api_base_url: None,
+            cloud_api_model: None,
             default_voice_preset_id: "voice-docu-male".to_string(),
             default_voice_speed: 1.0,
             default_pause_level: 55,
@@ -1172,6 +1229,9 @@ impl Default for AppSettings {
             sidecar_binary_path: None,
             ffmpeg_binary_path: None,
             max_heavy_concurrency: 1,
+            yt_quality: "1080p".to_string(),
+            yt_manual_fallback: true,
+            export_resolution: "1920x1080".to_string(),
             rights_gate_enabled: true,
             episode_budget_limit: 1.5,
             monthly_budget_limit: 50.0,
@@ -1214,4 +1274,117 @@ pub struct DeviceInfo {
     pub total_memory_gb: f64,
     pub recommended_concurrency: usize,
     pub configured_ffmpeg_path: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Local Creator Profile & Aggregated Creation Stats (v9)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatorProfile {
+    pub id: String,
+    pub nickname: String,
+    pub role_title: String,
+    pub bio: String,
+    pub avatar: String,
+    pub location: String,
+    pub default_landing_page: String,
+    pub timezone: String,
+    pub joined_days: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCreatorProfileInput {
+    pub nickname: Option<String>,
+    pub role_title: Option<String>,
+    pub bio: Option<String>,
+    pub avatar: Option<String>,
+    pub location: Option<String>,
+    pub default_landing_page: Option<String>,
+    pub timezone: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyCreationStat {
+    pub date: String,
+    pub label: String,
+    pub tasks_count: i64,
+    pub exports_count: i64,
+    pub materials_count: i64,
+    pub episodes_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreationStatsSummary {
+    pub total_projects: i64,
+    pub total_categories: i64,
+    pub total_episodes: i64,
+    pub total_exported: i64,
+    pub total_published: i64,
+    pub total_materials: i64,
+    pub total_tasks: i64,
+    pub weekly: Vec<DailyCreationStat>,
+}
+
+// ---------------------------------------------------------------------------
+// Script Candidate Preview (AI 辅助润色 / 文案候选)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptCandidateItem {
+    pub text: String,
+    #[serde(default)]
+    pub de_ai_hits: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub needs_review: bool,
+    #[serde(default)]
+    pub timing: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptCandidatesResult {
+    pub segment_id: String,
+    pub script_id: Option<String>,
+    pub candidates: Vec<ScriptCandidateItem>,
+    pub stub: bool,
+    pub model_version: String,
+    #[serde(default)]
+    pub inference_source: Option<String>,
+    #[serde(default)]
+    pub routed_from: Option<String>,
+    #[serde(default)]
+    pub fallback_error: Option<serde_json::Value>,
+}
+
+// ---------------------------------------------------------------------------
+// Real Export Quality Check Report
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportQualityReport {
+    pub material_id: String,
+    pub script_count: i64,
+    pub originality_score: Option<f64>,
+    pub originality_checked: bool,
+    pub de_ai_hit_count: i64,
+    pub naturalness_score: Option<f64>,
+    pub naturalness_status: Option<String>,
+    pub naturalness_checked_count: i64,
+    pub naturalness_total_segments: i64,
+    pub subtitle_sync_max_error_ms: Option<f64>,
+    pub subtitle_sync_cross_segment: Option<bool>,
+    pub subtitle_sync_overlap: Option<bool>,
+    pub subtitle_sync_checked: bool,
+    pub subtitle_anchored_count: Option<i64>,
+    pub subtitle_fallback_count: Option<i64>,
+    pub notes: Vec<String>,
 }

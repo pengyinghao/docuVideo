@@ -92,7 +92,13 @@ interface QualityChecklistCardProps {
   keptTotalSec: number
   deletedCount: number
   deAiHitCount: number
-  originalityAvg: number
+  originalityAvg: number | null
+  naturalnessScore?: number | null
+  naturalnessStatus?: string | null
+  subtitleSyncMaxErrorMs?: number | null
+  subtitleSyncChecked?: boolean
+  subtitleAnchoredCount?: number | null
+  subtitleFallbackCount?: number | null
   exportSpeed?: number
   exportVertical?: boolean
   bgmEnabled?: boolean
@@ -105,6 +111,12 @@ export function QualityChecklistCard({
   deletedCount,
   deAiHitCount,
   originalityAvg,
+  naturalnessScore = null,
+  naturalnessStatus = null,
+  subtitleSyncMaxErrorMs = null,
+  subtitleSyncChecked = false,
+  subtitleAnchoredCount = null,
+  subtitleFallbackCount = null,
   exportSpeed = 1,
   exportVertical = false,
   bgmEnabled = false,
@@ -119,12 +131,15 @@ export function QualityChecklistCard({
   const rows: Array<{
     label: string
     detail: string
-    status: 'pass' | 'warn'
+    status: 'pass' | 'warn' | 'pending'
   }> = [
     {
       label: '文案原创性',
-      detail: `均值 ${originalityAvg}%（纯画面原创撰写）`,
-      status: originalityAvg >= 85 ? 'pass' : 'warn',
+      detail:
+        originalityAvg === null
+          ? '未检测到已保存文案，待撰写/生成'
+          : `均值 ${originalityAvg}%（纯画面原创撰写）`,
+      status: originalityAvg === null ? 'pending' : originalityAvg >= 85 ? 'pass' : 'warn',
     },
     {
       label: '去 AI 味检测',
@@ -133,13 +148,33 @@ export function QualityChecklistCard({
     },
     {
       label: '配音自然度',
-      detail: '92 分 · 通过（开源真人预设声线）',
-      status: 'pass',
+      detail:
+        naturalnessScore === null
+          ? '未检测（请在工作台完成配音合成后自动写入）'
+          : `${naturalnessScore.toFixed(1)} 分 · ${naturalnessStatus === 'needsWork' ? '需优化' : '建议试听复核'}`,
+      status:
+        naturalnessScore === null
+          ? 'pending'
+          : naturalnessScore >= 70
+            ? 'pass'
+            : 'warn',
     },
     {
       label: '字幕同步误差',
-      detail: '最大误差 ≤ 0.3s（ASR 对齐通过）',
-      status: 'pass',
+      detail:
+        !subtitleSyncChecked || subtitleSyncMaxErrorMs === null
+          ? '待检测（尚未执行 ASR 强制对齐）'
+          : `最大误差 ${Math.round(subtitleSyncMaxErrorMs)}ms${
+              subtitleAnchoredCount !== null
+                ? `（锚定 ${subtitleAnchoredCount} / 回退 ${subtitleFallbackCount ?? 0}）`
+                : ''
+            }`,
+      status:
+        !subtitleSyncChecked || subtitleSyncMaxErrorMs === null
+          ? 'pending'
+          : subtitleSyncMaxErrorMs <= 300
+            ? 'pass'
+            : 'warn',
     },
     {
       label: '输出规格与配乐',
@@ -183,10 +218,16 @@ export function QualityChecklistCard({
               </span>
             </span>
             <Badge
-              variant={row.status === 'pass' ? 'default' : 'warning'}
+              variant={
+                row.status === 'pass'
+                  ? 'default'
+                  : row.status === 'pending'
+                    ? 'neutral'
+                    : 'warning'
+              }
               className="shrink-0 px-2 py-0 text-[10px]"
             >
-              {row.status === 'pass' ? '通过' : '待优化'}
+              {row.status === 'pass' ? '通过' : row.status === 'pending' ? '未检测' : '待优化'}
             </Badge>
           </li>
         ))}

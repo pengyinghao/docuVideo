@@ -150,20 +150,38 @@ impl Repository {
 
     pub fn list_categories(&self, project_id: Option<&str>) -> AppResult<Vec<Category>> {
         let conn = self.db.lock()?;
+        let base_sql = "SELECT
+                c.id,
+                c.project_id,
+                c.name,
+                c.subtitle,
+                c.cover,
+                c.style_version,
+                COALESCE((SELECT COUNT(*) FROM episodes e WHERE e.category_id = c.id), 0) AS episode_count,
+                COALESCE((SELECT COUNT(*) FROM episodes e WHERE e.category_id = c.id AND e.status = 'published'), 0) AS published_count,
+                COALESCE((SELECT COUNT(*) FROM episodes e WHERE e.category_id = c.id AND e.status IN ('exported', 'published')), 0) AS exported_count,
+                COALESCE((SELECT COUNT(*) FROM materials m WHERE m.category_id = c.id AND m.status != 'discarded'), 0) AS material_count,
+                COALESCE(
+                    (SELECT e.number_label FROM episodes e WHERE e.category_id = c.id ORDER BY e.episode_number DESC, e.created_at DESC LIMIT 1),
+                    '暂无'
+                ) AS latest_episode,
+                COALESCE(
+                    (SELECT MAX(e.updated_at) FROM episodes e WHERE e.category_id = c.id),
+                    c.updated_at
+                ) AS latest_updated_at,
+                c.created_at,
+                c.updated_at
+            FROM categories c";
         let mut items = Vec::new();
         if let Some(pid) = project_id {
-            let mut stmt = conn.prepare(
-                "SELECT id, project_id, name, subtitle, cover, style_version, episode_count, published_count, latest_episode, created_at, updated_at
-                 FROM categories WHERE project_id = ?1 ORDER BY created_at ASC",
-            )?;
+            let sql = format!("{base_sql} WHERE c.project_id = ?1 ORDER BY c.created_at ASC");
+            let mut stmt = conn.prepare(&sql)?;
             for row in stmt.query_map(params![pid], map_category)? {
                 items.push(row?);
             }
         } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, project_id, name, subtitle, cover, style_version, episode_count, published_count, latest_episode, created_at, updated_at
-                 FROM categories ORDER BY created_at ASC",
-            )?;
+            let sql = format!("{base_sql} ORDER BY c.created_at ASC");
+            let mut stmt = conn.prepare(&sql)?;
             for row in stmt.query_map([], map_category)? {
                 items.push(row?);
             }
@@ -174,8 +192,28 @@ impl Repository {
     pub fn get_category(&self, category_id: &str) -> AppResult<Category> {
         let conn = self.db.lock()?;
         conn.query_row(
-            "SELECT id, project_id, name, subtitle, cover, style_version, episode_count, published_count, latest_episode, created_at, updated_at
-             FROM categories WHERE id = ?1",
+            "SELECT
+                c.id,
+                c.project_id,
+                c.name,
+                c.subtitle,
+                c.cover,
+                c.style_version,
+                COALESCE((SELECT COUNT(*) FROM episodes e WHERE e.category_id = c.id), 0) AS episode_count,
+                COALESCE((SELECT COUNT(*) FROM episodes e WHERE e.category_id = c.id AND e.status = 'published'), 0) AS published_count,
+                COALESCE((SELECT COUNT(*) FROM episodes e WHERE e.category_id = c.id AND e.status IN ('exported', 'published')), 0) AS exported_count,
+                COALESCE((SELECT COUNT(*) FROM materials m WHERE m.category_id = c.id AND m.status != 'discarded'), 0) AS material_count,
+                COALESCE(
+                    (SELECT e.number_label FROM episodes e WHERE e.category_id = c.id ORDER BY e.episode_number DESC, e.created_at DESC LIMIT 1),
+                    '暂无'
+                ) AS latest_episode,
+                COALESCE(
+                    (SELECT MAX(e.updated_at) FROM episodes e WHERE e.category_id = c.id),
+                    c.updated_at
+                ) AS latest_updated_at,
+                c.created_at,
+                c.updated_at
+             FROM categories c WHERE c.id = ?1",
             params![category_id],
             map_category,
         )
@@ -1730,6 +1768,449 @@ impl Repository {
         Ok(())
     }
 
+    /// Updates local voice availability, license status, and optional model/description metadata
+    /// from sidecar `GET /voices`. Preserves Huayan's license-review description on `voice-docu-male`.
+    pub fn sync_voice_preset_metadata(
+        &self,
+        voice_id: &str,
+        available: bool,
+        rights_verified: bool,
+        license_status: &str,
+        source_model: Option<&str>,
+        description: Option<&str>,
+    ) -> AppResult<()> {
+        let conn = self.db.lock()?;
+        if voice_id == "voice-docu-male" {
+            conn.execute(
+                "UPDATE voice_presets
+                 SET available = ?1, rights_verified = ?2, license_status = ?3,
+                     source_model = COALESCE(NULLIF(?4, ''), source_model)
+                 WHERE id = ?5",
+                params![
+                    if available { 1_i32 } else { 0_i32 },
+                    if rights_verified { 1_i32 } else { 0_i32 },
+                    license_status,
+                    source_model.unwrap_or(""),
+                    voice_id
+                ],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE voice_presets
+                 SET available = ?1, rights_verified = ?2, license_status = ?3,
+                     source_model = COALESCE(NULLIF(?4, ''), source_model),
+                     description = COALESCE(NULLIF(?5, ''), description)
+                 WHERE id = ?6",
+                params![
+                    if available { 1_i32 } else { 0_i32 },
+                    if rights_verified { 1_i32 } else { 0_i32 },
+                    license_status,
+                    source_model.unwrap_or(""),
+                    description.unwrap_or(""),
+                    voice_id
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Creator Profile & Real Aggregated Creation Stats (v9)
+    // -----------------------------------------------------------------------
+
+    pub fn get_creator_profile(&self) -> AppResult<crate::models::CreatorProfile> {
+        let now = now_iso8601();
+        let conn = self.db.lock()?;
+        let row = conn
+            .query_row(
+                "SELECT id, nickname, role_title, bio, avatar, location, default_landing_page, timezone, created_at, updated_at
+                 FROM creator_profile WHERE id = 'local'",
+                [],
+                |r| {
+                    let created_at: String = r.get(8)?;
+                    Ok(crate::models::CreatorProfile {
+                        id: r.get(0)?,
+                        nickname: r.get(1)?,
+                        role_title: r.get(2)?,
+                        bio: r.get(3)?,
+                        avatar: r.get(4)?,
+                        location: r.get(5)?,
+                        default_landing_page: r.get(6)?,
+                        timezone: r.get(7)?,
+                        joined_days: crate::time_util::days_since_iso8601(&created_at),
+                        created_at,
+                        updated_at: r.get(9)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(p) = row {
+            return Ok(p);
+        }
+        let default_profile = crate::models::CreatorProfile {
+            id: "local".to_string(),
+            nickname: "本地创作者".to_string(),
+            role_title: "纪录片二创创作者".to_string(),
+            bio: "本地优先创作工作区，所有项目、素材与导出记录均保存在本机 SQLite。".to_string(),
+            avatar: "/images/cat-docu.webp".to_string(),
+            location: "本机工作区".to_string(),
+            default_landing_page: "categories".to_string(),
+            timezone: "Asia/Shanghai".to_string(),
+            joined_days: 1,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        conn.execute(
+            "INSERT OR IGNORE INTO creator_profile
+             (id, nickname, role_title, bio, avatar, location, default_landing_page, timezone, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                default_profile.id,
+                default_profile.nickname,
+                default_profile.role_title,
+                default_profile.bio,
+                default_profile.avatar,
+                default_profile.location,
+                default_profile.default_landing_page,
+                default_profile.timezone,
+                now,
+                now
+            ],
+        )?;
+        Ok(default_profile)
+    }
+
+    pub fn update_creator_profile(
+        &self,
+        input: crate::models::UpdateCreatorProfileInput,
+    ) -> AppResult<crate::models::CreatorProfile> {
+        let existing = self.get_creator_profile()?;
+        let nickname = match input.nickname {
+            Some(ref n) => {
+                let t = n.trim();
+                if t.is_empty() {
+                    return Err(AppError::validation("创作者昵称不能为空"));
+                }
+                if t.chars().count() > 64 {
+                    return Err(AppError::validation("创作者昵称长度不能超过 64 字符"));
+                }
+                t.to_string()
+            }
+            None => existing.nickname,
+        };
+        let role_title = input
+            .role_title
+            .map(|s| s.trim().chars().take(64).collect::<String>())
+            .unwrap_or(existing.role_title);
+        let bio = input
+            .bio
+            .map(|s| s.trim().chars().take(500).collect::<String>())
+            .unwrap_or(existing.bio);
+        let avatar = input
+            .avatar
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(existing.avatar);
+        let location = input
+            .location
+            .map(|s| s.trim().chars().take(64).collect::<String>())
+            .unwrap_or(existing.location);
+        let default_landing_page = match input.default_landing_page.as_deref().map(str::trim) {
+            Some(p @ ("categories" | "assets" | "workbench" | "tasks")) => p.to_string(),
+            Some("") | None => existing.default_landing_page,
+            Some(other) => {
+                return Err(AppError::validation(format!(
+                    "不支持的默认落地页：'{other}'"
+                )));
+            }
+        };
+        let timezone = input
+            .timezone
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(existing.timezone);
+        let now = now_iso8601();
+
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE creator_profile
+             SET nickname = ?1, role_title = ?2, bio = ?3, avatar = ?4, location = ?5,
+                 default_landing_page = ?6, timezone = ?7, updated_at = ?8
+             WHERE id = 'local'",
+            params![
+                nickname,
+                role_title,
+                bio,
+                avatar,
+                location,
+                default_landing_page,
+                timezone,
+                now
+            ],
+        )?;
+        drop(conn);
+        self.get_creator_profile()
+    }
+
+    pub fn get_creation_stats(
+        &self,
+        project_id: Option<&str>,
+    ) -> AppResult<crate::models::CreationStatsSummary> {
+        let conn = self.db.lock()?;
+        let total_projects: i64 =
+            conn.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))?;
+        let (total_categories, total_episodes, total_exported, total_published, total_materials, total_tasks) =
+            if let Some(pid) = project_id {
+                (
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM categories WHERE project_id = ?1",
+                        params![pid],
+                        |r| r.get(0),
+                    )?,
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM episodes WHERE project_id = ?1",
+                        params![pid],
+                        |r| r.get(0),
+                    )?,
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM exports WHERE project_id = ?1 AND status = 'completed'",
+                        params![pid],
+                        |r| r.get(0),
+                    )?,
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM episodes WHERE project_id = ?1 AND status = 'published'",
+                        params![pid],
+                        |r| r.get(0),
+                    )?,
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM materials WHERE project_id = ?1 AND status != 'discarded'",
+                        params![pid],
+                        |r| r.get(0),
+                    )?,
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM tasks WHERE project_id = ?1",
+                        params![pid],
+                        |r| r.get(0),
+                    )?,
+                )
+            } else {
+                (
+                    conn.query_row("SELECT COUNT(*) FROM categories", [], |r| r.get(0))?,
+                    conn.query_row("SELECT COUNT(*) FROM episodes", [], |r| r.get(0))?,
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM exports WHERE status = 'completed'",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM episodes WHERE status = 'published'",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM materials WHERE status != 'discarded'",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                    conn.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))?,
+                )
+            };
+
+        let dates = crate::time_util::last_n_utc_dates(7);
+        let mut weekly = Vec::with_capacity(dates.len());
+        for date in dates {
+            let prefix = format!("{date}%");
+            let (tasks_count, exports_count, materials_count, episodes_count) =
+                if let Some(pid) = project_id {
+                    (
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM tasks WHERE project_id = ?1 AND created_at LIKE ?2",
+                            params![pid, prefix],
+                            |r| r.get(0),
+                        )?,
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM exports WHERE project_id = ?1 AND created_at LIKE ?2",
+                            params![pid, prefix],
+                            |r| r.get(0),
+                        )?,
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM materials WHERE project_id = ?1 AND created_at LIKE ?2",
+                            params![pid, prefix],
+                            |r| r.get(0),
+                        )?,
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM episodes WHERE project_id = ?1 AND created_at LIKE ?2",
+                            params![pid, prefix],
+                            |r| r.get(0),
+                        )?,
+                    )
+                } else {
+                    (
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM tasks WHERE created_at LIKE ?1",
+                            params![prefix],
+                            |r| r.get(0),
+                        )?,
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM exports WHERE created_at LIKE ?1",
+                            params![prefix],
+                            |r| r.get(0),
+                        )?,
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM materials WHERE created_at LIKE ?1",
+                            params![prefix],
+                            |r| r.get(0),
+                        )?,
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM episodes WHERE created_at LIKE ?1",
+                            params![prefix],
+                            |r| r.get(0),
+                        )?,
+                    )
+                };
+            let label = date.get(5..10).unwrap_or(&date).to_string(); // MM-DD
+            weekly.push(crate::models::DailyCreationStat {
+                date,
+                label,
+                tasks_count,
+                exports_count,
+                materials_count,
+                episodes_count,
+            });
+        }
+
+        Ok(crate::models::CreationStatsSummary {
+            total_projects,
+            total_categories,
+            total_episodes,
+            total_exported,
+            total_published,
+            total_materials,
+            total_tasks,
+            weekly,
+        })
+    }
+
+    /// Aggregates real persisted export quality checks from `scripts`, `tasks` (voice/subtitle/export results),
+    /// and `workbench_segments` without fabricating placeholder scores.
+    pub fn get_export_quality_report(
+        &self,
+        material_id: &str,
+    ) -> AppResult<crate::models::ExportQualityReport> {
+        let scripts = self.list_scripts(material_id)?;
+        let summary = self.get_workbench_summary(material_id)?;
+        let kept_segments: Vec<_> = summary
+            .segments
+            .iter()
+            .filter(|s| s.status == SegmentStatus::Keep)
+            .collect();
+
+        let script_count = scripts.len() as i64;
+        let (originality_score, originality_checked) = if scripts.is_empty() {
+            (None, false)
+        } else {
+            let sum: f64 = scripts.iter().map(|s| s.originality_score as f64).sum();
+            let avg = (sum / scripts.len() as f64).round();
+            (Some(avg), true)
+        };
+        let de_ai_hit_count: i64 = scripts.iter().map(|s| s.de_ai_flags.len() as i64).sum();
+
+        let conn = self.db.lock()?;
+        // Latest completed voice task naturalness scores (if any)
+        let mut voice_scores: Vec<f64> = Vec::new();
+        let mut naturalness_status: Option<String> = None;
+        {
+            let mut stmt = conn.prepare(
+                "SELECT payload_json FROM tasks
+                 WHERE material_id = ?1 AND kind = 'voice' AND status = 'completed'
+                 ORDER BY updated_at DESC LIMIT 50",
+            )?;
+            for row in stmt.query_map(params![material_id], |r| r.get::<_, String>(0))? {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&row?) {
+                    let q = val.get("result").and_then(|r| r.get("quality")).or_else(|| val.get("quality"));
+                    if let Some(qobj) = q {
+                        if let Some(sc) = qobj.get("score").and_then(|v| v.as_f64()) {
+                            voice_scores.push(sc);
+                        }
+                        if naturalness_status.is_none() {
+                            naturalness_status = qobj
+                                .get("status")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let (naturalness_score, nat_checked_count) = if voice_scores.is_empty() {
+            (None, 0)
+        } else {
+            let avg = voice_scores.iter().sum::<f64>() / voice_scores.len() as f64;
+            (Some((avg * 10.0).round() / 10.0), voice_scores.len() as i64)
+        };
+
+        // Latest completed subtitle task sync review (if any)
+        let sub_payload: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM tasks
+                 WHERE material_id = ?1 AND kind = 'subtitle' AND status = 'completed'
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![material_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut max_err_ms: Option<f64> = None;
+        let mut cross_seg: Option<bool> = None;
+        let mut overlap: Option<bool> = None;
+        let mut anchored: Option<i64> = None;
+        let mut fallback: Option<i64> = None;
+        if let Some(raw) = sub_payload {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let res = val.get("result").unwrap_or(&val);
+                if let Some(sync) = res.get("syncReview").or_else(|| res.get("subtitleSync")) {
+                    max_err_ms = sync.get("maxErrorMs").and_then(|v| v.as_f64());
+                    cross_seg = sync.get("crossSegment").and_then(|v| v.as_bool());
+                    overlap = sync.get("overlap").and_then(|v| v.as_bool());
+                }
+                if let Some(fa) = res.get("forcedAlignment") {
+                    anchored = fa.get("anchoredCueCount").and_then(|v| v.as_i64());
+                    fallback = fa.get("fallbackCueCount").and_then(|v| v.as_i64());
+                }
+            }
+        }
+        let subtitle_sync_checked = max_err_ms.is_some();
+
+        let mut notes = Vec::new();
+        if !originality_checked {
+            notes.push("尚未检测到已保存的解说文案，原创性待检测".to_string());
+        }
+        if naturalness_score.is_none() {
+            notes.push("尚未执行配音自然度检测，可点击「执行检测」或在工作台重配后自动写入".to_string());
+        }
+        if !subtitle_sync_checked {
+            notes.push("尚未执行 ASR 字幕强制对齐，同步误差待检测".to_string());
+        }
+
+        Ok(crate::models::ExportQualityReport {
+            material_id: material_id.to_string(),
+            script_count,
+            originality_score,
+            originality_checked,
+            de_ai_hit_count,
+            naturalness_score,
+            naturalness_status,
+            naturalness_checked_count: nat_checked_count,
+            naturalness_total_segments: kept_segments.len() as i64,
+            subtitle_sync_max_error_ms: max_err_ms,
+            subtitle_sync_cross_segment: cross_seg,
+            subtitle_sync_overlap: overlap,
+            subtitle_sync_checked,
+            subtitle_anchored_count: anchored,
+            subtitle_fallback_count: fallback,
+            notes,
+        })
+    }
+
     /// Replaces a material's workbench segments from a `pipeline.segment` analysis result.
     /// Per docs, all newly suggested segments start with status `keep` (human confirms deletion).
     pub fn apply_analysis_segments(
@@ -1894,6 +2375,16 @@ impl Repository {
         }
         if settings.episode_budget_limit < 0.0 || settings.monthly_budget_limit < 0.0 {
             return Err(AppError::validation("Budget limits cannot be negative"));
+        }
+        if let Some(ref url) = settings.cloud_api_base_url {
+            if !url.trim().is_empty() {
+                crate::cloud_api::validate_cloud_api_url(url)?;
+            }
+        }
+        if let Some(ref model) = settings.cloud_api_model {
+            if !model.trim().is_empty() {
+                crate::cloud_api::validate_cloud_api_model(model)?;
+            }
         }
         validate_settings_path(&settings.output_dir, "outputDir", false)?;
         validate_settings_path(&settings.cache_dir, "cacheDir", false)?;
@@ -2682,6 +3173,166 @@ impl Repository {
             cloud_api_enabled: settings.cloud_api_enabled,
             active_reserved_task_count: active_count as usize,
         })
+    }
+
+    /// Aggregates real monthly cloud budget usage & reservations across all SQLite tasks
+    /// (current `YYYY-MM` prefix in `created_at` / `updated_at`). No hardcoded placeholder numbers.
+    pub fn get_budget_summary(&self) -> AppResult<crate::models::BudgetSummary> {
+        let settings = self.get_settings().unwrap_or_default();
+        let now = now_iso8601();
+        let month = now.chars().take(7).collect::<String>(); // YYYY-MM
+        let like_pattern = format!("{month}-%");
+
+        let conn = self.db.lock()?;
+        let (monthly_used, settled_count): (f64, i64) = conn.query_row(
+            "SELECT COALESCE(SUM(actual_cost), 0.0),
+                    COALESCE(SUM(CASE WHEN actual_cost > 0.0 OR budget_state = 'settled' THEN 1 ELSE 0 END), 0)
+             FROM tasks
+             WHERE (finished_at LIKE ?1 OR (finished_at IS NULL AND created_at LIKE ?1))",
+            params![like_pattern],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        let (monthly_reserved, active_reserved_count): (f64, i64) = conn.query_row(
+            "SELECT COALESCE(SUM(reserved_budget), 0.0), COUNT(*)
+             FROM tasks
+             WHERE budget_state = 'reserved'
+               AND status IN ('queued', 'running', 'paused')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        let monthly_remaining =
+            (settings.monthly_budget_limit - (monthly_used + monthly_reserved)).max(0.0);
+
+        Ok(crate::models::BudgetSummary {
+            month,
+            currency: "USD".to_string(),
+            currency_note: "估算美元（USD），基于本地 SQLite 任务实际成本与预留额汇总".to_string(),
+            episode_budget_limit: settings.episode_budget_limit,
+            monthly_budget_limit: settings.monthly_budget_limit,
+            monthly_used: (monthly_used * 10_000.0).round() / 10_000.0,
+            monthly_reserved: (monthly_reserved * 10_000.0).round() / 10_000.0,
+            monthly_remaining: (monthly_remaining * 10_000.0).round() / 10_000.0,
+            active_reserved_task_count: active_reserved_count as usize,
+            settled_task_count: settled_count as usize,
+            cloud_api_enabled: settings.cloud_api_enabled,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // External CLI Agents (Codex / AGY) — NO tokens stored
+    // -----------------------------------------------------------------------
+
+    pub fn list_external_agents_raw(
+        &self,
+    ) -> AppResult<Vec<crate::external_agents::ExternalAgentRecord>> {
+        let conn = self.db.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, enabled, executable_path, home_dir, model, extra_args_json,
+                    detected_version, login_status, login_identity, last_checked_at,
+                    last_message, updated_at
+             FROM external_agents
+             ORDER BY CASE id WHEN 'codex' THEN 0 WHEN 'agy' THEN 1 ELSE 2 END, id ASC",
+        )?;
+        let mut items = Vec::new();
+        for row in stmt.query_map([], map_external_agent)? {
+            items.push(row??);
+        }
+        Ok(items)
+    }
+
+    pub fn get_external_agent_raw(
+        &self,
+        agent_id: &str,
+    ) -> AppResult<crate::external_agents::ExternalAgentRecord> {
+        let conn = self.db.lock()?;
+        conn.query_row(
+            "SELECT id, enabled, executable_path, home_dir, model, extra_args_json,
+                    detected_version, login_status, login_identity, last_checked_at,
+                    last_message, updated_at
+             FROM external_agents WHERE id = ?1",
+            params![agent_id],
+            map_external_agent,
+        )
+        .optional()?
+        .transpose()?
+        .ok_or_else(|| AppError::not_found("external_agent", agent_id))
+    }
+
+    pub fn update_external_agent_raw(
+        &self,
+        record: &crate::external_agents::ExternalAgentRecord,
+    ) -> AppResult<crate::external_agents::ExternalAgentRecord> {
+        let extra_json = serde_json::to_string(&record.extra_args)?;
+        let now = now_iso8601();
+        {
+            let conn = self.db.lock()?;
+            conn.execute(
+                "INSERT INTO external_agents
+                 (id, enabled, executable_path, home_dir, model, extra_args_json,
+                  detected_version, login_status, login_identity, last_checked_at,
+                  last_message, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(id) DO UPDATE SET
+                   enabled = excluded.enabled,
+                   executable_path = excluded.executable_path,
+                   home_dir = excluded.home_dir,
+                   model = excluded.model,
+                   extra_args_json = excluded.extra_args_json,
+                   updated_at = excluded.updated_at",
+                params![
+                    record.id,
+                    if record.enabled { 1_i32 } else { 0_i32 },
+                    record.executable_path,
+                    record.home_dir,
+                    record.model,
+                    extra_json,
+                    record.detected_version,
+                    record.login_status,
+                    record.login_identity,
+                    record.last_checked_at,
+                    record.last_message,
+                    now,
+                ],
+            )?;
+        }
+        self.get_external_agent_raw(&record.id)
+    }
+
+    pub fn save_external_agent_check_result(
+        &self,
+        agent_id: &str,
+        detected_version: Option<&str>,
+        login_status: &str,
+        login_identity: Option<&str>,
+        checked_at: &str,
+        last_message: Option<&str>,
+    ) -> AppResult<crate::external_agents::ExternalAgentRecord> {
+        let now = now_iso8601();
+        {
+            let conn = self.db.lock()?;
+            conn.execute(
+                "UPDATE external_agents
+                 SET detected_version = ?1,
+                     login_status = ?2,
+                     login_identity = ?3,
+                     last_checked_at = ?4,
+                     last_message = ?5,
+                     updated_at = ?6
+                 WHERE id = ?7",
+                params![
+                    detected_version,
+                    login_status,
+                    login_identity,
+                    checked_at,
+                    last_message,
+                    now,
+                    agent_id,
+                ],
+            )?;
+        }
+        self.get_external_agent_raw(agent_id)
     }
 
     /// Returns the current single-slot scheduler queue summary.
@@ -3492,9 +4143,12 @@ fn map_category(row: &Row<'_>) -> rusqlite::Result<Category> {
         style_version: row.get(5)?,
         episode_count: row.get(6)?,
         published_count: row.get(7)?,
-        latest_episode: row.get(8)?,
-        created_at: row.get(9)?,
-        updated_at: row.get(10)?,
+        exported_count: row.get(8)?,
+        material_count: row.get(9)?,
+        latest_episode: row.get(10)?,
+        latest_updated_at: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
     })
 }
 
@@ -3511,8 +4165,7 @@ fn map_episode(row: &Row<'_>) -> rusqlite::Result<AppResult<Episode>> {
     };
     let publish_status =
         PublishStatus::from_str(&pub_status_str).unwrap_or(PublishStatus::Draft);
-    let sparkline: Vec<i32> =
-        serde_json::from_str(&spark_str).unwrap_or_else(|_| vec![20, 22, 24, 24, 25, 26, 26]);
+    let sparkline: Vec<i32> = serde_json::from_str(&spark_str).unwrap_or_default();
     let publish_tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
 
     Ok(Ok(Episode {
@@ -3810,6 +4463,28 @@ fn map_task(row: &Row<'_>) -> rusqlite::Result<AppResult<TaskRecord>> {
         sidecar_cursor_seq: row.get(26)?,
         created_at: row.get(15)?,
         updated_at: row.get(16)?,
+    }))
+}
+
+fn map_external_agent(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<AppResult<crate::external_agents::ExternalAgentRecord>> {
+    let extra_raw: String = row.get(5)?;
+    let extra_args: Vec<String> = serde_json::from_str(&extra_raw).unwrap_or_default();
+    let enabled_int: i32 = row.get(1)?;
+    Ok(Ok(crate::external_agents::ExternalAgentRecord {
+        id: row.get(0)?,
+        enabled: enabled_int != 0,
+        executable_path: row.get(2)?,
+        home_dir: row.get(3)?,
+        model: row.get(4)?,
+        extra_args,
+        detected_version: row.get(6)?,
+        login_status: row.get(7)?,
+        login_identity: row.get(8)?,
+        last_checked_at: row.get(9)?,
+        last_message: row.get(10)?,
+        updated_at: row.get(11)?,
     }))
 }
 

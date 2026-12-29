@@ -28,8 +28,12 @@ import {
 import { isTauriRuntime, tauriApi } from '@/lib/tauriBridge'
 import type {
   AppInfo,
+  BudgetSummary,
+  CreationStatsSummary,
+  CreatorProfile,
   DeviceInfo,
   ExportOptionsInput,
+  ExportQualityReport,
   ExportRecord,
   Material,
   ModelProgressEvent,
@@ -111,8 +115,14 @@ export function useAppStore() {
   const [activeMaterialId, setActiveMaterialId] = React.useState<string | null>(
     initialRoute.materialId ?? (isTauri ? null : 'mat-batie-27')
   )
-  const [voicePresets, setVoicePresets] = React.useState<VoicePresetItem[]>(VOICE_PRESETS)
+  const [voicePresets, setVoicePresets] = React.useState<VoicePresetItem[]>(
+    isTauri ? [] : VOICE_PRESETS
+  )
   const [exportsList, setExportsList] = React.useState<ExportRecord[]>([])
+  const [budgetSummary, setBudgetSummary] = React.useState<BudgetSummary | null>(null)
+  const [creatorProfile, setCreatorProfile] = React.useState<CreatorProfile | null>(null)
+  const [creationStats, setCreationStats] = React.useState<CreationStatsSummary | null>(null)
+  const [exportQuality, setExportQuality] = React.useState<ExportQualityReport | null>(null)
   const [sidecarStatus, setSidecarStatus] = React.useState<SidecarStatusInfo | null>(null)
   const [sidecarHealth, setSidecarHealth] = React.useState<SidecarHealth | null>(null)
   const [sidecarLogs, setSidecarLogs] = React.useState<SidecarLogEvent[]>([])
@@ -174,7 +184,9 @@ export function useAppStore() {
     React.useState<WorkbenchScriptLine[]>(INITIAL_WORKBENCH_SCRIPTS)
   const [voiceSegments, setVoiceSegments] =
     React.useState<VoiceoverSegment[]>(INITIAL_VOICEOVER_SEGMENTS)
-  const [batchTasks, setBatchTasks] = React.useState<BatchTaskItem[]>(INITIAL_BATCH_TASKS)
+  const [batchTasks, setBatchTasks] = React.useState<BatchTaskItem[]>(
+    isTauri ? [] : INITIAL_BATCH_TASKS.map((t) => ({ ...t, isDemo: true }))
+  )
   const [settings, setSettings] = React.useState<AppSettings>(INITIAL_SETTINGS)
   const [userProfile, setUserProfile] = React.useState<UserProfile>(INITIAL_USER_PROFILE)
   const [toast, setToast] = React.useState<ToastNotice | null>(null)
@@ -316,6 +328,10 @@ export function useAppStore() {
       applyWorkbenchFromRust(summary, scripts)
       setEdlPast([])
       setEdlFuture([])
+      void tauriApi
+        .getExportQualityReport(materialId)
+        .then((q) => setExportQuality(q))
+        .catch(() => {})
     },
     [applyWorkbenchFromRust]
   )
@@ -460,6 +476,16 @@ export function useAppStore() {
         notify(msg, 'error')
       }
 
+      // Refresh real project creation stats & budget summary in background
+      tauriApi
+        .getCreationStats(projectId)
+        .then((s) => setCreationStats(s))
+        .catch(() => {})
+      tauriApi
+        .getBudgetSummary()
+        .then((b) => setBudgetSummary(b))
+        .catch(() => {})
+
       if (stylesRes.status === 'fulfilled') {
         setStyleProfiles(stylesRes.value)
         setSelectedStyleProfile(stylesRes.value[0] ?? null)
@@ -497,19 +523,43 @@ export function useAppStore() {
           modelsDirRes,
           modelsListRes,
           modelStatusRes,
+          budgetSumRes,
+          profileRes,
         ] = await Promise.allSettled([
           tauriApi.getAppInfo(),
           tauriApi.detectDevice(),
           tauriApi.listProjects(),
-          tauriApi.listVoicePresets(),
+          tauriApi.syncVoicePresets(),
           tauriApi.getSettings(),
           tauriApi.getSidecarStatus(),
           tauriApi.getModelsDir(),
           tauriApi.listModels(),
           tauriApi.getModelStatus(),
+          tauriApi.getBudgetSummary(),
+          tauriApi.getCreatorProfile(),
         ])
 
         if (cancelled) return
+
+        if (budgetSumRes.status === 'fulfilled') {
+          setBudgetSummary(budgetSumRes.value)
+        }
+        if (profileRes.status === 'fulfilled') {
+          const p = profileRes.value
+          setCreatorProfile(p)
+          setUserProfile((prev) => ({
+            ...prev,
+            uid: p.id,
+            nickname: p.nickname,
+            roleTitle: p.roleTitle,
+            bio: p.bio,
+            avatar: p.avatar,
+            location: p.location,
+            joinedDays: p.joinedDays,
+            defaultLandingPage: p.defaultLandingPage as PageId,
+            timezone: p.timezone,
+          }))
+        }
 
         if (infoRes.status === 'fulfilled') {
           setAppInfo(infoRes.value)
@@ -612,6 +662,49 @@ export function useAppStore() {
                 setBatchTasks(list.map(mapTaskFromRust))
               })
               .catch(() => {})
+          }
+          if (
+            evt.status === 'completed' ||
+            evt.status === 'failed' ||
+            evt.status === 'cancelled'
+          ) {
+            void tauriApi
+              .getBudgetSummary()
+              .then((b) => setBudgetSummary(b))
+              .catch(() => {})
+            void tauriApi
+              .listProjects()
+              .then((list) => setProjects(list.map(mapProjectFromRust)))
+              .catch(() => {})
+            void tauriApi
+              .getCreationStats(activeProjectIdRef.current)
+              .then((s) => setCreationStats(s))
+              .catch(() => {})
+            const matId = activeMaterialIdRef.current
+            const rawKind = prevRaw?.kind
+            if (evt.status === 'completed' && matId) {
+              if (
+                rawKind === 'analyze' ||
+                rawKind === 'suggest' ||
+                rawKind === 'prune' ||
+                rawKind === 'voice' ||
+                rawKind === 'script'
+              ) {
+                void loadWorkbenchForMaterial(matId).catch(() => {})
+              }
+              if (rawKind === 'voice' || rawKind === 'subtitle' || rawKind === 'export') {
+                void tauriApi
+                  .getExportQualityReport(matId)
+                  .then((q) => setExportQuality(q))
+                  .catch(() => {})
+              }
+              if (rawKind === 'export' || rawKind === 'render') {
+                void tauriApi
+                  .listExports(activeProjectIdRef.current)
+                  .then((list) => setExportsList(list))
+                  .catch(() => {})
+              }
+            }
           }
         })
         unlisteners.push(unlistenTask)
@@ -1496,46 +1589,59 @@ export function useAppStore() {
 
   const manualUploadCrawl = (id: string) => {
     if (!isTauri) {
-      setCrawlTasks((prev) =>
-        prev.map((t) =>
-          t.id === id
-            ? {
-                ...t,
-                status: 'ready',
-                progress: 100,
-                stepIndex: 3,
-                failureReason: undefined,
-                subtitle: '已通过手动上传视频兜底就绪',
-              }
-            : t
-        )
-      )
-      notify('已完成本地视频手动上传兜底，素材已就绪')
+      notify('浏览器预览模式无法调用原生文件选择器导入本地视频（演示模式）', 'info')
       return
     }
 
-    const current = rustMaterialsRef.current.get(id)
     const run = async () => {
-      // State machine: failed -> waiting_upload -> ready (cannot jump failed -> ready directly)
-      if (current?.status === 'failed' || current?.status === 'queued' || current?.status === 'candidate') {
-        await tauriApi.updateMaterialStatus({
-          materialId: id,
-          status: 'waiting_upload',
-          progress: 0,
-        })
-      }
-      const updated = await tauriApi.updateMaterialStatus({
+      const picked = await tauriApi.pickFile('video')
+      if (!picked) return
+      notify('正在校验并导入本地视频（复制、计算指纹与去重）...', 'info')
+      const updated = await tauriApi.importLocalMaterial({
+        projectId: activeProjectIdRef.current,
+        filePath: picked,
         materialId: id,
-        status: 'ready',
-        progress: 100,
+        rightsStatus: 'authorized',
+        evidenceRef: 'local-manual-upload',
       })
       rustMaterialsRef.current.set(updated.id, updated)
       setCrawlTasks((prev) =>
         prev.map((t) => (t.id === id ? mapMaterialFromRust(updated) : t))
       )
-      notify('已完成手动上传兜底占位，素材状态已写入 SQLite（就绪）')
+      void tauriApi
+        .getCreationStats(activeProjectIdRef.current)
+        .then((s) => setCreationStats(s))
+        .catch(() => {})
+      notify(`已完成本地视频导入，素材「${updated.title}」已就绪`)
     }
-    void run().catch((err) => notify(formatAppError(err, '手动上传兜底失败'), 'error'))
+    void run().catch((err) => notify(formatAppError(err, '手动上传导入失败'), 'error'))
+  }
+
+  const importNewLocalMaterial = (categoryId?: string) => {
+    if (!isTauri) {
+      notify('浏览器预览模式无法调用原生文件选择器导入本地视频（演示模式）', 'info')
+      return
+    }
+    const run = async () => {
+      const picked = await tauriApi.pickFile('video')
+      if (!picked) return
+      notify('正在校验并导入本地视频至素材池...', 'info')
+      const created = await tauriApi.importLocalMaterial({
+        projectId: activeProjectIdRef.current,
+        filePath: picked,
+        categoryId: categoryId ?? activeCategoryId,
+        rightsStatus: 'authorized',
+        evidenceRef: 'local-manual-upload',
+      })
+      rustMaterialsRef.current.set(created.id, created)
+      setCrawlTasks((prev) => [mapMaterialFromRust(created), ...prev])
+      void tauriApi
+        .getCreationStats(activeProjectIdRef.current)
+        .then((s) => setCreationStats(s))
+        .catch(() => {})
+      notify(`已导入本地视频「${created.title}」并加入素材池（就绪）`)
+    }
+    void run().catch((err) => notify(formatAppError(err, '导入本地视频失败'), 'error'))
   }
 
   const markCrawlTaskUsed = (id: string) => {
@@ -2375,9 +2481,23 @@ export function useAppStore() {
   )
 
   const clearCache = () => {
+    if (isTauri) {
+      void tauriApi
+        .clearTempCache()
+        .then((res) => {
+          setSettings((prev) => ({
+            ...prev,
+            cacheGb: Math.round((res.storage.tempCacheBytes / 1_000_000_000) * 100) / 100,
+            cachePercent: 0,
+          }))
+          notify(`已清理 ${res.removedEntries} 项临时缓存`)
+        })
+        .catch((err) => notify(formatAppError(err, '清理临时缓存失败'), 'error'))
+      return
+    }
     const freed = settings.cacheGb
     setSettings((prev) => ({ ...prev, cacheGb: 0, cachePercent: 0 }))
-    notify(`已清理 ${freed.toFixed(1)} GB 临时文件缓存`)
+    notify(`演示模式：已重置 ${freed.toFixed(1)} GB 临时缓存显示`)
   }
 
   const clearModelCache = () => {
@@ -2517,9 +2637,145 @@ export function useAppStore() {
     }
   }, [isTauri, loadWorkbenchForMaterial, notify])
 
+  const refreshExportQuality = React.useCallback(async () => {
+    if (!isTauri || !activeMaterialIdRef.current) return
+    try {
+      const report = await tauriApi.getExportQualityReport(activeMaterialIdRef.current)
+      setExportQuality(report)
+    } catch (err) {
+      notify(formatAppError(err, '读取质检状态失败'), 'error')
+    }
+  }, [isTauri, notify])
+
+  const refreshCreationStats = React.useCallback(async () => {
+    if (!isTauri) return
+    try {
+      const s = await tauriApi.getCreationStats(activeProjectIdRef.current)
+      setCreationStats(s)
+    } catch {
+      // non-fatal
+    }
+  }, [isTauri])
+
+  const refreshBudgetSummary = React.useCallback(async () => {
+    if (!isTauri) return
+    try {
+      const [sum, projs] = await Promise.all([
+        tauriApi.getBudgetSummary(),
+        tauriApi.listProjects(),
+      ])
+      setBudgetSummary(sum)
+      setProjects(projs.map(mapProjectFromRust))
+    } catch {
+      // non-fatal
+    }
+  }, [isTauri])
+
+  const generateScriptCandidatesForSegment = React.useCallback(
+    async (segmentId: string, instruction?: string, draft?: string) => {
+      if (!isTauri) {
+        return {
+          segmentId,
+          scriptId: null,
+          candidates: [
+            {
+              text: `${(draft ?? '').replace(/。$/, '')}——演示模式建议：突出画面中的关键动作细节。`,
+              deAiHits: [],
+              needsReview: false,
+            },
+          ],
+          stub: true,
+          modelVersion: 'browser-demo',
+          inferenceSource: 'local',
+        }
+      }
+      return tauriApi.generateScriptCandidates({ segmentId, instruction, draft })
+    },
+    [isTauri]
+  )
+
+  const triggerWorkbenchAnalyze = React.useCallback(async () => {
+    if (!isTauri) {
+      notify('浏览器预览模式未连接 Python sidecar，无法执行真实画面分析（演示模式）', 'info')
+      return null
+    }
+    const matId = activeMaterialIdRef.current
+    if (!matId) {
+      notify('当前没有可分析的素材', 'warning')
+      return null
+    }
+    try {
+      const task = await tauriApi.triggerWorkbenchAnalyze(matId)
+      rustTasksRef.current.set(task.id, task)
+      setBatchTasks((prev) => [mapTaskFromRust(task), ...prev])
+      notify('已提交画面分析任务至单槽队列（完成后将刷新分段建议）', 'info')
+      return task
+    } catch (err) {
+      notifyError(err, '提交画面分析失败')
+      return null
+    }
+  }, [isTauri, notify, notifyError])
+
+  const generateSegmentVoiceTask = React.useCallback(
+    async (params: {
+      segmentId: string
+      text: string
+      voiceId?: string
+      regenerate?: boolean
+      speed?: number
+      pitch?: number
+      pauseMs?: number
+    }) => {
+      if (!isTauri) {
+        notify('浏览器预览模式无法调用本地 TTS 合成（演示模式）', 'info')
+        return null
+      }
+      try {
+        const task = await tauriApi.generateSegmentVoice(params)
+        rustTasksRef.current.set(task.id, task)
+        setBatchTasks((prev) => [mapTaskFromRust(task), ...prev])
+        return task
+      } catch (err) {
+        notifyError(err, '提交配音任务失败')
+        return null
+      }
+    },
+    [isTauri, notify, notifyError]
+  )
+
   const updateProfile = (patch: Partial<UserProfile>, message?: string) => {
-    setUserProfile((prev) => ({ ...prev, ...patch }))
-    notify(message ?? '个人资料已保存')
+    if (!isTauri) {
+      setUserProfile((prev) => ({ ...prev, ...patch }))
+      notify(message ?? '个人资料已更新（演示模式，仅内存中有效）', 'info')
+      return
+    }
+    tauriApi
+      .updateCreatorProfile({
+        nickname: patch.nickname,
+        roleTitle: patch.roleTitle,
+        bio: patch.bio,
+        avatar: patch.avatar,
+        location: patch.location,
+        defaultLandingPage: patch.defaultLandingPage,
+        timezone: patch.timezone,
+      })
+      .then((saved) => {
+        setCreatorProfile(saved)
+        setUserProfile((prev) => ({
+          ...prev,
+          uid: saved.id,
+          nickname: saved.nickname,
+          roleTitle: saved.roleTitle,
+          bio: saved.bio,
+          avatar: saved.avatar,
+          location: saved.location,
+          joinedDays: saved.joinedDays,
+          defaultLandingPage: saved.defaultLandingPage as PageId,
+          timezone: saved.timezone,
+        }))
+        notify(message ?? '本地创作者资料已保存至 SQLite')
+      })
+      .catch((err) => notify(formatAppError(err, '保存创作者资料失败'), 'error'))
   }
 
   const retryLoadProjectData = React.useCallback(() => {
@@ -2554,7 +2810,19 @@ export function useAppStore() {
     activeEpisodeId,
     setActiveEpisodeId,
     voicePresets,
+    setVoicePresets,
     exportsList,
+    budgetSummary,
+    creatorProfile,
+    creationStats,
+    exportQuality,
+    refreshExportQuality,
+    refreshCreationStats,
+    refreshBudgetSummary,
+    generateScriptCandidatesForSegment,
+    triggerWorkbenchAnalyze,
+    generateSegmentVoiceTask,
+    importNewLocalMaterial,
     sidecarStatus,
     sidecarHealth,
     sidecarLogs,

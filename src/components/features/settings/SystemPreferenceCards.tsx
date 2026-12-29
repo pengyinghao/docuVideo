@@ -1,6 +1,7 @@
 import * as React from 'react'
-import { HardDrive, Info, Play, ShieldCheck, Tv, Youtube } from 'lucide-react'
+import { HardDrive, Info, Loader2, Play, RefreshCw, ShieldCheck, Tv, Youtube } from 'lucide-react'
 import {
+  Badge,
   Button,
   Card,
   Dialog,
@@ -17,6 +18,9 @@ import {
   SelectValue,
   Switch,
 } from '@/components/ui'
+import type { StorageSummary } from '@/lib/tauriBindings'
+import { tauriApi } from '@/lib/tauriBridge'
+import { formatAppError, formatBytes } from '@/lib/tauriMappers'
 import type { AppSettings } from '@/types/app'
 
 export function YoutubeCrawlCard({
@@ -26,21 +30,29 @@ export function YoutubeCrawlCard({
   settings: AppSettings
   onUpdate: (patch: Partial<AppSettings>) => void
 }) {
+  const realConcurrency = Math.max(1, settings.maxHeavyConcurrency ?? 1)
   return (
     <Card className="flex flex-col justify-between p-5">
-      <div className="flex items-start gap-3">
-        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#fdecec] text-[#e53935]">
-          <Youtube className="h-5 w-5" />
-        </span>
-        <div>
-          <h2 className="text-base font-bold text-[#173342]">YouTube 抓取配置</h2>
-          <p className="mt-0.5 text-xs text-[#617981]">从 YouTube 获取素材的参数设置</p>
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex items-start gap-3">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#fdecec] text-[#e53935]">
+            <Youtube className="h-5 w-5" />
+          </span>
+          <div>
+            <h2 className="text-base font-bold text-[#173342]">YouTube 抓取配置</h2>
+            <p className="mt-0.5 text-xs text-[#617981]">
+              清晰度与兜底开关写入 SQLite 并随抓取任务传给 sidecar
+            </p>
+          </div>
         </div>
+        <Badge variant="neutral" className="text-[10px]">
+          仅视频画面流
+        </Badge>
       </div>
 
       <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-3">
         <div className="space-y-1.5">
-          <div className="text-xs font-medium text-[#5a7280]">清晰度</div>
+          <div className="text-xs font-medium text-[#5a7280]">清晰度偏好</div>
           <Select
             value={settings.ytQuality}
             onValueChange={(v) => onUpdate({ ytQuality: v ?? settings.ytQuality })}
@@ -57,20 +69,13 @@ export function YoutubeCrawlCard({
         </div>
 
         <div className="space-y-1.5">
-          <div className="text-xs font-medium text-[#5a7280]">并发数量</div>
-          <Select
-            value={settings.ytConcurrency}
-            onValueChange={(v) => onUpdate({ ytConcurrency: v ?? settings.ytConcurrency })}
-          >
-            <SelectTrigger className="w-full">
-              <SelectValue>{settings.ytConcurrency}</SelectValue>
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="1 路（推荐）">1 路（推荐）</SelectItem>
-              <SelectItem value="2 路">2 路</SelectItem>
-              <SelectItem value="3 路">3 路</SelectItem>
-            </SelectContent>
-          </Select>
+          <div className="text-xs font-medium text-[#5a7280]">并发槽位</div>
+          <div className="flex h-8 items-center rounded-lg border border-[#e3f0ea] bg-[#f5fbf8] px-3 text-xs font-semibold text-[#173342]">
+            {realConcurrency} 路（本地单槽约束）
+          </div>
+          <div className="text-[10px] text-[#7a929e]">
+            单机队列串行调度防风控与爆内存
+          </div>
         </div>
 
         <div className="space-y-1.5">
@@ -96,6 +101,7 @@ export function ExportSpecCard({
   settings: AppSettings
   onUpdate: (patch: Partial<AppSettings>) => void
 }) {
+  const isVertical = settings.exportResolution.includes('9:16') || settings.exportResolution.includes('1080 × 1920')
   return (
     <Card className="flex items-center justify-between gap-4 p-5">
       <div className="min-w-0 flex-1 space-y-4">
@@ -105,33 +111,49 @@ export function ExportSpecCard({
           </span>
           <div>
             <h2 className="text-base font-bold text-[#173342]">导出默认规格</h2>
-            <p className="mt-0.5 text-xs text-[#617981]">设置默认的视频输出规格</p>
+            <p className="mt-0.5 text-xs text-[#617981]">
+              持久化至 SQLite，发起导出任务时同步传入分辨率与竖屏参数
+            </p>
           </div>
         </div>
 
         <Select
           value={settings.exportResolution}
-          onValueChange={(v) => onUpdate({ exportResolution: v ?? settings.exportResolution })}
+          onValueChange={(v) => {
+            const next = v ?? settings.exportResolution
+            const vertical = next.includes('9:16') || next.includes('1080 × 1920')
+            onUpdate({ exportResolution: next, exportVertical: vertical })
+          }}
         >
           <SelectTrigger className="w-full max-w-[260px]">
             <SelectValue>{settings.exportResolution}</SelectValue>
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="1920 × 1080（跟随源视频 16:9）">1920 × 1080（跟随源视频 16:9）</SelectItem>
-            <SelectItem value="1080 × 1920（竖屏裁切 9:16）">1080 × 1920（竖屏裁切 9:16）</SelectItem>
+            <SelectItem value="1920 × 1080（跟随源视频 16:9）">
+              1920 × 1080（跟随源视频 16:9）
+            </SelectItem>
+            <SelectItem value="1080 × 1920（竖屏裁切 9:16）">
+              1080 × 1920（竖屏裁切 9:16）
+            </SelectItem>
             <SelectItem value="3840 × 2160（4K 横屏）">3840 × 2160（4K 横屏）</SelectItem>
           </SelectContent>
         </Select>
       </div>
 
-      <div className="relative hidden h-[100px] w-[164px] shrink-0 overflow-hidden rounded-2xl bg-[#10222c] sm:block">
-        <img loading="lazy" decoding="async"
+      <div
+        className={`relative hidden shrink-0 overflow-hidden rounded-2xl bg-[#10222c] sm:block ${
+          isVertical ? 'h-[112px] w-[72px]' : 'h-[100px] w-[164px]'
+        }`}
+      >
+        <img
+          loading="lazy"
+          decoding="async"
           src="/images/cat-docu.webp"
-          alt="16:9 默认导出预览"
+          alt="默认导出比例预览"
           className="h-full w-full object-cover"
         />
         <span className="absolute right-2 top-2 rounded bg-black/65 px-1.5 py-0.5 text-[10px] font-bold text-white tabular-nums">
-          16:9
+          {isVertical ? '9:16' : '16:9'}
         </span>
         <span className="absolute left-1/2 top-1/2 flex h-9 w-9 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-white/85 text-[#173342] shadow-sm">
           <Play className="h-4 w-4 fill-current pl-0.5" />
@@ -149,7 +171,9 @@ export function RightsAndStorageCards({
   onOpenModelsDir,
   modelsRoot,
   installedModelCount,
+  storageRefreshKey = 0,
   isTauri = false,
+  onNotify,
 }: {
   settings: AppSettings
   onUpdate: (patch: Partial<AppSettings>) => void
@@ -158,11 +182,60 @@ export function RightsAndStorageCards({
   onOpenModelsDir?: () => void
   modelsRoot?: string
   installedModelCount?: number
+  storageRefreshKey?: number
   isTauri?: boolean
+  onNotify?: (message: string, tone?: 'success' | 'info' | 'warning' | 'error') => void
 }) {
   const [confirmClearOpen, setConfirmClearOpen] = React.useState(false)
-  const totalGb = settings.cacheGb + settings.modelCacheGb
-  const effectiveRoot = modelsRoot || settings.modelsRoot || '应用数据目录/models'
+  const [storage, setStorage] = React.useState<StorageSummary | null>(null)
+  const [loadingStorage, setLoadingStorage] = React.useState(false)
+  const [clearingCache, setClearingCache] = React.useState(false)
+
+  const refreshStorage = React.useCallback(async () => {
+    if (!isTauri) return
+    setLoadingStorage(true)
+    try {
+      const summary = await tauriApi.getStorageSummary()
+      setStorage(summary)
+    } catch {
+      // keep previous snapshot
+    } finally {
+      setLoadingStorage(false)
+    }
+  }, [isTauri])
+
+  React.useEffect(() => {
+    void refreshStorage()
+  }, [refreshStorage, storageRefreshKey, modelsRoot])
+
+  const handleClearTempCache = async () => {
+    if (!isTauri) {
+      onClearCache()
+      return
+    }
+    setClearingCache(true)
+    try {
+      const res = await tauriApi.clearTempCache()
+      setStorage(res.storage)
+      onNotify?.(
+        `已清理 ${res.removedEntries} 项临时缓存，释放 ${formatBytes(res.freedBytes)}（模型/权利证据/导出不受影响）`
+      )
+    } catch (err) {
+      onNotify?.(formatAppError(err, '清理临时缓存失败'), 'error')
+    } finally {
+      setClearingCache(false)
+    }
+  }
+
+  const effectiveRoot = storage?.modelsRoot || modelsRoot || settings.modelsRoot || '应用数据目录/models'
+  const tempBytes = storage ? storage.tempCacheBytes : settings.cacheGb * 1_000_000_000
+  const modelsBytes = storage ? storage.modelsBytes : settings.modelCacheGb * 1_000_000_000
+  const totalBytes = storage ? storage.totalBytes : tempBytes + modelsBytes
+  const effectiveInstalledCount =
+    storage !== null ? storage.installedModelCount : installedModelCount
+  const diskTotalApprox = storage && storage.diskFreeBytes > 0 ? totalBytes + storage.diskFreeBytes : 36 * 1_000_000_000
+  const usagePct = Math.min(100, Math.round((totalBytes / Math.max(diskTotalApprox, 1)) * 100))
+
   return (
     <>
       <Card className="flex flex-col justify-between p-5">
@@ -174,7 +247,7 @@ export function RightsAndStorageCards({
             <div>
               <h2 className="text-base font-bold text-[#173342]">权利门禁</h2>
               <p className="mt-0.5 text-xs text-[#617981]">
-                保护您的内容合规性 · 未知素材确认后可导出
+                写入 SQLite，真实参与导出与抓取门禁拦截
               </p>
             </div>
           </div>
@@ -187,7 +260,11 @@ export function RightsAndStorageCards({
 
         <div className="mt-4 flex items-center gap-2 rounded-xl bg-[#edf9f4] px-3.5 py-2.5 text-xs text-[#46616e]">
           <Info className="h-4 w-4 shrink-0 text-[#0e9f8a]" />
-          <span>开启后，系统会对未知版权素材进行提示，确认后方可导出。</span>
+          <span>
+            {settings.rightsGateEnabled
+              ? '已开启：导出阶段拦截 unknown / restricted 素材；抓取阶段拦截 restricted 素材。'
+              : '已关闭：仅跳过本地默认门禁校验，请自行确保素材授权合规。'}
+          </span>
         </div>
       </Card>
 
@@ -200,18 +277,33 @@ export function RightsAndStorageCards({
             <div>
               <h2 className="text-base font-bold text-[#173342]">存储与模型目录管理</h2>
               <p className="mt-0.5 text-xs text-[#617981]">
-                统一目录管理临时渲染缓存与本地模型权重
+                {isTauri
+                  ? '实时统计应用数据 tmp/cache 与模型目录实际字节占用'
+                  : '浏览器预览模式演示数据（桌面端实时统计真实磁盘占用）'}
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
+            {isTauri && (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-8 w-8 p-0"
+                disabled={loadingStorage}
+                onClick={() => void refreshStorage()}
+                aria-label="刷新存储统计"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loadingStorage ? 'animate-spin' : ''}`} />
+              </Button>
+            )}
             <Button
               variant="secondary"
               size="sm"
-              onClick={onClearCache}
-              disabled={settings.cacheGb === 0}
-              className="px-3"
+              onClick={() => void handleClearTempCache()}
+              disabled={clearingCache || tempBytes === 0}
+              className="gap-1 px-3"
             >
+              {clearingCache && <Loader2 className="h-3 w-3 animate-spin" />}
               清临时缓存
             </Button>
             {isTauri && onOpenModelsDir ? (
@@ -223,7 +315,7 @@ export function RightsAndStorageCards({
                 variant="outline"
                 size="sm"
                 onClick={() => setConfirmClearOpen(true)}
-                disabled={settings.modelCacheGb === 0}
+                disabled={modelsBytes === 0}
                 className="px-3"
               >
                 清空演示模型
@@ -263,26 +355,38 @@ export function RightsAndStorageCards({
           </div>
           <div className="grid grid-cols-2 gap-3 text-xs tabular-nums">
             <div className="rounded-xl bg-[#f5fbf8] px-3 py-2">
-              <div className="text-[#617981]">临时文件缓存</div>
+              <div className="text-[#617981]">临时文件缓存（tmp/cache）</div>
               <div className="mt-0.5 text-sm font-bold text-[#173342]">
-                {settings.cacheGb.toFixed(1)} GB
+                {formatBytes(tempBytes)}
               </div>
             </div>
             <div className="rounded-xl bg-[#f5fbf8] px-3 py-2">
               <div className="text-[#617981]">
-                本地模型占用{typeof installedModelCount === 'number' ? ` (${installedModelCount} 个已装)` : ''}
+                本地模型占用
+                {typeof effectiveInstalledCount === 'number'
+                  ? `（${effectiveInstalledCount} 个已装）`
+                  : ''}
               </div>
               <div className="mt-0.5 text-sm font-bold text-[#173342]">
-                {settings.modelCacheGb.toFixed(1)} GB
+                {formatBytes(modelsBytes)}
               </div>
             </div>
           </div>
-          <div className="flex items-baseline gap-1.5 text-xs text-[#46616e] tabular-nums">
-            <span>合计占用：</span>
-            <span className="font-bold text-[#173342]">{totalGb.toFixed(1)} GB</span>
-            <span className="text-[#7a929e]">（删除模型请在上方模型列表逐项确认，防止误删）</span>
+          <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs text-[#46616e] tabular-nums">
+            <div>
+              <span>合计占用：</span>
+              <span className="font-bold text-[#173342]">{formatBytes(totalBytes)}</span>
+              {storage && storage.diskFreeBytes > 0 && (
+                <span className="ml-2 text-[#7a929e]">
+                  磁盘可用 {formatBytes(storage.diskFreeBytes)}
+                </span>
+              )}
+            </div>
+            <span className="text-[10px] text-[#7a929e]">
+              清缓存不删模型、权利证据或正式导出
+            </span>
           </div>
-          <Progress value={Math.min(100, Math.round((totalGb / 36) * 100))} trackClassName="h-2" />
+          <Progress value={usagePct} trackClassName="h-2" />
         </div>
       </Card>
     </>

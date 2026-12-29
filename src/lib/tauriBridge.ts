@@ -9,18 +9,26 @@ import {
   type AppInfo,
   type BackupRecord,
   type BudgetState,
+  type BudgetSummary,
   type Category,
+  type ClearTempCacheResult,
+  type CloudApiTestResult,
   type CreateCategoryInput,
   type CreateEpisodeInput,
   type CreateProjectInput,
+  type CreationStatsSummary,
+  type CreatorProfile,
   type DeviceInfo,
   type EditSummary,
   type EdlDocument,
   type Episode,
   type ExportOptionsInput,
   type ExportPlaceholderResult,
+  type ExportQualityReport,
   type ExportRecord,
   type ExportTaskStartResult,
+  type ExternalAgentInfo,
+  type ExternalAgentPatch,
   type Material,
   type MaterialStatus,
   type ModelActionResult,
@@ -35,7 +43,10 @@ import {
   type ReconcileReport,
   type RestoreBackupResult,
   type RetryCrawlResult,
+  type RightsStatus,
   type RustAppSettings,
+  type SaveCloudApiConfigResult,
+  type ScriptCandidatesResult,
   type ScriptLine,
   type SecretInfo,
   type SegmentSnapshotInput,
@@ -44,6 +55,7 @@ import {
   type SidecarLogEvent,
   type SidecarStatusInfo,
   type SplitSegmentResult,
+  type StorageSummary,
   type StyleProfile,
   type StyleProgressEvent,
   type TaskProgressEvent,
@@ -51,11 +63,13 @@ import {
   type TaskStatus,
   type TauriCommands,
   type UpdateCategoryInput,
+  type UpdateCreatorProfileInput,
   type UpdateEpisodeInput,
   type UpdateExportMetadataInput,
   type UpdateMaterialMetadataInput,
   type UpdateMaterialStatusInput,
   type VoicePreset,
+  type VoicePreviewResult,
   type WorkbenchSummary,
   type YoutubeCandidate,
 } from './tauriBindings'
@@ -130,6 +144,15 @@ export const tauriApi = {
     }),
   addMaterialToPool: (input: AddMaterialInput): Promise<Material> =>
     tauriInvoke('add_material_to_pool', { input }),
+  importLocalMaterial: (params: {
+    projectId: string
+    filePath: string
+    materialId?: string
+    categoryId?: string
+    title?: string
+    rightsStatus?: RightsStatus
+    evidenceRef?: string
+  }): Promise<Material> => tauriInvoke('import_local_material', params),
   updateMaterialStatus: (input: UpdateMaterialStatusInput): Promise<Material> =>
     tauriInvoke('update_material_status', { input }),
   updateMaterialMetadata: (input: UpdateMaterialMetadataInput): Promise<Material> =>
@@ -153,11 +176,12 @@ export const tauriApi = {
 
   // Native file picker (rfd)
   pickFiles: (
-    kind: 'video' | 'audio' | 'image',
+    kind: 'video' | 'audio' | 'image' | 'executable' | 'directory',
     multiple = false
   ): Promise<string[]> => tauriInvoke('pick_files', { kind, multiple }),
-  pickFile: (kind: 'video' | 'audio' | 'image'): Promise<string | null> =>
-    tauriInvoke('pick_file', { kind }),
+  pickFile: (
+    kind: 'video' | 'audio' | 'image' | 'executable' | 'directory'
+  ): Promise<string | null> => tauriInvoke('pick_file', { kind }),
 
   // NEW-03: Style training
   runStyleTraining: (params: {
@@ -217,7 +241,15 @@ export const tauriApi = {
       scriptId,
       ...(instruction ? { instruction } : {}),
     }),
+  generateScriptCandidates: (params: {
+    segmentId: string
+    instruction?: string
+    draft?: string
+  }): Promise<ScriptCandidatesResult> => tauriInvoke('generate_script_candidates', params),
   listVoicePresets: (): Promise<VoicePreset[]> => tauriInvoke('list_voice_presets'),
+  syncVoicePresets: (): Promise<VoicePreset[]> => tauriInvoke('sync_voice_presets'),
+  previewVoice: (voiceId: string, text?: string): Promise<VoicePreviewResult> =>
+    tauriInvoke('preview_voice', text ? { voiceId, text } : { voiceId }),
 
   // Settings
   getSettings: (): Promise<RustAppSettings> => tauriInvoke('get_settings'),
@@ -238,6 +270,23 @@ export const tauriApi = {
   getQueueState: (): Promise<QueueState> => tauriInvoke('get_queue_state'),
   getBudgetState: (projectId: string): Promise<BudgetState> =>
     tauriInvoke('get_budget_state', { projectId }),
+  getBudgetSummary: (): Promise<BudgetSummary> => tauriInvoke('get_budget_summary'),
+  getCreatorProfile: (): Promise<CreatorProfile> => tauriInvoke('get_creator_profile'),
+  updateCreatorProfile: (input: UpdateCreatorProfileInput): Promise<CreatorProfile> =>
+    tauriInvoke('update_creator_profile', { input }),
+  getCreationStats: (projectId?: string): Promise<CreationStatsSummary> =>
+    tauriInvoke('get_creation_stats', projectId ? { projectId } : {}),
+  getExportQualityReport: (materialId: string): Promise<ExportQualityReport> =>
+    tauriInvoke('get_export_quality_report', { materialId }),
+  saveCloudApiConfig: (params: {
+    baseUrl?: string
+    model?: string
+    enabled: boolean
+  }): Promise<SaveCloudApiConfigResult> => tauriInvoke('save_cloud_api_config', params),
+  testCloudApiConnection: (params?: {
+    baseUrl?: string
+    model?: string
+  }): Promise<CloudApiTestResult> => tauriInvoke('test_cloud_api_connection', params ?? {}),
 
   // Backups & Restore (RS-04)
   createBackup: (note?: string, destDir?: string): Promise<BackupRecord> =>
@@ -292,6 +341,9 @@ export const tauriApi = {
     text: string
     voiceId?: string
     regenerate?: boolean
+    speed?: number
+    pitch?: number
+    pauseMs?: number
   }): Promise<TaskRecord> => tauriInvoke('generate_segment_voice', params),
   reconcileTasks: (): Promise<ReconcileReport> => tauriInvoke('reconcile_tasks'),
   updateExportMetadata: (input: UpdateExportMetadataInput): Promise<ExportRecord> =>
@@ -317,6 +369,18 @@ export const tauriApi = {
   verifyModel: (modelId: string): Promise<ModelActionResult> =>
     tauriInvoke('verify_model', { modelId }),
   openModelsDir: (): Promise<string> => tauriInvoke('open_models_dir'),
+  getStorageSummary: (): Promise<StorageSummary> => tauriInvoke('get_storage_summary'),
+  clearTempCache: (): Promise<ClearTempCacheResult> => tauriInvoke('clear_temp_cache'),
+
+  // External CLI Agents (Codex / AGY)
+  listExternalAgents: (): Promise<ExternalAgentInfo[]> => tauriInvoke('list_external_agents'),
+  updateExternalAgentConfig: (
+    agentId: string,
+    patch: ExternalAgentPatch
+  ): Promise<ExternalAgentInfo> =>
+    tauriInvoke('update_external_agent_config', { agentId, patch }),
+  checkExternalAgent: (agentId: string): Promise<ExternalAgentInfo> =>
+    tauriInvoke('check_external_agent', { agentId }),
 
   // Event Subscriptions
   onTaskProgress: (handler: (event: TaskProgressEvent) => void): Promise<UnlistenFn> =>

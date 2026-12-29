@@ -145,9 +145,9 @@ def test_auth_path_binding_and_rights(source, tmp_path, rights):
         assert not any(voice["available"] for voice in voices)
         assert [(voice["status"], voice["licenseStatus"]) for voice in voices] == [
             ("preset", "unverified"), ("preset", "verified"), ("preset", "verified"),
-            ("unverified", "unverified"),
+            ("preset", "verified"),
         ]
-        assert [voice["speakerId"] for voice in voices[1:3]] == [3, 58]
+        assert [voice["speakerId"] for voice in voices[1:]] == [3, 58, 59]
         for path in (source, allowed / "escape", allowed / ".." / source.name):
             with pytest.raises(HTTPError) as exc:
                 get_json(base, "/tasks", {"kind": "media.probe", "payload": {"path": str(path)}})
@@ -294,6 +294,7 @@ def test_health_reports_actual_tool_failure(tmp_path):
         health = get_json(base, "/health", token="")
     assert health["service"] == "docuvideo-engine" and health["version"]
     assert health["ffmpegOk"] is False
+    assert health["cloud"] == {"enabled": False, "configured": False, "available": False}
     assert set(health["models"]) == {"vlm", "llm", "asr", "tts"}
     assert health["models"]["tts"] == {
         "configured": True, "available": False, "model": "piper:zh_CN-huayan-medium",
@@ -397,7 +398,7 @@ def test_kokoro_catalog_and_synthesis_routes(tmp_path, monkeypatch):
                     allowed_roots=str(tmp_path))
     with serving(SidecarServer(config)) as base:
         voices = {voice["id"]: voice for voice in get_json(base, "/voices")["voices"]}
-        for voice_id, speaker_id in (("voice-warm-female", 3), ("voice-casual-host", 58)):
+        for voice_id, speaker_id in (("voice-warm-female", 3), ("voice-casual-host", 58), ("voice-news-anchor", 59)):
             assert voices[voice_id]["available"] and voices[voice_id]["speakerId"] == speaker_id
             submitted = get_json(base, "/tasks", {"kind": "pipeline.voice", "payload": {
                 "voiceId": voice_id, "segment": {"id": "c", "confirmed": True, "text": "清晨。"},
@@ -408,4 +409,3 @@ def test_kokoro_catalog_and_synthesis_routes(tmp_path, monkeypatch):
             assert terminal["status"] == "completed"
             assert terminal["result"]["modelVersion"] == voices[voice_id]["sourceModel"]
             assert spoken[-1] == (voice_id, speaker_id)
-        assert not voices["voice-news-anchor"]["available"]

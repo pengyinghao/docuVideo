@@ -91,6 +91,9 @@ def segment_video(media, path, provider=None, *, material_id=None, sample_interv
                     "reasonType", "reason", "sceneSummary", "confidence",
                 )}
                 suggestion["modelVersion"] = str(visual.get("modelVersion", getattr(provider, "model", "local")))
+                for key in ("inferenceSource", "fallbackError"):
+                    if key in visual:
+                        suggestion[key] = visual[key]
                 if isinstance(visual.get("routedFrom"), str):
                     suggestion["routedFrom"] = visual["routedFrom"]
             except SidecarError as exc:

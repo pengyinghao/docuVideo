@@ -17,6 +17,10 @@ class Config:
     inference_url: str = ""
     vlm_model: str = ""
     llm_model: str = ""
+    cloud_enabled: str = ""
+    cloud_base_url: str = field(default="", repr=False)
+    cloud_model: str = field(default="", repr=False)
+    cloud_api_key: str = field(default="", repr=False)
     tts_url: str = ""
     whisper_path: str = ""
     asr_model: str = ""

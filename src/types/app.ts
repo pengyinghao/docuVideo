@@ -101,7 +101,10 @@ export interface CategoryItem {
   subtitle: string
   episodeCount: number
   publishedCount: number
+  exportedCount?: number
+  materialCount?: number
   latestEpisode: string
+  latestUpdatedAt?: string
   styleVersion: string
   totalViews: string
   avgCompletion: string
@@ -281,6 +284,8 @@ export interface BatchTaskItem {
   modelName?: string
   failureReason?: string
   memoryGb?: number
+  materialId?: string
+  isDemo?: boolean
 }
 
 export interface LocalModelItem {
@@ -317,6 +322,8 @@ export interface AppSettings {
   monthlyBudgetUsed: number
   apiConfigured: boolean
   cloudApiEnabled: boolean
+  cloudApiBaseUrl?: string
+  cloudApiModel?: string
   deviceProfile: string
   localServiceRunning: boolean
   localServicePort: number
@@ -327,6 +334,7 @@ export interface AppSettings {
   ytManualFallback: boolean
   exportResolution: string
   rightsGateEnabled: boolean
+  maxHeavyConcurrency?: number
   exportSpeed?: number
   exportVertical?: boolean
   bgmPath?: string

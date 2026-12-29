@@ -3,7 +3,7 @@ import { SidebarNav } from './SidebarNav'
 import { TopHeader } from './TopHeader'
 import { CreateProjectDialog } from './CreateProjectDialog'
 import { ToastBanner } from './ToastBanner'
-import type { CategoryItem, PageId, ProjectAccount, ToastNotice, UserProfile } from '@/types/app'
+import type { BatchTaskItem, CategoryItem, PageId, ProjectAccount, ToastNotice, UserProfile } from '@/types/app'
 
 interface AppShellProps {
     activePage: PageId
@@ -19,6 +19,8 @@ interface AppShellProps {
     budgetUsed: number
     budgetLimit: number
     taskCount: number
+    tasks?: BatchTaskItem[]
+    isTauri?: boolean
     toast: ToastNotice | null
     children: React.ReactNode
 }
@@ -37,6 +39,8 @@ export function AppShell({
     budgetUsed,
     budgetLimit,
     taskCount,
+    tasks = [],
+    isTauri = false,
     toast,
     children,
 }: AppShellProps) {
@@ -66,6 +70,8 @@ export function AppShell({
                     userProfile={userProfile}
                     budgetUsed={budgetUsed}
                     budgetLimit={budgetLimit}
+                    tasks={tasks}
+                    isTauri={isTauri}
                 />
 
                 <main className="relative flex-1 overflow-x-hidden overflow-y-auto px-4 py-4 xl:px-7 xl:py-6">

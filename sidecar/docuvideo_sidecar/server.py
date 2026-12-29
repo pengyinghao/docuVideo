@@ -19,11 +19,11 @@ from .media.ffmpeg import Media
 from .models import delete_model, download_model, list_models, verify_model
 from .pipeline.export import export_package
 from .pipeline.ingest import Ingest
-from .pipeline.providers import LocalHTTPProvider
+from .pipeline.providers import CloudProvider, LocalHTTPProvider, RoutedProvider
 from .pipeline.script import generate_script_candidates
 from .pipeline.segment import segment_video
 from .pipeline.style import analyze_style
-from .pipeline.subtitle import FasterWhisperProvider, align_segment, force_align, srt
+from .pipeline.subtitle import FasterWhisperProvider, align_segment, srt
 from .pipeline.voice import (DEFAULT_VOICE, KokoroProvider, LocalTTSProvider, PiperProvider, naturalness_check,
                              synthesize, voice_catalog)
 from .tasks import TaskManager
@@ -31,9 +31,10 @@ from .tasks import TaskManager
 LOG = logging.getLogger(__name__)
 
 
-def operations(media):
+def operations(media, cloud=None):
     config = media.config
     ingest = Ingest(media)
+    cloud = cloud if cloud is not None else CloudProvider(config)
     vlm = LocalHTTPProvider(config.inference_url, config.vlm_model, work_dir=config.work_dir)
     llm = LocalHTTPProvider(config.inference_url, config.llm_model, work_dir=config.work_dir)
     piper = PiperProvider(config, media)
@@ -68,18 +69,32 @@ def operations(media):
         return ingest.search(payload.get("query"), payload.get("limit", 10),
                              project_id=payload.get("projectId"), cancel_event=cancel)
 
+    def model_provider(local, payload):
+        for key in ("useCloud", "allowCloudFallback"):
+            require(key not in payload or type(payload[key]) is bool, f"{key} must be boolean")
+        cloud_first = payload.get("useCloud", False)
+        local_configured = bool(local.url and local.model)
+        if payload.get("useModel") is False:
+            return None
+        if cloud.enabled and (cloud_first or (cloud.configured and payload.get("allowCloudFallback", True))):
+            return RoutedProvider(local, cloud, cloud_first=cloud_first,
+                                  local_fallback=payload.get("allowFallback", True))
+        if cloud_first:
+            if payload.get("allowFallback", True) and local_configured:
+                return RoutedProvider(local, cloud, cloud_first=True, local_fallback=True)
+            return cloud
+        return local if payload.get("useModel", local_configured) else None
+
     def segment(payload, progress, cancel):
-        use_model = payload.get("useModel", bool(config.inference_url and config.vlm_model))
         return segment_video(
-            media, payload["path"], vlm if use_model else None, material_id=payload.get("materialId"),
+            media, payload["path"], model_provider(vlm, payload), material_id=payload.get("materialId"),
             sample_interval=payload.get("sampleInterval", 1), progress=progress, cancel_event=cancel,
             allow_fallback=payload.get("allowFallback", True),
         )
 
     def script(payload, _progress, cancel):
-        use_model = payload.get("useModel", bool(config.inference_url and config.llm_model))
         return generate_script_candidates(
-            payload["segment"], llm if use_model else None, confirmed=payload.get("planConfirmed"),
+            payload["segment"], model_provider(llm, payload), confirmed=payload.get("planConfirmed"),
             authorized_notes=payload.get("authorizedNotes", ""), draft=payload.get("draft", ""),
             chars_per_sec=payload.get("charsPerSec", 3.5), pause_sec=payload.get("pauseSec", 0),
             allow_fallback=payload.get("allowFallback", True), cancel_event=cancel,
@@ -95,8 +110,6 @@ def operations(media):
                           cancel_event=cancel)
 
     def subtitle(payload, _progress, cancel):
-        if payload.get("alignment") == "forced":
-            force_align(payload["text"], payload.get("audioPath"))
         result = align_segment(media, payload, provider=asr, cancel_event=cancel)
         return result | {"srt": srt(result["cues"])}
 
@@ -151,6 +164,7 @@ class SidecarServer(ThreadingHTTPServer):
     def __init__(self, config, *, media=None):
         self.config = config
         self.media = media or Media(config)
+        self.cloud = CloudProvider(config)
         roots = [Path(root) for root in config.allowed_roots.split(":") if root]
         require((not config.allowed_roots or roots) and all(root.is_absolute() for root in roots),
                 "Allowed roots must be absolute")
@@ -160,7 +174,7 @@ class SidecarServer(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", config.port), Handler)
         self.callback = RustCallback(config.callback_url, config.callback_token or config.token)
         self.tasks = TaskManager(
-            operations(self.media), self.callback.task_event if config.callback_url else None,
+            operations(self.media, self.cloud), self.callback.task_event if config.callback_url else None,
             self.publish_result if config.callback_url else None, bind_payload=self.bind_payload,
             max_pending=config.max_pending,
             max_completed=config.max_completed, max_events=config.max_events,
@@ -243,7 +257,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "GET" and parts == ["health"]:
             self._json(200, {"status": "ok", "service": "docuvideo-engine", "version": __version__,
                              "ffmpegOk": self.server.media.available(),
-                             "models": self.server.config.models()})
+                             "models": self.server.config.models(), "cloud": self.server.cloud.health()})
             return
         token = self.server.config.token or self.server.config.callback_token
         require(token, "No sidecar token is configured", "UNAUTHORIZED")

@@ -6,7 +6,7 @@ import { ScriptVoicePanel } from '@/components/features/workbench/ScriptVoicePan
 import { MultiTrackTimeline } from '@/components/features/workbench/MultiTrackTimeline'
 import { useTimelinePlayer } from '@/hooks/useTimelinePlayer'
 import { getEdlTotals } from '@/lib/edl'
-import type { ModelStatusSummary } from '@/lib/tauriBindings'
+import type { ModelStatusSummary, ScriptCandidatesResult, TaskRecord } from '@/lib/tauriBindings'
 import type { ToastNotice, VoicePresetItem, WorkbenchChapter } from '@/types/app'
 
 interface WorkbenchPageProps {
@@ -14,6 +14,9 @@ interface WorkbenchPageProps {
   categoryName: string
   episodeTitle?: string
   defaultVoiceId: string
+  defaultVoiceSpeed?: number
+  defaultPauseLevel?: number
+  defaultEmotionLevel?: number
   voicePresets?: VoicePresetItem[]
   chapters: WorkbenchChapter[]
   canUndo: boolean
@@ -23,6 +26,22 @@ interface WorkbenchPageProps {
   isTauri?: boolean
   modelStatus?: ModelStatusSummary | null
   onGoSettings?: () => void
+  onGenerateScriptCandidates?: (
+    segmentId: string,
+    instruction?: string,
+    draft?: string
+  ) => Promise<ScriptCandidatesResult>
+  onGenerateSegmentVoice?: (params: {
+    segmentId: string
+    text: string
+    voiceId?: string
+    regenerate?: boolean
+    speed?: number
+    pitch?: number
+    pauseMs?: number
+  }) => Promise<TaskRecord | null>
+  onReanalyze?: () => Promise<TaskRecord | null>
+  isAnalyzing?: boolean
   onUndo: () => void
   onRedo: () => void
   onToggleChapter: (id: string) => void
@@ -63,6 +82,9 @@ export function WorkbenchPage({
   categoryName,
   episodeTitle,
   defaultVoiceId,
+  defaultVoiceSpeed,
+  defaultPauseLevel,
+  defaultEmotionLevel,
   voicePresets,
   chapters,
   canUndo,
@@ -72,6 +94,10 @@ export function WorkbenchPage({
   isTauri = false,
   modelStatus = null,
   onGoSettings,
+  onGenerateScriptCandidates,
+  onGenerateSegmentVoice,
+  onReanalyze,
+  isAnalyzing = false,
   onUndo,
   onRedo,
   onToggleChapter,
@@ -231,6 +257,9 @@ export function WorkbenchPage({
             activeChapter?.sceneSummary ?? '请选择左侧删减建议分段查看画面简述。'
           }
           selectedVoiceId={defaultVoiceId}
+          defaultVoiceSpeed={defaultVoiceSpeed}
+          defaultPauseLevel={defaultPauseLevel}
+          defaultEmotionLevel={defaultEmotionLevel}
           voicePresets={voicePresets}
           auditioningChapterId={player.auditioningChapterId}
           isTauri={isTauri}
@@ -241,6 +270,8 @@ export function WorkbenchPage({
           onUpdateChapterScript={onUpdateChapterScript}
           onToggleChapter={onToggleChapter}
           onAuditionChapter={player.auditionChapterAudio}
+          onGenerateScriptCandidates={onGenerateScriptCandidates}
+          onGenerateSegmentVoice={onGenerateSegmentVoice}
           onNotify={onNotify}
         />
       </div>
@@ -274,6 +305,8 @@ export function WorkbenchPage({
         onMoveChapterStep={onMoveChapterStep}
         onToggleOriginalMuted={() => setOriginalMuted((m) => !m)}
         onAuditionChapter={player.auditionChapterAudio}
+        onReanalyze={onReanalyze}
+        isAnalyzing={isAnalyzing}
         onNotify={onNotify}
       />
     </div>

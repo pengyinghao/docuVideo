@@ -277,6 +277,14 @@
         "style": "口语主持",
         "speaker": "zm_009",
         "speakerId": 58
+      },
+      {
+        "id": "voice-news-anchor",
+        "name": "新闻播报",
+        "gender": "male",
+        "style": "新闻播报",
+        "speaker": "zm_010",
+        "speakerId": 59
       }
     ]
   }

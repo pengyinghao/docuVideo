@@ -190,6 +190,32 @@ pub fn add_material_to_pool(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn import_local_material(
+    state: State<'_, AppState>,
+    project_id: String,
+    file_path: String,
+    material_id: Option<String>,
+    category_id: Option<String>,
+    title: Option<String>,
+    rights_status: Option<crate::models::RightsStatus>,
+    evidence_ref: Option<String>,
+) -> AppResult<Material> {
+    state
+        .executor
+        .import_local_material(
+            &project_id,
+            &file_path,
+            material_id.as_deref(),
+            category_id.as_deref(),
+            title.as_deref(),
+            rights_status,
+            evidence_ref.as_deref(),
+        )
+        .await
+}
+
+#[tauri::command]
 pub fn update_material_status(
     state: State<'_, AppState>,
     input: UpdateMaterialStatusInput,
@@ -326,7 +352,14 @@ pub fn trigger_material_crawl(
     state: State<'_, AppState>,
     material_id: String,
 ) -> AppResult<TaskRecord> {
+    let settings = state.repo.get_settings()?;
     let mat = state.repo.get_material(&material_id)?;
+    if settings.rights_gate_enabled && mat.rights_status == crate::models::RightsStatus::Restricted {
+        return Err(crate::error::AppError::rights_blocked(format!(
+            "抓取被权利门禁拦截：素材「{}」当前权利状态为 restricted",
+            mat.title
+        )));
+    }
     if mat.status == MaterialStatus::Candidate {
         let _ = state.repo.update_material_status(UpdateMaterialStatusInput {
             material_id: material_id.clone(),
@@ -345,6 +378,10 @@ pub fn trigger_material_crawl(
         payload: Some(serde_json::json!({
             "sourceUrl": mat.source_url,
             "videoOnly": true,
+            "quality": settings.yt_quality,
+            "manualFallback": settings.yt_manual_fallback,
+            "maxConcurrency": settings.max_heavy_concurrency,
+            "rightsGateEnabled": settings.rights_gate_enabled,
         })),
         priority: Some(50),
         estimated_cost: None,
@@ -360,10 +397,13 @@ pub async fn trigger_workbench_analyze(
 ) -> AppResult<TaskRecord> {
     let mat = state.repo.get_material(&material_id)?;
     let client = state.executor.sidecar_client()?;
-    state
-        .model_manager
-        .ensure_roles_ready(&client, &["vlm"], "画面分析")
-        .await?;
+    let cloud_active = state.refresh_cloud_fallback_flag();
+    if !cloud_active {
+        state
+            .model_manager
+            .ensure_roles_ready(&client, &["vlm"], "画面分析")
+            .await?;
+    }
     let settings = state.repo.get_settings()?;
     let model_hint = settings
         .models
@@ -389,12 +429,16 @@ pub async fn trigger_workbench_analyze(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn generate_segment_voice(
     state: State<'_, AppState>,
     segment_id: String,
     text: String,
     voice_id: Option<String>,
     regenerate: Option<bool>,
+    speed: Option<f64>,
+    pitch: Option<f64>,
+    pause_ms: Option<i32>,
 ) -> AppResult<TaskRecord> {
     let settings = state.repo.get_settings()?;
     let target_voice = voice_id
@@ -409,6 +453,11 @@ pub async fn generate_segment_voice(
         .ensure_roles_ready(&client, &["tts"], "配音合成")
         .await?;
     let seg = state.repo.get_workbench_segment(&segment_id)?;
+    let eff_speed = speed.unwrap_or(settings.default_voice_speed).clamp(0.25, 4.0);
+    let eff_pitch = pitch.unwrap_or(0.0).clamp(-24.0, 24.0);
+    let eff_pause_ms = pause_ms
+        .unwrap_or_else(|| (settings.default_pause_level.clamp(0, 100)) * 8)
+        .clamp(0, 5000);
     let task = state.tasks.enqueue(CreateTaskInput {
         project_id: seg.project_id,
         material_id: Some(seg.material_id),
@@ -421,6 +470,9 @@ pub async fn generate_segment_voice(
             "text": text,
             "voiceId": preset.id,
             "regenerate": regenerate.unwrap_or(false),
+            "speed": eff_speed,
+            "pitch": eff_pitch,
+            "pauseMs": eff_pause_ms,
         })),
         priority: Some(65),
         estimated_cost: None,
@@ -568,10 +620,13 @@ pub async fn regenerate_script(
     instruction: Option<String>,
 ) -> AppResult<ScriptLine> {
     let client = state.executor.sidecar_client()?;
-    state
-        .model_manager
-        .ensure_roles_ready(&client, &["llm"], "文案生成")
-        .await?;
+    let cloud_active = state.refresh_cloud_fallback_flag();
+    if !cloud_active {
+        state
+            .model_manager
+            .ensure_roles_ready(&client, &["llm"], "文案生成")
+            .await?;
+    }
     state
         .executor
         .regenerate_script_now(&script_id, instruction)
@@ -579,8 +634,49 @@ pub async fn regenerate_script(
 }
 
 #[tauri::command]
+pub async fn generate_script_candidates(
+    state: State<'_, AppState>,
+    segment_id: String,
+    instruction: Option<String>,
+    draft: Option<String>,
+) -> AppResult<crate::models::ScriptCandidatesResult> {
+    let client = state.executor.sidecar_client()?;
+    let cloud_active = state.refresh_cloud_fallback_flag();
+    if !cloud_active {
+        state
+            .model_manager
+            .ensure_roles_ready(&client, &["llm"], "AI 辅助润色")
+            .await?;
+    }
+    state
+        .executor
+        .generate_script_candidates_now(&segment_id, instruction, draft)
+        .await
+}
+
+#[tauri::command]
 pub fn list_voice_presets(state: State<'_, AppState>) -> AppResult<Vec<VoicePreset>> {
     state.repo.list_voice_presets()
+}
+
+#[tauri::command]
+pub async fn sync_voice_presets(state: State<'_, AppState>) -> AppResult<Vec<VoicePreset>> {
+    match state.executor.sync_voices_from_sidecar().await {
+        Ok(list) => Ok(list),
+        Err(_) => state.repo.list_voice_presets(),
+    }
+}
+
+#[tauri::command]
+pub async fn preview_voice(
+    state: State<'_, AppState>,
+    voice_id: String,
+    text: Option<String>,
+) -> AppResult<crate::models::VoicePreviewResult> {
+    state
+        .executor
+        .preview_voice(&voice_id, text.as_deref())
+        .await
 }
 
 // ---------------------------------------------------------------------------
@@ -664,6 +760,111 @@ pub fn get_budget_state(
     state.tasks.get_budget_state(&project_id)
 }
 
+#[tauri::command]
+pub fn get_budget_summary(
+    state: State<'_, AppState>,
+) -> AppResult<crate::models::BudgetSummary> {
+    state.repo.get_budget_summary()
+}
+
+#[tauri::command]
+pub fn get_creator_profile(
+    state: State<'_, AppState>,
+) -> AppResult<crate::models::CreatorProfile> {
+    state.repo.get_creator_profile()
+}
+
+#[tauri::command]
+pub fn update_creator_profile(
+    state: State<'_, AppState>,
+    input: crate::models::UpdateCreatorProfileInput,
+) -> AppResult<crate::models::CreatorProfile> {
+    state.repo.update_creator_profile(input)
+}
+
+#[tauri::command]
+pub fn get_creation_stats(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+) -> AppResult<crate::models::CreationStatsSummary> {
+    state.repo.get_creation_stats(project_id.as_deref())
+}
+
+#[tauri::command]
+pub fn get_export_quality_report(
+    state: State<'_, AppState>,
+    material_id: String,
+) -> AppResult<crate::models::ExportQualityReport> {
+    state.repo.get_export_quality_report(&material_id)
+}
+
+#[tauri::command]
+pub fn save_cloud_api_config(
+    state: State<'_, AppState>,
+    base_url: Option<String>,
+    model: Option<String>,
+    enabled: bool,
+) -> AppResult<crate::cloud_api::SaveCloudApiConfigResult> {
+    let settings = crate::cloud_api::save_cloud_api_config(
+        &state.repo,
+        &state.secrets,
+        base_url,
+        model,
+        enabled,
+    )?;
+    let cloud_env_active = state.refresh_cloud_fallback_flag();
+
+    // If the sidecar runtime stack is currently running, restart bridge/engine so fresh
+    // `DOCUVIDEO_CLOUD_*` env vars take effect immediately (no secret ever logged).
+    let was_running = state
+        .sidecar
+        .status(TRUSTED_SIDECAR_NAME)
+        .map(|s| s.state == crate::sidecar::SidecarState::Running)
+        .unwrap_or(false);
+    let mut sidecar_restarted = false;
+    let message = if was_running {
+        state.sidecar.stop_all();
+        match state.try_start_sidecar() {
+            Ok(_) => {
+                sidecar_restarted = true;
+                spawn_post_start_reconcile(state.executor.clone());
+                if cloud_env_active {
+                    "云端配置已保存，已重启 bridge/engine 并注入云端回退环境变量（密钥仅存钥匙串/内存）"
+                        .to_string()
+                } else {
+                    "云端配置已保存，已重启 bridge/engine（当前为纯本地模式，未注入云端密钥）"
+                        .to_string()
+                }
+            }
+            Err(err) => format!(
+                "云端配置已保存，但自动重启 sidecar 失败（{}），请手动重启服务使配置生效",
+                err.message
+            ),
+        }
+    } else if cloud_env_active {
+        "云端配置已保存，下次启动 sidecar 时将自动注入云端回退环境变量（密钥仅存钥匙串/内存）"
+            .to_string()
+    } else {
+        "云端配置已保存（当前默认关闭，纯本地模式）".to_string()
+    };
+
+    Ok(crate::cloud_api::SaveCloudApiConfigResult {
+        settings,
+        sidecar_restarted,
+        cloud_env_active,
+        message,
+    })
+}
+
+#[tauri::command]
+pub async fn test_cloud_api_connection(
+    state: State<'_, AppState>,
+    base_url: Option<String>,
+    model: Option<String>,
+) -> AppResult<crate::cloud_api::CloudApiTestResult> {
+    crate::cloud_api::test_cloud_api_connection(&state.repo, &state.secrets, base_url, model).await
+}
+
 // ---------------------------------------------------------------------------
 // Backups & Restore (RS-04)
 // ---------------------------------------------------------------------------
@@ -705,7 +906,11 @@ pub fn set_secret(
     key: String,
     value: String,
 ) -> AppResult<SecretInfo> {
-    state.secrets.set_secret(&key, &value)
+    let res = state.secrets.set_secret(&key, &value)?;
+    if key == crate::cloud_api::CLOUD_API_SECRET_KEY {
+        let _ = state.refresh_cloud_fallback_flag();
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -715,7 +920,11 @@ pub fn get_secret(state: State<'_, AppState>, key: String) -> AppResult<SecretIn
 
 #[tauri::command]
 pub fn delete_secret(state: State<'_, AppState>, key: String) -> AppResult<()> {
-    state.secrets.delete_secret(&key)
+    state.secrets.delete_secret(&key)?;
+    if key == crate::cloud_api::CLOUD_API_SECRET_KEY {
+        let _ = state.refresh_cloud_fallback_flag();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -765,9 +974,15 @@ pub async fn start_export_task(
     export_options: Option<ExportOptionsInput>,
 ) -> AppResult<ExportTaskStartResult> {
     let client = state.executor.sidecar_client()?;
+    let cloud_active = state.refresh_cloud_fallback_flag();
+    let required_roles: Vec<&str> = if cloud_active {
+        vec!["asr", "tts"]
+    } else {
+        vec!["vlm", "llm", "asr", "tts"]
+    };
     state
         .model_manager
-        .ensure_roles_ready(&client, &["vlm", "llm", "asr", "tts"], "成片导出")
+        .ensure_roles_ready(&client, &required_roles, "成片导出")
         .await?;
     state
         .executor
@@ -847,8 +1062,30 @@ pub async fn check_sidecar_health(state: State<'_, AppState>) -> AppResult<Sidec
         state.sidecar.probe_bridge_health(&bridge_url, 1500),
     );
     let mut health = engine_res?;
+    let cloud_key_exists = state
+        .secrets
+        .get_secret_info(crate::cloud_api::CLOUD_API_SECRET_KEY)
+        .map(|i| i.exists)
+        .unwrap_or(false);
+    let cloud_configured = settings
+        .cloud_api_base_url
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        && settings
+            .cloud_api_model
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        && cloud_key_exists;
     health.ollama = Some(ollama_status);
     health.bridge = Some(bridge_status);
+    // Align with Python `/health` `cloud.{enabled,configured,available}` when provided (no outbound probe).
+    health.cloud_enabled = health.cloud_enabled.or(Some(settings.cloud_api_enabled));
+    health.cloud_configured = health.cloud_configured.or(Some(cloud_configured));
+    health.cloud_available = health
+        .cloud_available
+        .or(Some(settings.cloud_api_enabled && cloud_configured));
     Ok(health)
 }
 
@@ -943,4 +1180,78 @@ pub async fn verify_model(
 #[tauri::command]
 pub fn open_models_dir(state: State<'_, AppState>) -> AppResult<String> {
     state.model_manager.open_models_dir()
+}
+
+// ---------------------------------------------------------------------------
+// Storage Summary & Safe Temp Cache Cleanup
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn get_storage_summary(
+    state: State<'_, AppState>,
+) -> AppResult<crate::model_manager::StorageSummary> {
+    let settings = state.repo.get_settings()?;
+    let sidecar_models = match state.executor.sidecar_client() {
+        Ok(client) => state
+            .model_manager
+            .list_models(&client)
+            .await
+            .ok()
+            .map(|r| r.models),
+        Err(_) => None,
+    };
+    Ok(crate::model_manager::compute_storage_summary(
+        &state.data_dir,
+        &settings,
+        sidecar_models.as_deref(),
+    ))
+}
+
+#[tauri::command]
+pub async fn clear_temp_cache(
+    state: State<'_, AppState>,
+) -> AppResult<crate::model_manager::ClearTempCacheResult> {
+    let settings = state.repo.get_settings()?;
+    let sidecar_models = match state.executor.sidecar_client() {
+        Ok(client) => state
+            .model_manager
+            .list_models(&client)
+            .await
+            .ok()
+            .map(|r| r.models),
+        Err(_) => None,
+    };
+    crate::model_manager::clear_temp_cache_dirs(
+        &state.data_dir,
+        &settings,
+        sidecar_models.as_deref(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// External CLI Agents (Codex / AGY)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn list_external_agents(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<crate::external_agents::ExternalAgentInfo>> {
+    crate::external_agents::list_external_agents(&state.repo)
+}
+
+#[tauri::command]
+pub fn update_external_agent_config(
+    state: State<'_, AppState>,
+    agent_id: String,
+    patch: crate::external_agents::ExternalAgentPatch,
+) -> AppResult<crate::external_agents::ExternalAgentInfo> {
+    crate::external_agents::update_external_agent_config(&state.repo, &agent_id, patch)
+}
+
+#[tauri::command]
+pub async fn check_external_agent(
+    state: State<'_, AppState>,
+    agent_id: String,
+) -> AppResult<crate::external_agents::ExternalAgentInfo> {
+    crate::external_agents::check_external_agent(&state.repo, &agent_id).await
 }

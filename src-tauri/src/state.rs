@@ -77,6 +77,41 @@ impl AppState {
         self.file_picker.lock().ok().and_then(|g| g.clone())
     }
 
+    /// Returns true iff OpenAI-compatible cloud fallback is explicitly enabled, URL + model are set,
+    /// and the API key exists in OS keychain. Never returns or logs the secret value.
+    pub fn is_cloud_fallback_active(&self) -> bool {
+        let Ok(settings) = self.repo.get_settings() else {
+            return false;
+        };
+        if !settings.cloud_api_enabled {
+            return false;
+        }
+        let has_url = settings
+            .cloud_api_base_url
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let has_model = settings
+            .cloud_api_model
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if !has_url || !has_model {
+            return false;
+        }
+        self.secrets
+            .get_secret_info(crate::cloud_api::CLOUD_API_SECRET_KEY)
+            .map(|i| i.exists)
+            .unwrap_or(false)
+    }
+
+    /// Refreshes the cached cloud fallback flag on `TaskExecutor` so sidecar payloads stay aligned.
+    pub fn refresh_cloud_fallback_flag(&self) -> bool {
+        let active = self.is_cloud_fallback_active();
+        self.executor.set_cloud_fallback_active(active);
+        active
+    }
+
     pub fn set_callback_server(&self, server: InternalCallbackServer) {
         let info = server.info.clone();
         self.executor.set_token(info.token.clone());
@@ -117,18 +152,36 @@ impl AppState {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
 
-        let bridge_pairs = build_bridge_env_vars(
+        let mut bridge_pairs = build_bridge_env_vars(
             &self.data_dir,
             &settings,
             DEFAULT_OLLAMA_URL,
             cb_info.as_ref(),
         );
+        let mut engine_pairs =
+            build_sidecar_env_vars(&self.data_dir, &settings, cb_info.as_ref());
+
+        // Inject OpenAI-compatible cloud fallback env vars ONLY when explicitly enabled
+        // and baseUrl + model + OS Keychain key are all present. Never logged or stored in SQLite.
+        if settings.cloud_api_enabled {
+            let cloud_key = self
+                .secrets
+                .get_secret_plaintext_internal(crate::cloud_api::CLOUD_API_SECRET_KEY)
+                .ok()
+                .flatten();
+            let cloud_env =
+                crate::cloud_api::build_cloud_env_vars(&settings, cloud_key.as_deref());
+            if !cloud_env.is_empty() {
+                bridge_pairs.extend(cloud_env.clone());
+                engine_pairs.extend(cloud_env);
+            }
+        }
+
         let bridge_refs: Vec<(&str, &str)> = bridge_pairs
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
 
-        let engine_pairs = build_sidecar_env_vars(&self.data_dir, &settings, cb_info.as_ref());
         let engine_refs: Vec<(&str, &str)> = engine_pairs
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))

@@ -1,11 +1,13 @@
 pub mod backup;
 pub mod callback;
+pub mod cloud_api;
 pub mod commands;
 pub mod db;
 pub mod device;
 pub mod edl;
 pub mod error;
 pub mod executor;
+pub mod external_agents;
 pub mod file_picker;
 pub mod migrations;
 pub mod model_manager;
@@ -90,6 +92,7 @@ pub fn run() {
                 model_manager,
                 Some(log_forwarder),
             );
+            let _ = app_state.refresh_cloud_fallback_flag();
 
             // Start loopback-only internal HTTP callback server so Python sidecar can push progress/results
             // while Rust remains the sole SQLite writer.
@@ -143,6 +146,7 @@ pub fn run() {
             commands::queue_episodes,
             commands::list_materials,
             commands::add_material_to_pool,
+            commands::import_local_material,
             commands::update_material_status,
             commands::update_material_metadata,
             commands::retry_crawl,
@@ -169,7 +173,10 @@ pub fn run() {
             commands::update_script,
             commands::upsert_script_for_segment,
             commands::regenerate_script,
+            commands::generate_script_candidates,
             commands::list_voice_presets,
+            commands::sync_voice_presets,
+            commands::preview_voice,
             commands::get_settings,
             commands::update_settings,
             commands::list_tasks,
@@ -180,6 +187,13 @@ pub fn run() {
             commands::dispatch_next_task,
             commands::get_queue_state,
             commands::get_budget_state,
+            commands::get_budget_summary,
+            commands::get_creator_profile,
+            commands::update_creator_profile,
+            commands::get_creation_stats,
+            commands::get_export_quality_report,
+            commands::save_cloud_api_config,
+            commands::test_cloud_api_connection,
             commands::create_backup,
             commands::list_backups,
             commands::restore_backup,
@@ -210,6 +224,11 @@ pub fn run() {
             commands::delete_model,
             commands::verify_model,
             commands::open_models_dir,
+            commands::get_storage_summary,
+            commands::clear_temp_cache,
+            commands::list_external_agents,
+            commands::update_external_agent_config,
+            commands::check_external_agent,
         ])
         .build(tauri::generate_context!())
         .expect("error while building docuVideo Tauri application")

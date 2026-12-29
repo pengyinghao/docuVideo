@@ -1,8 +1,10 @@
-import { BarChart3, Flame, Play } from 'lucide-react'
+import { CheckCircle2, FolderOpen, Play } from 'lucide-react'
 import { PageBanner } from '@/components/shared/PageBanner'
 import type { CategoryItem } from '@/types/app'
 
 export function CategoryBanner({ category }: { category: CategoryItem }) {
+  const exportedCount = category.exportedCount ?? category.publishedCount
+  const materialCount = category.materialCount ?? 0
   return (
     <PageBanner>
       <div className="flex items-center gap-4">
@@ -18,7 +20,9 @@ export function CategoryBanner({ category }: { category: CategoryItem }) {
               {category.episodeCount}集
             </span>
           </h1>
-          <p className="mt-1.5 text-sm text-[#5a7280]">{category.subtitle}</p>
+          <p className="mt-1.5 text-sm text-[#5a7280]">
+            {category.subtitle} · 风格 {category.styleVersion}
+          </p>
         </div>
       </div>
 
@@ -39,24 +43,24 @@ export function CategoryBanner({ category }: { category: CategoryItem }) {
 
         <div className="flex items-center gap-3">
           <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/90 text-[#0e9f8a] shadow-xs">
-            <BarChart3 className="h-5 w-5" />
+            <FolderOpen className="h-5 w-5" />
           </span>
           <div>
-            <div className="text-xs text-[#617981]">总播放量</div>
+            <div className="text-xs text-[#617981]">关联素材</div>
             <div className="text-base font-bold text-[#173342] tabular-nums">
-              {category.totalViews}
+              {materialCount} 条
             </div>
           </div>
         </div>
 
         <div className="flex items-center gap-3">
-          <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/90 text-[#e67838] shadow-xs">
-            <Flame className="h-5 w-5 fill-current" />
+          <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/90 text-[#0e9f8a] shadow-xs">
+            <CheckCircle2 className="h-5 w-5" />
           </span>
           <div>
-            <div className="text-xs text-[#617981]">平均完播率</div>
+            <div className="text-xs text-[#617981]">已导出 / 发布</div>
             <div className="text-base font-bold text-[#173342] tabular-nums">
-              {category.avgCompletion}
+              {exportedCount} 集
             </div>
           </div>
         </div>

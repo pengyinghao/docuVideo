@@ -22,6 +22,7 @@ interface AssetsCenterPageProps {
   onRetryCrawl: (id: string) => void
   onSendToWorkbench: (task: CrawlTaskItem) => void
   onManualUpload: (id: string) => void
+  onImportLocal?: (categoryId?: string) => void
   onDiscardTask: (id: string) => void
   onRestoreTask: (id: string) => void
   onChangeCollection: (id: string, collection: string, categoryId?: string) => void
@@ -44,6 +45,7 @@ export function AssetsCenterPage({
   onRetryCrawl,
   onSendToWorkbench,
   onManualUpload,
+  onImportLocal,
   onDiscardTask,
   onRestoreTask,
   onChangeCollection,
@@ -105,6 +107,7 @@ export function AssetsCenterPage({
             onRetry={onRetryCrawl}
             onSendToWorkbench={onSendToWorkbench}
             onManualUpload={onManualUpload}
+            onImportLocal={onImportLocal}
             onDiscard={onDiscardTask}
             onRestore={onRestoreTask}
             onChangeCollection={onChangeCollection}

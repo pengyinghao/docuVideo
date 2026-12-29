@@ -61,6 +61,8 @@ interface MultiTrackTimelineProps {
   onMoveChapterStep: (id: string, direction: -1 | 1) => void
   onToggleOriginalMuted: () => void
   onAuditionChapter: (ch: WorkbenchChapter) => void
+  onReanalyze?: () => void | Promise<unknown>
+  isAnalyzing?: boolean
   onNotify: (msg: string) => void
 }
 
@@ -102,6 +104,8 @@ export function MultiTrackTimeline({
   onMoveChapterStep,
   onToggleOriginalMuted,
   onAuditionChapter,
+  onReanalyze,
+  isAnalyzing = false,
   onNotify,
 }: MultiTrackTimelineProps) {
   const [pxPerSec, setPxPerSec] = React.useState(24)
@@ -438,11 +442,18 @@ export function MultiTrackTimeline({
 
           <button
             type="button"
-            onClick={() => onNotify('已重新执行画面分析，删减建议与时间戳已核对')}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[#f4fbf8] px-2.5 py-0.5 text-[11px] font-medium text-[#46616e] ring-1 ring-[#d7e8e0] hover:text-[#0e9f8a]"
+            disabled={isAnalyzing}
+            onClick={() => {
+              if (onReanalyze) {
+                void onReanalyze()
+              } else {
+                onNotify('当前环境未接入画面分析接口')
+              }
+            }}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[#f4fbf8] px-2.5 py-0.5 text-[11px] font-medium text-[#46616e] ring-1 ring-[#d7e8e0] hover:text-[#0e9f8a] disabled:opacity-60"
           >
-            <Sparkles className="h-3 w-3 text-[#0e9f8a]" />
-            重新分析
+            <Sparkles className={`h-3 w-3 text-[#0e9f8a] ${isAnalyzing ? 'animate-pulse' : ''}`} />
+            {isAnalyzing ? '分析中...' : '重新分析'}
           </button>
 
           <span className="text-xs text-[#617981]">缩放</span>

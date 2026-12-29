@@ -94,7 +94,7 @@ export function EpisodeTable({
               <th className="w-32 px-3 py-3.5">状态</th>
               <th className="w-24 px-3 py-3.5">时长</th>
               <th className="w-36 px-3 py-3.5">发布时间</th>
-              <th className="w-48 px-3 py-3.5">数据表现</th>
+              <th className="w-40 px-3 py-3.5">发布 / 数据统计</th>
               <th className="w-36 py-3.5 pl-3 pr-5 text-right">操作</th>
             </tr>
           </thead>
@@ -141,14 +141,21 @@ export function EpisodeTable({
                     {ep.publishedAt}
                   </td>
                   <td className="px-3 py-4">
-                    <div className="flex items-center gap-2.5 whitespace-nowrap">
-                      <span className="text-sm font-medium text-[#173342] tabular-nums">
-                        {ep.metricLabel}
+                    <div className="flex items-center gap-2 whitespace-nowrap">
+                      <span className="text-xs font-medium text-[#617981] tabular-nums">
+                        {ep.metricLabel && !ep.metricLabel.includes('播放') && !ep.metricLabel.includes('完播')
+                          ? ep.metricLabel
+                          : '— / 未统计'}
                       </span>
-                      <Sparkline
-                        data={ep.sparkline}
-                        color={ep.metricTrend === 'up' ? '#0e9f8a' : '#9eb8b0'}
-                      />
+                      {ep.sparkline.length > 1 &&
+                        ep.metricLabel &&
+                        !ep.metricLabel.includes('播放') &&
+                        !ep.metricLabel.includes('完播') && (
+                          <Sparkline
+                            data={ep.sparkline}
+                            color={ep.metricTrend === 'up' ? '#0e9f8a' : '#9eb8b0'}
+                          />
+                        )}
                     </div>
                   </td>
                   <td className="py-4 pl-3 pr-5">

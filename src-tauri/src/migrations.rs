@@ -46,10 +46,20 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0007_style_and_export_options",
         sql: include_str!("migrations/0007_style_and_export_options.sql"),
     },
+    Migration {
+        version: 8,
+        name: "0008_external_agents",
+        sql: include_str!("migrations/0008_external_agents.sql"),
+    },
+    Migration {
+        version: 9,
+        name: "0009_creator_profile",
+        sql: include_str!("migrations/0009_creator_profile.sql"),
+    },
 ];
 
 /// Latest schema version defined by embedded migrations.
-pub const LATEST_SCHEMA_VERSION: i64 = 7;
+pub const LATEST_SCHEMA_VERSION: i64 = 9;
 
 /// Runs all unapplied migrations inside transactions and returns the latest schema version.
 pub fn run_migrations(conn: &mut Connection) -> AppResult<i64> {

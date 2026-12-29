@@ -32,15 +32,15 @@ import {
   Textarea,
 } from '@/components/ui'
 import { AudioWaveform } from '@/components/charts'
-import { VOICE_PRESETS } from '@/data/mockData'
 import { getClipDuration } from '@/lib/edl'
+import { formatAppError } from '@/lib/tauriMappers'
 import {
   applyDeAiReplacements,
   detectDeAiFlags,
   estimateSpeechSeconds,
   getDurationMatchStatus,
 } from '@/lib/workbench'
-import type { ModelStatusSummary } from '@/lib/tauriBindings'
+import type { ModelStatusSummary, ScriptCandidatesResult, TaskRecord } from '@/lib/tauriBindings'
 import type { ToastNotice, VoicePresetItem, WorkbenchChapter } from '@/types/app'
 
 interface ScriptVoicePanelProps {
@@ -52,24 +52,35 @@ interface ScriptVoicePanelProps {
   auditioningChapterId: string | null
   isTauri?: boolean
   modelStatus?: ModelStatusSummary | null
+  defaultVoiceSpeed?: number
+  defaultPauseLevel?: number
+  defaultEmotionLevel?: number
   onGoSettings?: () => void
   onSelectVoiceId: (voiceId: string) => void
   onSelectChapter: (id: string) => void
   onUpdateChapterScript: (id: string, text: string) => void
   onToggleChapter: (id: string) => void
   onAuditionChapter: (ch: WorkbenchChapter) => void
+  onGenerateScriptCandidates?: (
+    segmentId: string,
+    instruction?: string,
+    draft?: string
+  ) => Promise<ScriptCandidatesResult>
+  onGenerateSegmentVoice?: (params: {
+    segmentId: string
+    text: string
+    voiceId?: string
+    regenerate?: boolean
+    speed?: number
+    pitch?: number
+    pauseMs?: number
+  }) => Promise<TaskRecord | null>
   onNotify: (
     msg: string,
     tone?: ToastNotice['tone'],
     action?: { label: string; onAction: () => void }
   ) => void
 }
-
-const REGEN_POOL = [
-  '重卡停在坡边不敢再动一步，师傅俯身盯着锈死的轮毂，心里已经盘算好拆解顺序。',
-  '加长套筒卡上去纹丝不动，他干脆点起喷枪给轴承升温，铁屑与白烟瞬间腾起来。',
-  '车床飞速旋转削出银亮铁屑，一把游标卡尺来回比对，把险些报废的轴套救了回来。',
-]
 
 function renderHighlightedText(text: string) {
   const flags = detectDeAiFlags(text)
@@ -112,27 +123,46 @@ export function ScriptVoicePanel({
   activeChapterId,
   activeSceneSummary,
   selectedVoiceId,
-  voicePresets = VOICE_PRESETS,
+  voicePresets = [],
   auditioningChapterId,
   isTauri = false,
   modelStatus = null,
+  defaultVoiceSpeed = 1.0,
+  defaultPauseLevel = 55,
+  defaultEmotionLevel = 60,
   onGoSettings,
   onSelectVoiceId,
   onSelectChapter,
   onUpdateChapterScript,
   onToggleChapter,
   onAuditionChapter,
+  onGenerateScriptCandidates,
+  onGenerateSegmentVoice,
   onNotify,
 }: ScriptVoicePanelProps) {
   const [editingId, setEditingId] = React.useState<string | null>(null)
-  const [polishDrafts, setPolishDrafts] = React.useState<Record<string, string>>({})
+  const [polishDrafts, setPolishDrafts] = React.useState<
+    Record<
+      string,
+      {
+        candidates: string[]
+        selectedIdx: number
+        source?: string | null
+        modelVersion?: string
+        fallbackError?: string | null
+        stub?: boolean
+      }
+    >
+  >({})
+  const [polishingId, setPolishingId] = React.useState<string | null>(null)
+  const [regenScriptId, setRegenScriptId] = React.useState<string | null>(null)
   const [showStyleParams, setShowStyleParams] = React.useState(false)
   const [protagonist, setProtagonist] = React.useState('巴铁老师傅')
   const [narrationStyle, setNarrationStyle] = React.useState('纪实硬核')
 
-  const [speechRate, setSpeechRate] = React.useState(1.0)
-  const [pauseLevel, setPauseLevel] = React.useState(55)
-  const [emotionLevel, setEmotionLevel] = React.useState(60)
+  const [speechRate, setSpeechRate] = React.useState(defaultVoiceSpeed)
+  const [pauseLevel, setPauseLevel] = React.useState(defaultPauseLevel)
+  const [emotionLevel, setEmotionLevel] = React.useState(defaultEmotionLevel)
   const [bgmDucking, setBgmDucking] = React.useState(65)
   const [auditionVoiceId, setAuditionVoiceId] = React.useState<string | null>(null)
   const [regenVoiceStatus, setRegenVoiceStatus] = React.useState<
@@ -140,30 +170,65 @@ export function ScriptVoicePanel({
   >({})
   const [isRegenAll, setIsRegenAll] = React.useState(false)
 
-  const selectedVoice =
-    voicePresets.find((v) => v.id === selectedVoiceId) ?? voicePresets[0] ?? VOICE_PRESETS[0]
+  React.useEffect(() => {
+    setSpeechRate(defaultVoiceSpeed)
+  }, [defaultVoiceSpeed])
+  React.useEffect(() => {
+    setPauseLevel(defaultPauseLevel)
+  }, [defaultPauseLevel])
+  React.useEffect(() => {
+    setEmotionLevel(defaultEmotionLevel)
+  }, [defaultEmotionLevel])
 
-  const naturalnessScore = React.useMemo(() => {
-    let score = 95
-    if (speechRate > 1.25 || speechRate < 0.8) score -= 12
-    if (emotionLevel > 85) score -= 9
-    if (pauseLevel < 25 || pauseLevel > 88) score -= 7
-    return Math.max(68, score)
-  }, [speechRate, emotionLevel, pauseLevel])
-  const naturalnessPass = naturalnessScore >= 82
+  const selectedVoice =
+    voicePresets.find((v) => v.id === selectedVoiceId) ?? voicePresets[0] ?? null
+  const isVoiceUsable = (v: VoicePresetItem | null): boolean =>
+    Boolean(v && (!isTauri || (v.rightsVerified && v.licenseStatus !== 'unverified' && v.available !== false)))
 
   const handleOpenPolish = (ch: WorkbenchChapter) => {
     const text = ch.scriptText ?? ''
-    const cleaned = applyDeAiReplacements(text)
-    const draft =
-      cleaned !== text
-        ? cleaned
-        : `${text.replace(/。$/, '')}——这一手细节看下来，真得服老匠人的经验！`
-    setPolishDrafts((prev) => ({ ...prev, [ch.id]: draft }))
+    if (!onGenerateScriptCandidates) {
+      onNotify('当前环境未接入文案生成接口', 'warning')
+      return
+    }
+    setPolishingId(ch.id)
+    const instruction = `称呼：${protagonist}；风格：${narrationStyle}；去 AI 套话、口语化润色`
+    void onGenerateScriptCandidates(ch.id, instruction, text)
+      .then((res) => {
+        const fbMsg = res.fallbackError
+          ? String((res.fallbackError as { message?: string }).message ?? '本地推理失败，已回退')
+          : null
+        setPolishDrafts((prev) => ({
+          ...prev,
+          [ch.id]: {
+            candidates: res.candidates.map((c) => c.text),
+            selectedIdx: 0,
+            source: res.inferenceSource ?? null,
+            modelVersion: res.modelVersion,
+            fallbackError: fbMsg,
+            stub: res.stub,
+          },
+        }))
+        if (!isTauri) {
+          onNotify('演示模式：已生成润色建议（桌面端调用 sidecar pipeline.script）', 'info')
+        }
+      })
+      .catch((err) => {
+        const msg = formatAppError(err, 'AI 辅助润色失败')
+        onNotify(
+          msg,
+          'error',
+          msg.includes('MODEL_MISSING') && onGoSettings
+            ? { label: '前往下载', onAction: onGoSettings }
+            : undefined
+        )
+      })
+      .finally(() => setPolishingId(null))
   }
 
   const handleApplyPolish = (id: string) => {
-    const draft = polishDrafts[id]
+    const entry = polishDrafts[id]
+    const draft = entry?.candidates[entry.selectedIdx]
     if (!draft) return
     onUpdateChapterScript(id, draft)
     setPolishDrafts((prev) => {
@@ -171,7 +236,7 @@ export function ScriptVoicePanel({
       delete next[id]
       return next
     })
-    onNotify('已采用 AI 润色文案，字幕预览已同步更新')
+    onNotify('已采用润色文案并写回本地数据库，字幕预览已同步更新')
   }
 
   const handleDiscardPolish = (id: string) => {
@@ -182,61 +247,133 @@ export function ScriptVoicePanel({
     })
   }
 
-  const ensureModelReady = (keywords: string[], actionLabel: string): boolean => {
-    if (!isTauri || !modelStatus || modelStatus.allRequiredReady) return true
-    const missing = modelStatus.missingRequiredNames.filter((name) =>
-      keywords.some((k) => name.toLowerCase().includes(k.toLowerCase()))
-    )
-    if (missing.length > 0) {
-      onNotify(
-        `无法执行「${actionLabel}」：缺少必需模型 ${missing.join('、')}，请先下载模型`,
-        'warning',
-        onGoSettings ? { label: '前往下载', onAction: onGoSettings } : undefined
-      )
-      return false
+  const handleRegenSegmentScript = (ch: WorkbenchChapter) => {
+    if (!onGenerateScriptCandidates) {
+      onNotify('当前环境未接入文案生成接口', 'warning')
+      return
     }
-    return true
+    setRegenScriptId(ch.id)
+    const instruction = `重新生成该段原创口播解说；称呼：${protagonist}；风格：${narrationStyle}；画面简述：${ch.sceneSummary}`
+    void onGenerateScriptCandidates(ch.id, instruction, ch.scriptText ?? '')
+      .then((res) => {
+        const first = res.candidates[0]?.text
+        if (!first) {
+          onNotify('未返回可用候选文案', 'warning')
+          return
+        }
+        onUpdateChapterScript(ch.id, first)
+        setPolishDrafts((prev) => {
+          const next = { ...prev }
+          delete next[ch.id]
+          return next
+        })
+        const srcLabel = res.inferenceSource === 'cloud' ? '云端回退' : res.stub ? '占位模板' : '本地模型'
+        onNotify(
+          isTauri
+            ? `已重新生成文案并落库（来源：${srcLabel} · ${res.modelVersion}）`
+            : '演示模式：已重新生成文案（桌面端调用 sidecar 真实生成）',
+          isTauri ? 'success' : 'info'
+        )
+      })
+      .catch((err) => {
+        const msg = formatAppError(err, '重新生成文案失败')
+        onNotify(
+          msg,
+          'error',
+          msg.includes('MODEL_MISSING') && onGoSettings
+            ? { label: '前往下载', onAction: onGoSettings }
+            : undefined
+        )
+      })
+      .finally(() => setRegenScriptId(null))
   }
 
-  const handleRegenSegmentScript = (id: string) => {
-    if (!ensureModelReady(['qwen3 1.7b', 'qwen3-1.7b', 'llm'], '重新生成文案')) return
-    const nextText = REGEN_POOL[Math.floor(Math.random() * REGEN_POOL.length)]
-    onUpdateChapterScript(id, nextText)
-    setPolishDrafts((prev) => {
-      const next = { ...prev }
-      delete next[id]
-      return next
+  const computeVoiceParams = () => ({
+    speed: speechRate,
+    pitch: Math.round(((emotionLevel - 50) / 50) * 2),
+    pauseMs: Math.round(pauseLevel * 8),
+  })
+
+  const handleRegenSegmentVoice = (ch: WorkbenchChapter) => {
+    if (!selectedVoice || !isVoiceUsable(selectedVoice)) {
+      onNotify('所选声线尚未核验或模型未就绪，请先前往设置同步声线与下载模型', 'warning', onGoSettings ? { label: '前往设置', onAction: onGoSettings } : undefined)
+      return
+    }
+    if (!onGenerateSegmentVoice) {
+      onNotify('当前环境未接入配音任务接口', 'warning')
+      return
+    }
+    const text = (ch.scriptText ?? '').trim()
+    if (!text) {
+      onNotify('请先撰写该段解说文案后再生成配音', 'warning')
+      return
+    }
+    setRegenVoiceStatus((prev) => ({ ...prev, [ch.id]: 'generating' }))
+    const vp = computeVoiceParams()
+    void onGenerateSegmentVoice({
+      segmentId: ch.id,
+      text,
+      voiceId: selectedVoice.id,
+      regenerate: true,
+      speed: vp.speed,
+      pitch: vp.pitch,
+      pauseMs: vp.pauseMs,
     })
-    onNotify('已基于当前画面重新生成该段解说文案')
-  }
-
-  const handleRegenSegmentVoice = (id: string) => {
-    if (!ensureModelReady(['piper', 'huayan', 'g2pw', 'tts'], '重配本段')) return
-    setRegenVoiceStatus((prev) => ({ ...prev, [id]: 'generating' }))
-    window.setTimeout(() => {
-      setRegenVoiceStatus((prev) => ({ ...prev, [id]: 'done' }))
-      onNotify(`已使用「${selectedVoice.name}」重生成该段配音`)
-    }, 650)
+      .then((task) => {
+        if (!task) {
+          setRegenVoiceStatus((prev) => ({ ...prev, [ch.id]: 'idle' }))
+          return
+        }
+        setRegenVoiceStatus((prev) => ({ ...prev, [ch.id]: 'done' }))
+        onNotify(`已提交「${selectedVoice.name}」重配任务（完成后自动刷新波形与试听）`, 'info')
+      })
+      .catch(() => {
+        setRegenVoiceStatus((prev) => ({ ...prev, [ch.id]: 'idle' }))
+      })
   }
 
   const handleRegenAllVoices = () => {
-    if (!ensureModelReady(['piper', 'huayan', 'g2pw', 'tts'], '生成本集配音')) return
-    const kept = chapters.filter((c) => c.status === 'keep')
+    if (!selectedVoice || !isVoiceUsable(selectedVoice)) {
+      onNotify('所选声线尚未核验或模型未就绪，请先前往设置同步声线与下载模型', 'warning', onGoSettings ? { label: '前往设置', onAction: onGoSettings } : undefined)
+      return
+    }
+    if (!onGenerateSegmentVoice) {
+      onNotify('当前环境未接入配音任务接口', 'warning')
+      return
+    }
+    const kept = chapters.filter((c) => c.status === 'keep' && (c.scriptText ?? '').trim().length > 0)
+    if (kept.length === 0) {
+      onNotify('没有含解说文案的保留段可配音', 'warning')
+      return
+    }
     setIsRegenAll(true)
-    const generatingMap: Record<string, 'generating'> = {}
-    kept.forEach((c) => {
-      generatingMap[c.id] = 'generating'
-    })
-    setRegenVoiceStatus(generatingMap)
-    window.setTimeout(() => {
-      const doneMap: Record<string, 'done'> = {}
-      kept.forEach((c) => {
-        doneMap[c.id] = 'done'
-      })
-      setRegenVoiceStatus(doneMap)
-      setIsRegenAll(false)
-      onNotify(`已用「${selectedVoice.name}」重新生成全部 ${kept.length} 个保留段配音`)
-    }, 900)
+    const vp = computeVoiceParams()
+    const run = async () => {
+      let okCount = 0
+      for (const ch of kept) {
+        setRegenVoiceStatus((prev) => ({ ...prev, [ch.id]: 'generating' }))
+        const task = await onGenerateSegmentVoice({
+          segmentId: ch.id,
+          text: (ch.scriptText ?? '').trim(),
+          voiceId: selectedVoice.id,
+          regenerate: true,
+          speed: vp.speed,
+          pitch: vp.pitch,
+          pauseMs: vp.pauseMs,
+        })
+        if (task) {
+          okCount += 1
+          setRegenVoiceStatus((prev) => ({ ...prev, [ch.id]: 'done' }))
+        } else {
+          setRegenVoiceStatus((prev) => ({ ...prev, [ch.id]: 'idle' }))
+          break
+        }
+      }
+      if (okCount > 0) {
+        onNotify(`已提交 ${okCount} 个保留段的配音任务至单槽调度队列`, 'info')
+      }
+    }
+    void run().finally(() => setIsRegenAll(false))
   }
 
   return (
@@ -367,18 +504,56 @@ export function ScriptVoicePanel({
                           onClick={(e) => e.stopPropagation()}
                           className="space-y-1.5 rounded-xl border border-[#b7e2d4] bg-white p-2 text-[11px]"
                         >
-                          <div className="flex items-center justify-between font-semibold text-[#0b6b5c]">
+                          <div className="flex flex-wrap items-center justify-between gap-1 font-semibold text-[#0b6b5c]">
                             <span className="inline-flex items-center gap-1">
                               <Sparkles className="h-3 w-3" />
-                              AI 润色建议对比
+                              {draft.stub && !isTauri ? '演示润色建议' : 'AI 润色建议对比'}
                             </span>
+                            <div className="flex items-center gap-1">
+                              {draft.source === 'cloud' && (
+                                <Badge variant="info" className="px-1.5 py-0 text-[9px]">
+                                  云端回退
+                                </Badge>
+                              )}
+                              {draft.source === 'local' && !draft.stub && (
+                                <Badge variant="default" className="px-1.5 py-0 text-[9px]">
+                                  本地模型
+                                </Badge>
+                              )}
+                              {draft.stub && (
+                                <Badge variant="warning" className="px-1.5 py-0 text-[9px]">
+                                  {isTauri ? '占位模板' : '演示数据'}
+                                </Badge>
+                              )}
+                            </div>
                           </div>
+                          {draft.fallbackError && (
+                            <p className="rounded bg-[#fff8e6] px-2 py-1 text-[10px] text-[#9a5b00]">
+                              回退说明：{draft.fallbackError}
+                            </p>
+                          )}
                           <p className="rounded bg-[#f7faf9] px-2 py-1 text-[#7a929e] line-through">
                             {text}
                           </p>
-                          <p className="rounded bg-[#edf9f4] px-2 py-1 text-[#173342]">
-                            {draft}
-                          </p>
+                          {draft.candidates.map((cand, cIdx) => (
+                            <button
+                              key={cIdx}
+                              type="button"
+                              onClick={() =>
+                                setPolishDrafts((prev) => ({
+                                  ...prev,
+                                  [ch.id]: { ...draft, selectedIdx: cIdx },
+                                }))
+                              }
+                              className={`block w-full cursor-pointer rounded px-2 py-1 text-left text-[#173342] transition-colors ${
+                                cIdx === draft.selectedIdx
+                                  ? 'bg-[#edf9f4] ring-1 ring-[#0e9f8a]'
+                                  : 'bg-[#f8fcfb] hover:bg-[#edf9f4]'
+                              }`}
+                            >
+                              {cand}
+                            </button>
+                          ))}
                           <div className="flex items-center justify-end gap-1.5">
                             <Button
                               size="sm"
@@ -402,41 +577,51 @@ export function ScriptVoicePanel({
                       <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                         <button
                           type="button"
+                          disabled={polishingId === ch.id}
                           onClick={(e) => {
                             e.stopPropagation()
                             handleOpenPolish(ch)
                           }}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-[#0b6b5c] ring-1 ring-[#cce4db] hover:bg-[#e5f5ee]"
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-[#0b6b5c] ring-1 ring-[#cce4db] hover:bg-[#e5f5ee] disabled:opacity-60"
                         >
-                          <Sparkles className="h-2.5 w-2.5" />
-                          AI 辅助润色
+                          {polishingId === ch.id ? (
+                            <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                          ) : (
+                            <Sparkles className="h-2.5 w-2.5" />
+                          )}
+                          {polishingId === ch.id ? '润色中' : 'AI 辅助润色'}
                         </button>
                         <button
                           type="button"
+                          disabled={regenScriptId === ch.id}
                           onClick={(e) => {
                             e.stopPropagation()
-                            handleRegenSegmentScript(ch.id)
+                            handleRegenSegmentScript(ch)
                           }}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-white px-2 py-0.5 text-[10px] font-medium text-[#5a7280] ring-1 ring-[#dce8e3] hover:text-[#0e9f8a]"
-                        >
-                          <RefreshCw className="h-2.5 w-2.5" />
-                          重新生成文案
-                        </button>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            handleRegenSegmentVoice(ch.id)
-                          }}
-                          disabled={voiceState === 'generating'}
                           className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-white px-2 py-0.5 text-[10px] font-medium text-[#5a7280] ring-1 ring-[#dce8e3] hover:text-[#0e9f8a] disabled:opacity-60"
+                        >
+                          {regenScriptId === ch.id ? (
+                            <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                          ) : (
+                            <RefreshCw className="h-2.5 w-2.5" />
+                          )}
+                          {regenScriptId === ch.id ? '生成中' : '重新生成文案'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            handleRegenSegmentVoice(ch)
+                          }}
+                          disabled={voiceState === 'generating' || !selectedVoice || !isVoiceUsable(selectedVoice)}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-white px-2 py-0.5 text-[10px] font-medium text-[#5a7280] ring-1 ring-[#dce8e3] hover:text-[#0e9f8a] disabled:cursor-not-allowed disabled:opacity-60"
                         >
                           {voiceState === 'generating' ? (
                             <Loader2 className="h-2.5 w-2.5 animate-spin" />
                           ) : (
                             <Mic className="h-2.5 w-2.5" />
                           )}
-                          {voiceState === 'generating' ? '配音中' : '重配本段'}
+                          {voiceState === 'generating' ? '提交中' : '重配本段'}
                         </button>
                         {ch.audioSrc && (
                           <button
@@ -546,17 +731,31 @@ export function ScriptVoicePanel({
           </div>
 
           <div className="max-h-[210px] space-y-1.5 overflow-y-auto pr-0.5">
+            {voicePresets.length === 0 && (
+              <div className="rounded-xl border border-dashed border-[#d7e8e0] bg-[#fafefd] p-4 text-center text-xs text-[#7a929e]">
+                暂无可用声线，请先启动 Python sidecar 并在设置页同步声线。
+              </div>
+            )}
             {voicePresets.map((voice) => {
-              const selected = voice.id === selectedVoice.id
+              const usable = isVoiceUsable(voice)
+              const selected = selectedVoice?.id === voice.id
               const playing = auditionVoiceId === voice.id
               return (
                 <div
                   key={voice.id}
-                  onClick={() => onSelectVoiceId(voice.id)}
-                  className={`cursor-pointer rounded-xl border p-2.5 transition-colors ${
-                    selected
-                      ? 'border-[#0e9f8a] bg-[#edf9f4]'
-                      : 'border-[#e4f0ea] bg-[#fafefd] hover:border-[#cbe4da]'
+                  onClick={() => {
+                    if (!usable) {
+                      onNotify('该声线尚未核验或对应模型未安装，已禁用选择', 'warning')
+                      return
+                    }
+                    onSelectVoiceId(voice.id)
+                  }}
+                  className={`rounded-xl border p-2.5 transition-colors ${
+                    !usable
+                      ? 'cursor-not-allowed border-[#ebeef0] bg-[#f8fafa] opacity-65'
+                      : selected
+                        ? 'cursor-pointer border-[#0e9f8a] bg-[#edf9f4]'
+                        : 'cursor-pointer border-[#e4f0ea] bg-[#fafefd] hover:border-[#cbe4da]'
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">
@@ -566,19 +765,25 @@ export function ScriptVoicePanel({
                         <Badge variant={selected ? 'solid' : 'neutral'} className="px-1.5 py-0 text-[10px]">
                           {voice.styleTag}
                         </Badge>
+                        {!usable && (
+                          <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                            {voice.available === false ? '未就绪' : '未核验'}
+                          </Badge>
+                        )}
                       </div>
                       <p className="mt-0.5 text-[11px] text-[#617981]">{voice.description}</p>
                     </div>
                     <button
                       type="button"
+                      disabled={!usable}
                       onClick={(e) => {
                         e.stopPropagation()
                         setAuditionVoiceId(playing ? null : voice.id)
                       }}
-                      className={`flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors ${
+                      className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
                         playing
-                          ? 'bg-[#0e9f8a] text-white'
-                          : 'bg-white text-[#0b6b5c] ring-1 ring-[#cce4db] hover:bg-[#ddf3ec]'
+                          ? 'cursor-pointer bg-[#0e9f8a] text-white'
+                          : 'cursor-pointer bg-white text-[#0b6b5c] ring-1 ring-[#cce4db] hover:bg-[#ddf3ec]'
                       }`}
                       aria-label={`试听${voice.name}`}
                     >
@@ -663,29 +868,29 @@ export function ScriptVoicePanel({
 
           <div className="flex items-center justify-between rounded-xl border border-[#dcece5] bg-white px-3 py-2">
             <div className="flex items-center gap-2 text-xs">
-              {naturalnessPass ? (
-                <CheckCircle2 className="h-4 w-4 text-[#0e9f8a]" />
-              ) : (
-                <AlertTriangle className="h-4 w-4 text-[#d48b17]" />
-              )}
+              <CheckCircle2 className="h-4 w-4 text-[#0e9f8a]" />
               <span className="font-semibold text-[#173342]">自然度检测</span>
-              <span className="text-[11px] text-[#617981] tabular-nums">{naturalnessScore} 分</span>
+              <span className="text-[11px] text-[#617981]">合成完成后由 sidecar 实时评分</span>
             </div>
-            <Badge variant={naturalnessPass ? 'default' : 'warning'} className="text-[10px]">
-              {naturalnessPass ? '通过' : '需优化（调低语速或情绪）'}
+            <Badge variant="neutral" className="text-[10px]">
+              {modelStatus?.allRequiredReady ? '待检测' : '未就绪'}
             </Badge>
           </div>
 
-          <Button className="w-full" onClick={handleRegenAllVoices} disabled={isRegenAll}>
+          <Button
+            className="w-full"
+            onClick={handleRegenAllVoices}
+            disabled={isRegenAll || !selectedVoice || !isVoiceUsable(selectedVoice)}
+          >
             {isRegenAll ? (
               <>
                 <Loader2 className="h-4 w-4 animate-spin" />
-                正在合成全集配音...
+                正在提交全集配音任务...
               </>
             ) : (
               <>
                 <Mic className="h-4 w-4" />
-                重新生成本集配音（{selectedVoice.name}）
+                重新生成本集配音（{selectedVoice?.name ?? '未选择声线'}）
               </>
             )}
           </Button>

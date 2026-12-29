@@ -18,6 +18,8 @@ pub enum FilePickKind {
     Video,
     Audio,
     Image,
+    Executable,
+    Directory,
 }
 
 impl FilePickKind {
@@ -26,8 +28,10 @@ impl FilePickKind {
             "video" => Ok(Self::Video),
             "audio" => Ok(Self::Audio),
             "image" => Ok(Self::Image),
+            "executable" | "binary" | "bin" => Ok(Self::Executable),
+            "directory" | "dir" | "folder" => Ok(Self::Directory),
             other => Err(AppError::validation(format!(
-                "Unsupported file pick kind '{other}' (expected 'video', 'audio', or 'image')"
+                "Unsupported file pick kind '{other}' (expected 'video', 'audio', 'image', 'executable', or 'directory')"
             ))),
         }
     }
@@ -37,6 +41,7 @@ impl FilePickKind {
             Self::Video => VIDEO_EXTENSIONS,
             Self::Audio => AUDIO_EXTENSIONS,
             Self::Image => IMAGE_EXTENSIONS,
+            Self::Executable | Self::Directory => &[],
         }
     }
 
@@ -45,6 +50,8 @@ impl FilePickKind {
             Self::Video => "视频文件",
             Self::Audio => "音频文件",
             Self::Image => "图片文件",
+            Self::Executable => "可执行文件",
+            Self::Directory => "目录",
         }
     }
 }
@@ -60,11 +67,24 @@ pub struct NativeFilePicker;
 
 impl NativeFilePicker {
     pub fn dialog_for(kind: FilePickKind) -> rfd::FileDialog {
-        rfd::FileDialog::new().add_filter(kind.filter_label(), kind.extensions())
+        let dialog = rfd::FileDialog::new();
+        let exts = kind.extensions();
+        if exts.is_empty() {
+            dialog
+        } else {
+            dialog.add_filter(kind.filter_label(), exts)
+        }
     }
 
     pub fn pick_blocking(kind: FilePickKind, multiple: bool) -> Vec<String> {
         let dialog = Self::dialog_for(kind);
+        if kind == FilePickKind::Directory {
+            return dialog
+                .pick_folder()
+                .into_iter()
+                .map(|p| p.display().to_string())
+                .collect();
+        }
         if multiple {
             dialog
                 .pick_files()

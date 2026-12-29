@@ -90,10 +90,6 @@ class FasterWhisperProvider:
             raise
 
 
-def force_align(_text, _path):
-    require(False, "No forced alignment model is configured", "NOT_IMPLEMENTED")
-
-
 def align_fallback(text, duration, *, output_start=0, max_duration=None):
     require(isinstance(text, str), "Finalized script text required")
     size = seconds_to_us(duration)
@@ -114,7 +110,7 @@ def align_fallback(text, duration, *, output_start=0, max_duration=None):
         end = offset + size * elapsed // total
         require(end > start, "Audio duration cannot accommodate subtitle cues", "QUALITY_BLOCKED")
         result.append({"start": start / US, "end": end / US, "text": line,
-                       "confidence": 0.35, "needsReview": True})
+                       "confidence": 0.35, "needsReview": True, "timingSource": "durationWeighted"})
         start = end
     return result
 
@@ -132,7 +128,7 @@ def sync_review(cues, asr_cues, output_start, anchored_cues=None):
     for index, cue in enumerate(cues):
         asr = next(remaining, None)
         anchored = anchored_cues[index] if anchored_cues else cue
-        if anchored.get("timingSource") == "asrAnchor":
+        if anchored.get("timingSource") in ("asrAnchor", "forcedAsr"):
             reference = anchored
         elif asr is not None and normalized(cue["text"]) == normalized(asr["text"]):
             reference = {key: asr[key] + output_start for key in ("start", "end")}
@@ -153,9 +149,9 @@ def sync_review(cues, asr_cues, output_start, anchored_cues=None):
     }
 
 
-def anchor_to_asr(cues, transcription, offset, duration):
-    """Anchor exact finalized cue spans to monotonic ASR word boundaries."""
-    chars, bounds = [], []
+def anchor_to_asr(cues, transcription, offset, duration, *, forced=False):
+    """Map finalized text to monotonic ASR word boundaries."""
+    chars, bounds, probabilities = [], [], []
     for segment in transcription:
         for word in segment.get("words") or [segment]:
             text = normalized(word["text"])
@@ -165,22 +161,53 @@ def anchor_to_asr(cues, transcription, offset, duration):
             if not 0 <= start < end <= duration or (bounds and start < bounds[-1][1]):
                 continue
             chars.extend(text)
+            probabilities.extend([word.get("probability", 0.8)] * len(text))
             bounds.extend((start + (end - start) * i / len(text),
                            start + (end - start) * (i + 1) / len(text)) for i in range(len(text)))
     texts = [normalized(cue["text"]) for cue in cues]
     matcher = SequenceMatcher(None, "".join(texts), "".join(chars), autojunk=False)
     mapping = {i + n: j + n for i, j, size in matcher.get_matching_blocks() for n in range(size)}
+    replacements = {
+        i + n: j + n
+        for tag, i, end_i, j, end_j in matcher.get_opcodes()
+        if forced and tag == "replace" and 0 < end_i - i == end_j - j <= 2
+        for n in range(end_i - i)
+    }
     anchors = {}
     cursor = 0
     for i, text in enumerate(texts):
-        indices = [mapping.get(n) for n in range(cursor, cursor + len(text))]
+        positions = range(cursor, cursor + len(text))
+        indices = [mapping.get(n) for n in positions]
         cursor += len(text)
-        if not indices or None in indices or indices[-1] - indices[0] + 1 != len(indices):
+        matched = [index for index in indices if index is not None]
+        if not matched:
             continue
-        start, end = round(bounds[indices[0]][0] + offset, 6), round(bounds[indices[-1]][1] + offset, 6)
+        first, last = indices[0], indices[-1]
+        coverage = len(matched) / len(indices)
+        confidence = 0.8
+        source = "asrAnchor"
+        if forced:
+            # Recover short edge substitutions only when adjacent ASR words
+            # give a local boundary for the otherwise well-matched cue.
+            first = replacements.get(positions.start) if first is None else first
+            last = replacements.get(positions.stop - 1) if last is None else last
+            if first is None or last is None:
+                continue
+            if (bounds[matched[0]][0] - bounds[first][0] > 0.6
+                    or bounds[last][1] - bounds[matched[-1]][1] > 0.6):
+                continue
+            coverage = min(coverage, len(matched) / (last - first + 1))
+            confidence = min(0.9, sum(probabilities[j] for j in matched) / len(matched)) * coverage
+            if confidence < 0.5 or coverage < 2 / 3 or (coverage < 1 and len(matched) < 3):
+                continue
+            source = "forcedAsr"
+        elif first is None or last is None or coverage != 1 or last - first + 1 != len(indices):
+            continue
+        start = round(bounds[first][0] + offset, 6)
+        end = round(bounds[last][1] + offset, 6)
         if end - start >= 0.001:
-            anchors[i] = cues[i] | {"start": start, "end": end, "confidence": 0.8,
-                                    "timingSource": "asrAnchor"}
+            anchors[i] = cues[i] | {"start": start, "end": end, "confidence": round(confidence, 3),
+                                    "timingSource": source}
 
     # Leave enough room for any unrecognized finalized lines between anchors.
     # If that is not possible, retain the original timeline for review.
@@ -237,7 +264,9 @@ def align_segment(media, payload, *, provider=None, cancel_event=None):
     review = None
     anchored = 0
     requested_asr = payload.get("checkAsr")
-    automatic_asr = requested_asr is None and path and provider and provider.ready()
+    forced = payload.get("alignment") == "forced"
+    automatic_asr = (requested_asr is None and path and provider
+                     and (forced or provider.ready()))
     fallback_code = None
     if requested_asr is True or automatic_asr:
         require(path and provider, "ASR requires local model and narration audio", "MODEL_MISSING")
@@ -257,7 +286,7 @@ def align_segment(media, payload, *, provider=None, cancel_event=None):
                                               for word in cue.get("words", [])]}
                              for cue in transcription]
         baseline = cues.copy()
-        anchored = anchor_to_asr(cues, transcription, offset, duration)
+        anchored = anchor_to_asr(cues, transcription, offset, duration, forced=forced)
         review = sync_review(baseline, transcription, offset, anchored_cues=cues)
         review["anchoredCueCount"] = anchored
         transcription = [cue | {"start": round(cue["start"] + offset, 6),
@@ -267,10 +296,16 @@ def align_segment(media, payload, *, provider=None, cancel_event=None):
                                     "end": round(word["end"] + offset, 6),
                                 } for word in cue["words"]]} if "words" in cue else {})}
                          for cue in transcription]
-    return {"cues": cues, "alignment": "asrAnchored" if anchored else "durationWeighted",
-            "forcedAlignment": {"code": "NOT_IMPLEMENTED"}, "needsReview": True,
-            "asrCues": transcription, "syncReview": review,
-            **({"asrFallbackCode": fallback_code} if fallback_code else {})}
+    alignment = ("forced" if forced else "asrAnchored") if anchored else "durationWeighted"
+    result = {"cues": cues, "alignment": alignment, "needsReview": True,
+              "asrCues": transcription, "syncReview": review,
+              **({"asrFallbackCode": fallback_code} if fallback_code else {})}
+    if forced:
+        for cue in cues:
+            cue.update({key + "Ms": _milliseconds(cue[key]) for key in ("start", "end")})
+        result["forcedAlignment"] = {"anchoredCueCount": anchored,
+                                     "fallbackCueCount": len(cues) - anchored}
+    return result
 
 
 def remap_cues(cues, edl):

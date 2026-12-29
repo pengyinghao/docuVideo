@@ -21,6 +21,10 @@ pub struct BackupRecord {
     pub size_bytes: u64,
     pub integrity_status: String,
     pub note: String,
+    #[serde(default)]
+    pub media_manifest_count: usize,
+    #[serde(default)]
+    pub media_archive_included: bool,
     pub created_at: String,
 }
 
@@ -145,22 +149,11 @@ impl BackupService {
         restored_backup.size_bytes = verified_size;
         restored_backup.integrity_status = "ok".to_string();
 
-        // Step 2: Create a rollback snapshot of the live database before switching.
-        let rollback_id = format!(
-            "pre-restore-{}-{}",
-            compact_timestamp(),
-            &Uuid::new_v4().simple().to_string()[..6]
-        );
-        let rollback_backup = self.snapshot_to_dir(
-            &canonical_dir,
-            &rollback_id,
-            &format!("恢复 {backup_id} 前自动回滚点"),
-        )?;
-        let rollback_path = PathBuf::from(&rollback_backup.file_path);
-
-        // Step 3: Stage a fresh copy beside the live database and re-verify before atomic rename.
-        let live_parent = self.db.data_dir();
-        fs::create_dir_all(live_parent)?;
+        // Step 2 & 3 & 4: Hold the exclusive SQLite write lock across rollback snapshot,
+        // staging verification, and atomic live DB replacement so no write slips between
+        // rollback point creation and swap (RV-04 / D07).
+        let live_parent = self.db.data_dir().to_path_buf();
+        fs::create_dir_all(&live_parent)?;
         let staged_path = live_parent.join(format!(
             "docuvideo.db.restore.{}.tmp",
             &Uuid::new_v4().simple().to_string()[..8]
@@ -175,17 +168,35 @@ impl BackupService {
             return Err(err);
         }
 
-        // Step 4: Replace live SQLite file under exclusive connection lock (with automatic rollback on failure).
-        let final_schema = match self
-            .db
-            .replace_from_staged_file(&staged_path, Some(&rollback_path))
+        let rollback_id = format!(
+            "pre-restore-{}-{}",
+            compact_timestamp(),
+            &Uuid::new_v4().simple().to_string()[..6]
+        );
+        let rollback_backup;
+        let final_schema;
         {
-            Ok(v) => v,
-            Err(err) => {
-                let _ = fs::remove_file(&staged_path);
-                return Err(err);
-            }
-        };
+            let mut conn_guard = self.db.lock()?;
+            rollback_backup = self.snapshot_to_dir_locked(
+                &conn_guard,
+                &canonical_dir,
+                &rollback_id,
+                &format!("恢复 {backup_id} 前自动回滚点"),
+            )?;
+            let rollback_path = PathBuf::from(&rollback_backup.file_path);
+
+            final_schema = match self.db.replace_from_staged_file_locked(
+                &mut conn_guard,
+                &staged_path,
+                Some(&rollback_path),
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = fs::remove_file(&staged_path);
+                    return Err(err);
+                }
+            };
+        }
 
         // Ensure rollback snapshot is recorded in the restored DB audit table too.
         let _ = self.insert_backup_audit_row(&rollback_backup);
@@ -223,6 +234,17 @@ impl BackupService {
     }
 
     fn snapshot_to_dir(&self, target_dir: &Path, id: &str, note: &str) -> AppResult<BackupRecord> {
+        let conn = self.db.lock()?;
+        self.snapshot_to_dir_locked(&conn, target_dir, id, note)
+    }
+
+    fn snapshot_to_dir_locked(
+        &self,
+        conn: &Connection,
+        target_dir: &Path,
+        id: &str,
+        note: &str,
+    ) -> AppResult<BackupRecord> {
         fs::create_dir_all(target_dir)?;
         let canonical_dir = fs::canonicalize(target_dir)?;
         let file_name = format!("{id}.db");
@@ -231,26 +253,26 @@ impl BackupService {
         let manifest_path = canonical_dir.join(format!("{id}.json"));
         let temp_manifest_path = canonical_dir.join(format!(".{id}.json.tmp"));
 
-        // Hold the sole Rust SQLite mutex across checkpoint + file copy so no write lands mid-copy.
-        {
-            let conn = self.db.lock()?;
-            let (busy, _log, _checkpointed): (i64, i64, i64) = conn
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                })
-                .map_err(|e| AppError::db(format!("WAL checkpoint failed: {e}")))?;
+        // Hold the sole Rust SQLite mutex across checkpoint + file copy + media/rights inventory.
+        let (busy, _log, _checkpointed): (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|e| AppError::db(format!("WAL checkpoint failed: {e}")))?;
 
-            if busy != 0 {
-                return Err(AppError::conflict(
-                    "WAL checkpoint is blocked by another active reader/writer; backup deferred",
-                ));
-            }
-
-            if let Err(err) = fs::copy(self.db.path(), &temp_db_path) {
-                let _ = fs::remove_file(&temp_db_path);
-                return Err(AppError::io(format!("Failed to copy SQLite database: {err}")));
-            }
+        if busy != 0 {
+            return Err(AppError::conflict(
+                "WAL checkpoint is blocked by another active reader/writer; backup deferred",
+            ));
         }
+
+        if let Err(err) = fs::copy(self.db.path(), &temp_db_path) {
+            let _ = fs::remove_file(&temp_db_path);
+            return Err(AppError::io(format!("Failed to copy SQLite database: {err}")));
+        }
+
+        let media_manifest = collect_media_rights_manifest(conn);
+        let media_manifest_count = media_manifest.len();
 
         sync_file_best_effort(&temp_db_path);
 
@@ -271,10 +293,25 @@ impl BackupService {
             size_bytes,
             integrity_status: "ok".to_string(),
             note: note.to_string(),
+            media_manifest_count,
+            media_archive_included: false,
             created_at: now_iso8601(),
         };
 
-        let manifest_json = serde_json::to_string_pretty(&record)?;
+        let mut manifest_value = serde_json::to_value(&record)?;
+        if let Some(obj) = manifest_value.as_object_mut() {
+            obj.insert(
+                "mediaRightsManifest".to_string(),
+                serde_json::Value::Array(media_manifest),
+            );
+            obj.insert(
+                "scopeNote".to_string(),
+                serde_json::Value::String(
+                    "包含完整 SQLite 数据库与项目媒体/权利证据清单（大体积源视频按引用路径记录，未内嵌二进制拷贝）。".to_string(),
+                ),
+            );
+        }
+        let manifest_json = serde_json::to_string_pretty(&manifest_value)?;
         if let Err(err) = fs::write(&temp_manifest_path, manifest_json.as_bytes()) {
             let _ = fs::remove_file(&temp_db_path);
             let _ = fs::remove_file(&temp_manifest_path);
@@ -380,7 +417,8 @@ pub fn validate_backup_id(backup_id: &str) -> AppResult<()> {
 }
 
 /// Validates an optional user-specified absolute backup destination directory.
-fn validate_custom_dest_dir(raw: &str) -> AppResult<PathBuf> {
+/// Resolves/canonicalizes the deepest existing ancestor to defeat symlink escapes into protected directories.
+pub fn validate_custom_dest_dir(raw: &str) -> AppResult<PathBuf> {
     let path = Path::new(raw.trim());
     if !path.is_absolute() {
         return Err(AppError::validation(
@@ -394,17 +432,107 @@ fn validate_custom_dest_dir(raw: &str) -> AppResult<PathBuf> {
             ));
         }
     }
-    const BLOCKED_PREFIXES: &[&str] = &["/System", "/etc", "/usr", "/bin", "/sbin", "/dev"];
-    let path_str = path.to_string_lossy();
-    if BLOCKED_PREFIXES
-        .iter()
-        .any(|prefix| path_str == *prefix || path_str.starts_with(&format!("{prefix}/")))
-    {
-        return Err(AppError::validation(
-            "Custom backup destination cannot point to a protected system directory",
-        ));
+
+    // Canonicalize the deepest existing ancestor and re-append any non-existent tail components.
+    let canonical = canonicalize_best_effort(path)?;
+
+    const BLOCKED_PREFIXES: &[&str] = &[
+        "/System",
+        "/etc",
+        "/private/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/dev",
+        "/Library/SystemExtensions",
+        "/var/root",
+        "/private/var/root",
+    ];
+    for candidate in [path, canonical.as_path()] {
+        let path_str = candidate.to_string_lossy();
+        if BLOCKED_PREFIXES
+            .iter()
+            .any(|prefix| path_str == *prefix || path_str.starts_with(&format!("{prefix}/")))
+        {
+            return Err(AppError::validation(
+                "Custom backup destination cannot point to a protected system directory",
+            ));
+        }
     }
-    Ok(path.to_path_buf())
+    Ok(canonical)
+}
+
+/// Canonicalizes `path` if it exists; otherwise canonicalizes its deepest existing ancestor
+/// and appends the remaining relative components.
+pub fn canonicalize_best_effort(path: &Path) -> AppResult<PathBuf> {
+    let mut existing = path;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        match existing.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                match existing.parent() {
+                    Some(parent) => existing = parent,
+                    None => break,
+                }
+            }
+            None => break,
+        }
+    }
+    let mut resolved = if existing.exists() {
+        fs::canonicalize(existing)?
+    } else {
+        existing.to_path_buf()
+    };
+    for comp in tail.into_iter().rev() {
+        resolved.push(comp);
+    }
+    Ok(resolved)
+}
+
+fn collect_media_rights_manifest(conn: &Connection) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, project_id, title, rights_status, file_path, fingerprint, metadata_json
+         FROM materials
+         ORDER BY project_id ASC, created_at ASC",
+    ) else {
+        return out;
+    };
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, String>(6)?,
+        ))
+    });
+    if let Ok(iter) = rows {
+        for item in iter.flatten() {
+            let (id, project_id, title, rights_status, file_path, fingerprint, meta_json) = item;
+            let meta: serde_json::Value =
+                serde_json::from_str(&meta_json).unwrap_or_else(|_| serde_json::json!({}));
+            let exists = file_path
+                .as_deref()
+                .map(|p| Path::new(p).is_file())
+                .unwrap_or(false);
+            out.push(serde_json::json!({
+                "materialId": id,
+                "projectId": project_id,
+                "title": title,
+                "rightsStatus": rights_status,
+                "evidenceRef": meta.get("evidenceRef").cloned().unwrap_or(serde_json::Value::Null),
+                "filePath": file_path,
+                "fileExists": exists,
+                "fingerprint": fingerprint,
+                "rawFingerprint": meta.get("rawFingerprint").cloned().unwrap_or(serde_json::Value::Null),
+            }));
+        }
+    }
+    out
 }
 
 /// Independently opens a candidate SQLite database read-only and verifies:

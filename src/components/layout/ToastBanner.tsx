@@ -1,4 +1,5 @@
 import { AlertCircle, CheckCircle2, Info } from 'lucide-react'
+import { Button } from '@/components/ui'
 import type { ToastNotice } from '@/types/app'
 
 export function ToastBanner({ toast }: { toast: ToastNotice | null }) {
@@ -22,7 +23,7 @@ export function ToastBanner({ toast }: { toast: ToastNotice | null }) {
     <div
       role={tone === 'error' ? 'alert' : 'status'}
       aria-live={tone === 'error' ? 'assertive' : 'polite'}
-      className={`fixed bottom-6 right-7 z-50 flex max-w-md items-center gap-2.5 rounded-2xl border bg-white/95 px-4 py-3 text-sm font-medium text-[#173342] backdrop-blur-md ${borderClass}`}
+      className={`fixed bottom-6 right-7 z-50 flex max-w-lg items-center gap-2.5 rounded-2xl border bg-white/95 px-4 py-3 text-sm font-medium text-[#173342] backdrop-blur-md ${borderClass}`}
     >
       <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full ${iconBgClass}`}>
         {tone === 'error' || tone === 'warning' ? (
@@ -34,6 +35,16 @@ export function ToastBanner({ toast }: { toast: ToastNotice | null }) {
         )}
       </span>
       <span className="leading-snug">{toast.message}</span>
+      {toast.actionLabel && toast.onAction && (
+        <Button
+          size="sm"
+          variant="secondary"
+          className="ml-1 h-7 shrink-0 px-2.5 text-xs"
+          onClick={toast.onAction}
+        >
+          {toast.actionLabel}
+        </Button>
+      )}
     </div>
   )
 }

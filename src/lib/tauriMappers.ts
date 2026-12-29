@@ -4,22 +4,26 @@ import type {
   Episode,
   Material,
   MaterialStatus,
+  ModelItem,
   Project,
   ReasonType,
   RustAppSettings,
   ScriptLine,
   SegmentSnapshotInput,
+  StyleProfile,
   TaskKind,
   TaskRecord,
   TaskStatus,
   VoicePreset,
   WorkbenchSegment,
+  YoutubeCandidate,
 } from './tauriBindings.ts'
 import type {
   AppSettings,
   BatchTaskItem,
   BatchTaskStage,
   BatchTaskStatus,
+  CandidateVideoItem,
   CategoryItem,
   CrawlTaskItem,
   CrawlTaskStatus,
@@ -45,11 +49,25 @@ const ERROR_CODE_LABELS: Record<string, string> = {
   MIGRATION_ERROR: '数据库迁移错误',
   MODEL_MISSING: '本地模型缺失',
   MEMORY_INSUFFICIENT: '本机内存不足',
+  INFERENCE_UNAVAILABLE: '本地推理服务不可用',
   SIDECAR_NOT_FOUND: '未找到 Python sidecar 程序',
   SIDECAR_UNAVAILABLE: 'Python sidecar 服务不可达',
   UNAUTHORIZED: '内部接口未授权',
   RIGHTS_BLOCKED: '被权利门禁拦截',
+  VOICE_UNVERIFIED: '声线版权尚未核验（已阻断合成）',
+  QUALITY_BLOCKED: '质检门禁未通过',
   BUDGET_BLOCKED: '超出预算上限',
+  DUPLICATE_ASSET: '检测到重复素材指纹',
+  BAD_REQUEST: '请求参数不合法',
+  PATH_FORBIDDEN: '文件路径不在允许访问目录内',
+  YTDLP_NOT_FOUND: '未检测到 yt-dlp 工具',
+  INVALID_MEDIA: '无效或不支持的媒体文件',
+  PROCESS_FAILED: '媒体处理子进程失败',
+  PROCESS_TIMEOUT: '媒体处理超时',
+  INGEST_NETWORK: '网络异常或搜索超时',
+  INGEST_RATE_LIMITED: 'YouTube 访问频率受限',
+  INGEST_UNAVAILABLE: '目标视频不可用或受地区限制',
+  INGEST_FAILED: 'YouTube 发现/解析失败',
   NOT_IMPLEMENTED: '该能力暂未接入',
   IO_ERROR: '本地文件读写错误',
   INTERNAL_ERROR: '内部错误',
@@ -158,6 +176,7 @@ export function mapProjectFromRust(p: Project): ProjectAccount {
     avatar: p.avatar || '/images/cat-docu.webp',
     budgetUsed: p.budgetUsed,
     budgetLimit: p.budgetLimit,
+    styleVersion: p.styleVersion ?? 0,
   }
 }
 
@@ -340,6 +359,9 @@ export function mapVoicePresetFromRust(v: VoicePreset): VoicePresetItem {
     description: v.description,
     sampleText: v.sampleText,
     engineLabel: `开源 TTS · ${v.sourceModel} 预设`,
+    available: v.available ?? false,
+    rightsVerified: v.rightsVerified ?? false,
+    licenseStatus: v.licenseStatus ?? 'unverified',
   }
 }
 
@@ -418,13 +440,83 @@ export function mapTaskFromRust(t: TaskRecord): BatchTaskItem {
   }
 }
 
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let val = bytes
+  let idx = 0
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024
+    idx += 1
+  }
+  return `${idx === 0 ? Math.round(val) : val.toFixed(val >= 100 ? 0 : val >= 10 ? 1 : 2)} ${units[idx]}`
+}
+
+export function isModelMissingError(err: unknown): boolean {
+  return isAppError(err) && err.code === 'MODEL_MISSING'
+}
+
 const VALID_ROLES = new Set<LocalModelItem['role']>(['VLM', 'LLM', 'ASR', 'TTS'])
 const VALID_FRAMEWORKS = new Set<LocalModelItem['framework']>([
+  'Ollama',
+  'CTranslate2',
+  'ONNX',
   'MLX',
   'llama.cpp',
   'CoreML',
-  'ONNX',
 ])
+
+export function mapModelItemFromRust(m: ModelItem): LocalModelItem {
+  const upperRole = m.role.toUpperCase()
+  const role: LocalModelItem['role'] = VALID_ROLES.has(upperRole as LocalModelItem['role'])
+    ? (upperRole as LocalModelItem['role'])
+    : 'LLM'
+  const framework: LocalModelItem['framework'] =
+    role === 'VLM' || role === 'LLM'
+      ? 'Ollama'
+      : role === 'ASR'
+        ? 'CTranslate2'
+        : 'ONNX'
+  const sizeGb = m.totalBytes > 0 ? Math.round((m.totalBytes / 1_000_000_000) * 100) / 100 : 0
+  const validStatus: LocalModelItem['status'] =
+    m.status === 'installed' ||
+    m.status === 'ready' ||
+    m.status === 'downloading' ||
+    m.status === 'verifying' ||
+    m.status === 'deleting' ||
+    m.status === 'partial' ||
+    m.status === 'invalid' ||
+    m.status === 'missing' ||
+    m.status === 'failed' ||
+    m.status === 'cancelled'
+      ? m.status
+      : m.installed
+        ? 'installed'
+        : 'missing'
+
+  return {
+    id: m.id,
+    name: m.name,
+    role,
+    framework,
+    quantization: m.version || (role === 'VLM' ? 'Q4_K_M' : role === 'LLM' ? 'Q8_0' : role === 'ASR' ? 'INT8' : 'ONNX'),
+    sizeGb,
+    memoryGb: role === 'VLM' ? 3.2 : role === 'LLM' ? 2.8 : role === 'ASR' ? 1.2 : 0.4,
+    status: validStatus,
+    purpose: m.description,
+    required: m.required,
+    license: m.license,
+    source: m.source,
+    version: m.version,
+    totalBytes: m.totalBytes,
+    installedBytes: m.installedBytes,
+    ollamaModel: m.ollamaModel ?? null,
+    progress: m.progress ?? (m.installed ? 100 : 0),
+    stage: m.stage ?? undefined,
+    errorMessage: m.errorMessage ?? undefined,
+    taskId: m.taskId ?? null,
+  }
+}
 
 export function mapSettingsFromRust(
   rust: RustAppSettings,
@@ -434,22 +526,25 @@ export function mapSettingsFromRust(
   const localModels: LocalModelItem[] = rust.models.map((m) => ({
     id: m.id,
     name: m.name,
-    role: VALID_ROLES.has(m.role as LocalModelItem['role'])
-      ? (m.role as LocalModelItem['role'])
+    role: VALID_ROLES.has(m.role.toUpperCase() as LocalModelItem['role'])
+      ? (m.role.toUpperCase() as LocalModelItem['role'])
       : 'LLM',
     framework: VALID_FRAMEWORKS.has(m.framework as LocalModelItem['framework'])
       ? (m.framework as LocalModelItem['framework'])
-      : 'MLX',
+      : 'Ollama',
     quantization: m.quantization,
     sizeGb: m.sizeGb,
     memoryGb: m.memoryGb,
-    status: m.status === 'ready' || m.status === 'downloading' ? m.status : 'missing',
+    status:
+      m.status === 'ready' || m.status === 'installed' || m.status === 'downloading'
+        ? m.status
+        : 'missing',
     purpose: m.purpose,
   }))
 
   const matchedVoice = opts?.voicePresets?.find((v) => v.id === rust.defaultVoicePresetId)
   const modelCacheGb = localModels
-    .filter((m) => m.status === 'ready')
+    .filter((m) => m.status === 'ready' || m.status === 'installed')
     .reduce((acc, m) => acc + m.sizeGb, 0)
 
   return {
@@ -467,9 +562,16 @@ export function mapSettingsFromRust(
     deviceProfile: opts?.deviceProfile ?? base.deviceProfile,
     localServiceRunning: opts?.sidecarRunning ?? base.localServiceRunning,
     localServicePort: rust.localServicePort,
+    modelsRoot: rust.modelsRoot ?? base.modelsRoot,
     localModels,
     rightsGateEnabled: rust.rightsGateEnabled,
     modelCacheGb: Math.round(modelCacheGb * 10) / 10,
+    exportSpeed: rust.exportSpeed ?? base.exportSpeed ?? 1.0,
+    exportVertical: rust.exportVertical ?? base.exportVertical ?? false,
+    bgmPath: rust.bgmPath ?? base.bgmPath ?? undefined,
+    bgmVolume: rust.bgmVolume ?? base.bgmVolume ?? 0.15,
+    bgmFadeSec: rust.bgmFadeSec ?? base.bgmFadeSec ?? 0,
+    bgmApproved: rust.bgmApproved ?? base.bgmApproved ?? false,
   }
 }
 
@@ -488,6 +590,12 @@ export function mapSettingsToRust(
     rightsGateEnabled: ui.rightsGateEnabled,
     episodeBudgetLimit: ui.episodeBudgetLimit,
     monthlyBudgetLimit: ui.monthlyBudgetLimit,
+    exportSpeed: ui.exportSpeed ?? baseRust.exportSpeed ?? 1.0,
+    exportVertical: ui.exportVertical ?? baseRust.exportVertical ?? false,
+    bgmPath: ui.bgmPath ?? null,
+    bgmVolume: ui.bgmVolume ?? baseRust.bgmVolume ?? 0.15,
+    bgmFadeSec: ui.bgmFadeSec ?? baseRust.bgmFadeSec ?? 0,
+    bgmApproved: ui.bgmApproved ?? baseRust.bgmApproved ?? false,
     models: ui.localModels.map((m) => ({
       id: m.id,
       name: m.name,
@@ -500,4 +608,91 @@ export function mapSettingsToRust(
       purpose: m.purpose,
     })),
   }
+}
+
+// ---------------------------------------------------------------------------
+// IN-03 YouTube Candidate & NEW-03 Style Profile Helpers
+// ---------------------------------------------------------------------------
+
+export function mapYoutubeCandidateToItem(
+  cand: YoutubeCandidate,
+  existingSourceUrls: ReadonlySet<string> = new Set()
+): CandidateVideoItem {
+  const isDuplicate =
+    existingSourceUrls.has(cand.webpageUrl) ||
+    Array.from(existingSourceUrls).some((url) => cand.id && url.includes(cand.id))
+  const resLabel =
+    cand.width && cand.height ? `${cand.width}×${cand.height}` : '待抓取探测'
+  const rightsStatus: CandidateVideoItem['rightsStatus'] =
+    cand.rightsStatus === 'cc'
+      ? 'cc'
+      : cand.rightsStatus === 'restricted'
+        ? 'restricted'
+        : 'unknown'
+
+  return {
+    id: `yt-${cand.id}`,
+    title: cand.title?.trim() || `YouTube 视频 (${cand.id})`,
+    channel: cand.uploader?.trim() || '未知频道',
+    duration:
+      cand.durationSec !== null && Number.isFinite(cand.durationSec) && cand.durationSec >= 0
+        ? formatDurationMmSs(cand.durationSec)
+        : '未知时长',
+    durationSec: cand.durationSec ?? undefined,
+    viewsLabel: cand.license ? `许可：${cand.license}` : '仅抓画面（不读字幕）',
+    resolution: resLabel,
+    rightsStatus,
+    dedupHint: isDuplicate
+      ? '检测到素材池已存在相同链接或视频 ID'
+      : '未在当前项目素材池中发现重复记录',
+    summary: `来源：${cand.webpageUrl}`,
+    sourceUrl: cand.webpageUrl,
+    thumbnail: cand.thumbnail || '/images/yt-truck.webp',
+    addedToPool: isDuplicate,
+    isDemo: false,
+  }
+}
+
+export interface StyleRadarDatum {
+  label: string
+  current: number
+  previous: number
+  available: boolean
+}
+
+export function mapStyleProfileToRadar(
+  profile: StyleProfile,
+  previous?: StyleProfile | null
+): StyleRadarDatum[] {
+  const toVal = (v: number | null | undefined): number =>
+    typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(100, Math.round(v))) : 0
+  const isAvail = (v: number | null | undefined): boolean =>
+    typeof v === 'number' && Number.isFinite(v)
+
+  return [
+    {
+      label: '综合节奏',
+      current: toVal(profile.scores.pacing),
+      previous: previous ? toVal(previous.scores.pacing) : 0,
+      available: isAvail(profile.scores.pacing),
+    },
+    {
+      label: '镜头节奏',
+      current: toVal(profile.scores.shotPacing),
+      previous: previous ? toVal(previous.scores.shotPacing) : 0,
+      available: isAvail(profile.scores.shotPacing),
+    },
+    {
+      label: '口播节奏',
+      current: toVal(profile.scores.speechPacing),
+      previous: previous ? toVal(previous.scores.speechPacing) : 0,
+      available: isAvail(profile.scores.speechPacing),
+    },
+    {
+      label: '音频活跃度',
+      current: toVal(profile.scores.audioStyle),
+      previous: previous ? toVal(previous.scores.audioStyle) : 0,
+      available: isAvail(profile.scores.audioStyle),
+    },
+  ]
 }

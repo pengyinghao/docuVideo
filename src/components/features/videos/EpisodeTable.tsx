@@ -232,7 +232,7 @@ export function EpisodeTable({
             <ChevronRight className="h-3.5 w-3.5" />
           </button>
           <Select value={pageSize} onValueChange={(v) => onPageSizeChange(v ?? '20')}>
-            <SelectTrigger size="small" className="min-w-[88px]">
+            <SelectTrigger size="small" className="min-w-[88px]" aria-label="每页显示条数">
               <SelectValue>{pageSize} 条/页</SelectValue>
             </SelectTrigger>
             <SelectContent>

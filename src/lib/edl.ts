@@ -119,7 +119,8 @@ export function getEdlTotals(
   const suggestedSavedSec = roundSec(
     suggestedChapters.reduce((acc, ch) => acc + getClipDuration(ch), 0)
   )
-  const denom = sumAllClips > 0 ? sumAllClips : sourceTotalSec
+  // RV-06 / docs: compression ratio denominator is the full source duration so trimmed gaps count as deleted.
+  const denom = sourceTotalSec > 0 ? sourceTotalSec : sumAllClips
   const compressionRatio =
     denom > 0 ? Math.max(0, Math.min(100, Math.round(((denom - keptTotalSec) / denom) * 100))) : 0
 

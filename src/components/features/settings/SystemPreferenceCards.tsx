@@ -1,7 +1,14 @@
+import * as React from 'react'
 import { HardDrive, Info, Play, ShieldCheck, Tv, Youtube } from 'lucide-react'
 import {
   Button,
   Card,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   Progress,
   Select,
   SelectContent,
@@ -139,13 +146,23 @@ export function RightsAndStorageCards({
   onUpdate,
   onClearCache,
   onClearModelCache,
+  onOpenModelsDir,
+  modelsRoot,
+  installedModelCount,
+  isTauri = false,
 }: {
   settings: AppSettings
   onUpdate: (patch: Partial<AppSettings>) => void
   onClearCache: () => void
   onClearModelCache: () => void
+  onOpenModelsDir?: () => void
+  modelsRoot?: string
+  installedModelCount?: number
+  isTauri?: boolean
 }) {
+  const [confirmClearOpen, setConfirmClearOpen] = React.useState(false)
   const totalGb = settings.cacheGb + settings.modelCacheGb
+  const effectiveRoot = modelsRoot || settings.modelsRoot || '应用数据目录/models'
   return (
     <>
       <Card className="flex flex-col justify-between p-5">
@@ -181,9 +198,9 @@ export function RightsAndStorageCards({
               <HardDrive className="h-5 w-5" />
             </span>
             <div>
-              <h2 className="text-base font-bold text-[#173342]">存储与模型缓存清理</h2>
+              <h2 className="text-base font-bold text-[#173342]">存储与模型目录管理</h2>
               <p className="mt-0.5 text-xs text-[#617981]">
-                分别管理临时渲染缓存与本地开源模型权重缓存
+                统一目录管理临时渲染缓存与本地模型权重
               </p>
             </div>
           </div>
@@ -197,19 +214,53 @@ export function RightsAndStorageCards({
             >
               清临时缓存
             </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={onClearModelCache}
-              disabled={settings.modelCacheGb === 0}
-              className="px-3"
-            >
-              清模型缓存
-            </Button>
+            {isTauri && onOpenModelsDir ? (
+              <Button variant="outline" size="sm" onClick={onOpenModelsDir} className="px-3">
+                打开模型目录
+              </Button>
+            ) : (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setConfirmClearOpen(true)}
+                disabled={settings.modelCacheGb === 0}
+                className="px-3"
+              >
+                清空演示模型
+              </Button>
+            )}
           </div>
         </div>
 
+        <Dialog open={confirmClearOpen} onOpenChange={setConfirmClearOpen}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>确认清空演示模型状态？</DialogTitle>
+              <DialogDescription>
+                仅重置当前浏览器预览模式的模拟模型状态。在桌面端删除已安装模型请在上方模型列表逐项确认，以免误删大体积权重文件。
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setConfirmClearOpen(false)}>
+                取消
+              </Button>
+              <Button
+                variant="destructive"
+                onClick={() => {
+                  setConfirmClearOpen(false)
+                  onClearModelCache()
+                }}
+              >
+                确认清空
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+
         <div className="mt-4 space-y-2.5">
+          <div className="truncate rounded-lg bg-[#f5fbf8] px-3 py-1.5 font-mono text-[11px] text-[#46616e]">
+            模型根目录：{effectiveRoot}
+          </div>
           <div className="grid grid-cols-2 gap-3 text-xs tabular-nums">
             <div className="rounded-xl bg-[#f5fbf8] px-3 py-2">
               <div className="text-[#617981]">临时文件缓存</div>
@@ -218,7 +269,9 @@ export function RightsAndStorageCards({
               </div>
             </div>
             <div className="rounded-xl bg-[#f5fbf8] px-3 py-2">
-              <div className="text-[#617981]">本地模型缓存</div>
+              <div className="text-[#617981]">
+                本地模型占用{typeof installedModelCount === 'number' ? ` (${installedModelCount} 个已装)` : ''}
+              </div>
               <div className="mt-0.5 text-sm font-bold text-[#173342]">
                 {settings.modelCacheGb.toFixed(1)} GB
               </div>
@@ -227,7 +280,7 @@ export function RightsAndStorageCards({
           <div className="flex items-baseline gap-1.5 text-xs text-[#46616e] tabular-nums">
             <span>合计占用：</span>
             <span className="font-bold text-[#173342]">{totalGb.toFixed(1)} GB</span>
-            <span className="text-[#7a929e]">（清理模型缓存后需重新下载权重）</span>
+            <span className="text-[#7a929e]">（删除模型请在上方模型列表逐项确认，防止误删）</span>
           </div>
           <Progress value={Math.min(100, Math.round((totalGb / 36) * 100))} trackClassName="h-2" />
         </div>

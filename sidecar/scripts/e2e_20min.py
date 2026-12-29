@@ -83,7 +83,7 @@ def main():
     # Approve deterministic fixture text so ASR evidence is comparable across runs.
     voice_path = directory / "narration.wav"
     voice_draft = {"segment": {"id": "first", "confirmed": True, "text": draft, "availableSec": 540},
-                   "voiceId": "zh-gentle", "outPath": str(voice_path)}
+                   "voiceId": "voice-docu-male", "outPath": str(voice_path)}
     try:
         voice = stage("voice", task, "pipeline.voice", voice_draft)
         mp3 = stage("regenerateMp3", task, "pipeline.voiceRegenerate",
@@ -95,7 +95,7 @@ def main():
             "-f", "lavfi", "-i", "anullsrc=r=22050:cl=mono", "-t", "3", str(voice_path),
         ])
         voice, mp3 = {"placeholder": True, "error": exc.as_dict()}, None
-    asr_ready = config.models_ready()["asrReady"] and not voice.get("placeholder")
+    asr_ready = config.models()["asr"]["available"] and not voice.get("placeholder")
     subtitles = stage("subtitle", task, "pipeline.subtitle", {
         "confirmed": True, "audioPath": str(voice_path), "text": draft, "edl": edl,
         "sourceStart": 0, "checkAsr": bool(asr_ready),

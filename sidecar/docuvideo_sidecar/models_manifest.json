@@ -1,0 +1,283 @@
+[
+  {
+    "id": "qwen3-vl-2b",
+    "role": "vlm",
+    "name": "Qwen3-VL 2B 画面理解",
+    "description": "分析画面并生成分段建议。",
+    "required": true,
+    "source": "unsloth/Qwen3-VL-2B-Instruct-GGUF",
+    "license": "Apache-2.0",
+    "version": "8dcb98e52a1d1d02dce9249e5ab15bae8121c666",
+    "files": [
+      {
+        "path": "vlm/Qwen3-VL-2B-Instruct-Q4_K_M.gguf",
+        "url": "https://huggingface.co/unsloth/Qwen3-VL-2B-Instruct-GGUF/resolve/8dcb98e52a1d1d02dce9249e5ab15bae8121c666/Qwen3-VL-2B-Instruct-Q4_K_M.gguf",
+        "sizeBytes": 1107410624,
+        "sha256": "858fcf2a39dc73b26dd86592cb0a5f949b59d1edb365d1dea98e46b02e955e56"
+      },
+      {
+        "path": "vlm/mmproj-F16.gguf",
+        "url": "https://huggingface.co/unsloth/Qwen3-VL-2B-Instruct-GGUF/resolve/8dcb98e52a1d1d02dce9249e5ab15bae8121c666/mmproj-F16.gguf",
+        "sizeBytes": 819395232,
+        "sha256": "cd5a851d3928697fa1bd76d459d2cc409b6cf40c9d9682b2f5c8e7c6a9f9630f"
+      }
+    ],
+    "totalBytes": 1926805856,
+    "ollamaModel": "docuvideo-qwen3-vl:2b"
+  },
+  {
+    "id": "qwen3-1.7b",
+    "role": "llm",
+    "name": "Qwen3 1.7B 文案润色",
+    "description": "生成和润色中文口播文案。",
+    "required": true,
+    "source": "Qwen/Qwen3-1.7B-GGUF",
+    "license": "Apache-2.0",
+    "version": "90862c4b9d2787eaed51d12237eafdfe7c5f6077",
+    "files": [
+      {
+        "path": "llm/Qwen3-1.7B-Q8_0.gguf",
+        "url": "https://huggingface.co/Qwen/Qwen3-1.7B-GGUF/resolve/90862c4b9d2787eaed51d12237eafdfe7c5f6077/Qwen3-1.7B-Q8_0.gguf",
+        "sizeBytes": 1834426016,
+        "sha256": "061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a"
+      }
+    ],
+    "totalBytes": 1834426016,
+    "ollamaModel": "docuvideo-qwen3:1.7b"
+  },
+  {
+    "id": "faster-whisper-small",
+    "role": "asr",
+    "name": "Faster Whisper Small 语音识别",
+    "description": "识别解说语音并校对字幕时间。",
+    "required": true,
+    "source": "Systran/faster-whisper-small",
+    "license": "MIT",
+    "version": "536b0662742c02347bc0e980a01041f333bce120",
+    "files": [
+      {
+        "path": "asr/faster-whisper-small/model.bin",
+        "url": "https://huggingface.co/Systran/faster-whisper-small/resolve/536b0662742c02347bc0e980a01041f333bce120/model.bin",
+        "sizeBytes": 483546902,
+        "sha256": "3e305921506d8872816023e4c273e75d2419fb89b24da97b4fe7bce14170d671"
+      },
+      {
+        "path": "asr/faster-whisper-small/config.json",
+        "url": "https://huggingface.co/Systran/faster-whisper-small/resolve/536b0662742c02347bc0e980a01041f333bce120/config.json",
+        "sizeBytes": 2370,
+        "sha256": "b55496ac7940a7ae47d2c01eab40edfd8701feec1229d9cce3b40014383fb828"
+      },
+      {
+        "path": "asr/faster-whisper-small/tokenizer.json",
+        "url": "https://huggingface.co/Systran/faster-whisper-small/resolve/536b0662742c02347bc0e980a01041f333bce120/tokenizer.json",
+        "sizeBytes": 2203239,
+        "sha256": "fb7b63191e9bb045082c79fd742a3106a12c99513ab30df4a0d47fa6cb6fd0ab"
+      },
+      {
+        "path": "asr/faster-whisper-small/vocabulary.txt",
+        "url": "https://huggingface.co/Systran/faster-whisper-small/resolve/536b0662742c02347bc0e980a01041f333bce120/vocabulary.txt",
+        "sizeBytes": 459861,
+        "sha256": "34ce3fe1c5041027b3f8d42912270993f986dbc4bb34cf27f951e34a1e453913"
+      }
+    ],
+    "totalBytes": 486212372
+  },
+  {
+    "id": "piper-huayan",
+    "role": "tts",
+    "name": "Piper Huayan 语音合成",
+    "description": "普通话预置声线及 g2pW 发音资源。",
+    "required": true,
+    "source": "rhasspy/piper-voices",
+    "license": "需核实（Huayan 模型卡将数据集许可标为 Unknown）",
+    "version": "b35e8d70c72a6e090b48d2886a80bce91d8a9593",
+    "files": [
+      {
+        "path": "tts/piper-huayan/zh_CN-huayan-medium.onnx",
+        "url": "https://huggingface.co/rhasspy/piper-voices/resolve/b35e8d70c72a6e090b48d2886a80bce91d8a9593/zh/zh_CN/huayan/medium/zh_CN-huayan-medium.onnx",
+        "sizeBytes": 63221984,
+        "sha256": "ffa9ef7e80d8fc87e7b867a731c19f8dc1345b074e6ef2c5929661499e9ab1fc"
+      },
+      {
+        "path": "tts/piper-huayan/zh_CN-huayan-medium.onnx.json",
+        "url": "https://huggingface.co/rhasspy/piper-voices/resolve/b35e8d70c72a6e090b48d2886a80bce91d8a9593/zh/zh_CN/huayan/medium/zh_CN-huayan-medium.onnx.json",
+        "sizeBytes": 4433,
+        "sha256": "f28b7365a5998cbb83b3e951cf13ef4830b559bf103c28fe4b0477ffab7dc169"
+      },
+      {
+        "path": "tts/piper-huayan/MODEL_CARD",
+        "url": "https://huggingface.co/rhasspy/piper-voices/resolve/b35e8d70c72a6e090b48d2886a80bce91d8a9593/zh/zh_CN/huayan/medium/MODEL_CARD",
+        "sizeBytes": 549,
+        "sha256": "573ffde61acd452335ece82424f16d625eaf643616791ca1d25606e009888819"
+      },
+      {
+        "path": "tts/piper-huayan/g2pW/g2pw.tar.gz",
+        "url": "https://huggingface.co/datasets/rhasspy/piper-checkpoints/resolve/b18a8fea65d1e6b6519648456cabeff5d76ab8de/zh/zh_CN/_resources/g2pw.tar.gz",
+        "sizeBytes": 112991734,
+        "sha256": "252c6f561c11014fbb243d70aec993a816d82109887b91edcda0261ab9967060",
+        "outputs": [
+          {
+            "member": "g2pw.onnx",
+            "path": "tts/piper-huayan/g2pW/g2pw.onnx",
+            "sha256": "367b87bfb59826590d1d85bd19a21d46aad3332fb364eca0c61d93cabe1d0323",
+            "sizeBytes": 159287362
+          },
+          {
+            "member": "config.py",
+            "path": "tts/piper-huayan/g2pW/config.py",
+            "sha256": "d2fe94e751a47d684dc0033df1c6c249c9595ee7f3f66b0f04414457b0b98612",
+            "sizeBytes": 341
+          },
+          {
+            "member": "POLYPHONIC_CHARS.txt",
+            "path": "tts/piper-huayan/g2pW/POLYPHONIC_CHARS.txt",
+            "sha256": "b63cd02d842dbaea32ca55b3fbbdef986a617854967cc2fb9ec1f2126715b747",
+            "sizeBytes": 102449
+          },
+          {
+            "member": "MONOPHONIC_CHARS.txt",
+            "path": "tts/piper-huayan/g2pW/MONOPHONIC_CHARS.txt",
+            "sha256": "e46c9190330e95757573159eef921a577849426728e72c0e6a427f9e4c00b31e",
+            "sizeBytes": 120779
+          },
+          {
+            "member": "version",
+            "path": "tts/piper-huayan/g2pW/version",
+            "sha256": "517036ffbc4858eba27a01b85badcfd5e5c2a59a3d35d1898ab34567f818e799",
+            "sizeBytes": 5
+          }
+        ]
+      },
+      {
+        "path": "tts/piper-huayan/g2pW/g2pw-0.1.1-py3-none-any.whl",
+        "url": "https://files.pythonhosted.org/packages/d0/5d/12ab1e62f4d9bc2dcd4dfaf599047eacd87988f5c2f1b011fbfacb19673d/g2pw-0.1.1-py3-none-any.whl",
+        "sizeBytes": 283181,
+        "sha256": "de85b86773ad30f77320da1859e1f6c9a46ccf1c2ede24b35c9b9cfb2c7a197b",
+        "outputs": [
+          {
+            "member": "g2pw/bert-base-chinese_s2t_dict.txt",
+            "path": "tts/piper-huayan/g2pW/bert-base-chinese_s2t_dict.txt",
+            "sha256": "394822822c43f53adc258aaf7feca6e8bd82a84ff7d02ee4a6adcf70b572f447",
+            "sizeBytes": 13999
+          },
+          {
+            "member": "g2pw/bopomofo_to_pinyin_wo_tune_dict.json",
+            "path": "tts/piper-huayan/g2pW/bopomofo_to_pinyin_wo_tune_dict.json",
+            "sha256": "0fe90e26be7653023772b3ad2d08952961bbf295fb39ba685c7172d3d9769f52",
+            "sizeBytes": 7739
+          },
+          {
+            "member": "g2pw/char_bopomofo_dict.json",
+            "path": "tts/piper-huayan/g2pW/char_bopomofo_dict.json",
+            "sha256": "fbde8d392453612c814bb6728c6d5f52a1f9d38135a602ef98f821fa22d7f005",
+            "sizeBytes": 1851164
+          }
+        ]
+      },
+      {
+        "path": "tts/piper-huayan/g2pW/bert/config.json",
+        "url": "https://huggingface.co/google-bert/bert-base-chinese/resolve/8f23c25b06e129b6c986331a13d8d025a92cf0ea/config.json",
+        "sizeBytes": 624,
+        "sha256": "88af762cfb15fa9ce183c84dcbfdc9d635196ba635dfe81f265fdd21d67f4c4c"
+      },
+      {
+        "path": "tts/piper-huayan/g2pW/bert/tokenizer_config.json",
+        "url": "https://huggingface.co/google-bert/bert-base-chinese/resolve/8f23c25b06e129b6c986331a13d8d025a92cf0ea/tokenizer_config.json",
+        "sizeBytes": 49,
+        "sha256": "0f6d13e6f4da6f9e24f22ada6bc3be571123d858d7c0c05a8a7cd55a9c23c2e8"
+      },
+      {
+        "path": "tts/piper-huayan/g2pW/bert/vocab.txt",
+        "url": "https://huggingface.co/google-bert/bert-base-chinese/resolve/8f23c25b06e129b6c986331a13d8d025a92cf0ea/vocab.txt",
+        "sizeBytes": 109540,
+        "sha256": "45bbac6b341c319adc98a532532882e91a9cefc0329aa57bac9ae761c27b291c"
+      }
+    ],
+    "totalBytes": 176612094
+  },
+  {
+    "id": "kokoro-zh",
+    "role": "tts",
+    "name": "Kokoro 1.1 中文预置",
+    "description": "Sherpa-ONNX INT8 中文与英语预置声线",
+    "required": false,
+    "source": "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_1",
+    "license": "Apache-2.0",
+    "version": "155831f1b4ba23b1f5c058be6a61df90cefb2a37",
+    "files": [
+      {
+        "path": "tts/kokoro-zh/model.int8.onnx",
+        "url": "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_1/resolve/155831f1b4ba23b1f5c058be6a61df90cefb2a37/model.int8.onnx",
+        "sizeBytes": 114299010,
+        "sha256": "bda15858163726a492d02a9a727bc263551b86ac77f90812c4b30ff41d380e26"
+      },
+      {
+        "path": "tts/kokoro-zh/voices.bin",
+        "url": "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_1/resolve/155831f1b4ba23b1f5c058be6a61df90cefb2a37/voices.bin",
+        "sizeBytes": 53790720,
+        "sha256": "e64a5a581d8c2a350d848f51c3121657cd83aa07ed6109172177345874a7244c"
+      },
+      {
+        "path": "tts/kokoro-zh/tokens.txt",
+        "url": "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_1/resolve/155831f1b4ba23b1f5c058be6a61df90cefb2a37/tokens.txt",
+        "sizeBytes": 1111,
+        "sha256": "931ab2df2400cd65d580a22402024c2347ced8ae9ea300e545144b1aacc48e14"
+      },
+      {
+        "path": "tts/kokoro-zh/lexicon-zh.txt",
+        "url": "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_1/resolve/155831f1b4ba23b1f5c058be6a61df90cefb2a37/lexicon-zh.txt",
+        "sizeBytes": 2119465,
+        "sha256": "11111d8cd695fba2ace1367a1d0a708b586e6ef5c1f9be91da5d7eef129b651c"
+      },
+      {
+        "path": "tts/kokoro-zh/lexicon-us-en.txt",
+        "url": "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_1/resolve/155831f1b4ba23b1f5c058be6a61df90cefb2a37/lexicon-us-en.txt",
+        "sizeBytes": 5956885,
+        "sha256": "7daaab53a181be9885b853a8582bf1838186317e5dadacbcef9c426d6fa0da14"
+      },
+      {
+        "path": "tts/kokoro-zh/date-zh.fst",
+        "url": "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_1/resolve/155831f1b4ba23b1f5c058be6a61df90cefb2a37/date-zh.fst",
+        "sizeBytes": 59154,
+        "sha256": "eb8aa079ae3cb81d8f4404992f39d61a0cb990947512b5b8d1e54d1f6980e718"
+      },
+      {
+        "path": "tts/kokoro-zh/number-zh.fst",
+        "url": "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_1/resolve/155831f1b4ba23b1f5c058be6a61df90cefb2a37/number-zh.fst",
+        "sizeBytes": 64482,
+        "sha256": "743f402181fcfebf76cc2f0546b71fa26476e626fbe4e460fb7b4c3a7a8bd5bd"
+      },
+      {
+        "path": "tts/kokoro-zh/phone-zh.fst",
+        "url": "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_1/resolve/155831f1b4ba23b1f5c058be6a61df90cefb2a37/phone-zh.fst",
+        "sizeBytes": 88630,
+        "sha256": "1ac2b6fa56b1442320c4de7db08353bab8963a2b57f365eebcdd3a2d3562f8d7"
+      },
+      {
+        "path": "tts/kokoro-zh/LICENSE",
+        "url": "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_1/resolve/155831f1b4ba23b1f5c058be6a61df90cefb2a37/LICENSE",
+        "sizeBytes": 11358,
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      }
+    ],
+    "totalBytes": 176390815,
+    "voices": [
+      {
+        "id": "voice-warm-female",
+        "name": "温暖女声",
+        "gender": "female",
+        "style": "温和解说",
+        "speaker": "zf_001",
+        "speakerId": 3
+      },
+      {
+        "id": "voice-casual-host",
+        "name": "口语主持",
+        "gender": "male",
+        "style": "口语主持",
+        "speaker": "zm_009",
+        "speakerId": 58
+      }
+    ]
+  }
+]

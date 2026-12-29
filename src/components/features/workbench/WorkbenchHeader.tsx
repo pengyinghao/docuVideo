@@ -31,12 +31,12 @@ export function WorkbenchHeader({
   const [editingTitle, setEditingTitle] = React.useState(false)
 
   return (
-    <Card className="flex flex-wrap items-center justify-between gap-4 px-5 py-3">
+    <Card className="flex flex-wrap items-center justify-between gap-3 px-4 py-2">
       <div className="flex items-center gap-3.5">
         <img
           src="/images/train-banner.webp"
           alt={title}
-          className="h-11 w-20 rounded-xl object-cover ring-1 ring-[#ddebe4]"
+          className="h-9 w-16 rounded-lg object-cover ring-1 ring-[#ddebe4]"
         />
         <div>
           <div className="flex flex-wrap items-center gap-2">

@@ -32,7 +32,7 @@ export function ChaptersPanel({
   onAddChapter,
 }: ChaptersPanelProps) {
   return (
-    <Card className="flex min-w-0 flex-col overflow-hidden p-3.5 xl:col-span-3">
+    <Card className="flex min-w-0 flex-col overflow-hidden p-2.5 xl:col-span-3">
       <div className="mb-2 flex items-center justify-between gap-2">
         <h2 className="flex items-center gap-1.5 text-sm font-bold text-[#173342]">
           <Scissors className="h-4 w-4 text-[#0e9f8a]" />
@@ -80,7 +80,7 @@ export function ChaptersPanel({
         </div>
       </div>
 
-      <div className="max-h-[430px] space-y-2 overflow-y-auto pr-0.5">
+      <div className="max-h-[196px] space-y-1.5 overflow-y-auto pr-0.5 xl:max-h-[210px]">
         {chapters.map((ch) => {
           const keep = ch.status === 'keep'
           const selected = ch.id === activeChapterId

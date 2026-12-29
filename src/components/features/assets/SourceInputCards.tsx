@@ -1,28 +1,36 @@
 import * as React from 'react'
-import { Info, Link2, Search, Youtube } from 'lucide-react'
+import { Info, Link2, Loader2, Search, Youtube } from 'lucide-react'
 import { Button, Card, Input } from '@/components/ui'
 
 interface SourceInputCardsProps {
-  onSearchKeyword: (keyword: string) => void
-  onParseUrl: (url: string) => void
+  onSearchKeyword: (keyword: string) => void | Promise<void>
+  onParseUrl: (url: string) => void | Promise<void>
+  searching?: boolean
+  parsing?: boolean
+  isDemoMode?: boolean
 }
 
-export function SourceInputCards({ onSearchKeyword, onParseUrl }: SourceInputCardsProps) {
+export function SourceInputCards({
+  onSearchKeyword,
+  onParseUrl,
+  searching = false,
+  parsing = false,
+  isDemoMode = false,
+}: SourceInputCardsProps) {
   const [keyword, setKeyword] = React.useState('')
   const [youtubeUrl, setYoutubeUrl] = React.useState('')
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault()
-    if (keyword.trim()) {
-      onSearchKeyword(keyword.trim())
-      setKeyword('')
+    if (keyword.trim() && !searching) {
+      void onSearchKeyword(keyword.trim())
     }
   }
 
   const handleParse = (e: React.FormEvent) => {
     e.preventDefault()
-    if (youtubeUrl.trim()) {
-      onParseUrl(youtubeUrl.trim())
+    if (youtubeUrl.trim() && !parsing) {
+      void onParseUrl(youtubeUrl.trim())
       setYoutubeUrl('')
     }
   }
@@ -31,9 +39,16 @@ export function SourceInputCards({ onSearchKeyword, onParseUrl }: SourceInputCar
     <div className="space-y-2.5">
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <Card className="p-4">
-          <div className="mb-2.5 flex items-center gap-2 text-sm font-semibold text-[#173342]">
-            <Youtube className="h-4 w-4 text-[#e53935]" />
-            <span>关键词搜索 YouTube</span>
+          <div className="mb-2.5 flex items-center justify-between gap-2 text-sm font-semibold text-[#173342]">
+            <span className="inline-flex items-center gap-2">
+              <Youtube className="h-4 w-4 text-[#e53935]" />
+              <span>关键词搜索 YouTube</span>
+            </span>
+            {isDemoMode && (
+              <span className="rounded-full bg-[#fff4e0] px-2 py-0.5 text-[10px] font-medium text-[#b45309]">
+                浏览器演示数据
+              </span>
+            )}
           </div>
           <form onSubmit={handleSearch} className="flex gap-2">
             <Input
@@ -42,11 +57,16 @@ export function SourceInputCards({ onSearchKeyword, onParseUrl }: SourceInputCar
               placeholder="输入关键词发现长视频，如：巴铁卡车维修"
               prefix={<Search />}
               allowClear
+              disabled={searching}
               className="flex-1"
             />
-            <Button type="submit" className="px-4">
-              <Search className="h-3.5 w-3.5" />
-              搜索
+            <Button type="submit" className="px-4" disabled={searching || !keyword.trim()}>
+              {searching ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Search className="h-3.5 w-3.5" />
+              )}
+              {searching ? '搜索中' : '搜索'}
             </Button>
           </form>
         </Card>
@@ -63,10 +83,12 @@ export function SourceInputCards({ onSearchKeyword, onParseUrl }: SourceInputCar
               placeholder="粘贴 YouTube 视频 URL，解析后进入候选区"
               prefix={<Link2 />}
               allowClear
+              disabled={parsing}
               className="flex-1"
             />
-            <Button type="submit" className="px-5">
-              解析
+            <Button type="submit" className="px-5" disabled={parsing || !youtubeUrl.trim()}>
+              {parsing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              {parsing ? '解析中' : '解析'}
             </Button>
           </form>
         </Card>
@@ -75,7 +97,7 @@ export function SourceInputCards({ onSearchKeyword, onParseUrl }: SourceInputCar
       <div className="flex items-center gap-2 rounded-xl border border-[#d6ebe2] bg-[#f4fbf8] px-3.5 py-2 text-xs text-[#46616e]">
         <Info className="h-3.5 w-3.5 shrink-0 text-[#0e9f8a]" />
         <span>
-          仅获取视频画面，不抓取源站字幕/文案；后续中文解说均基于本地模型看画面原创撰写。
+          仅获取视频画面元数据，不下载视频、不抓取源站字幕/文案；后续中文解说均基于本地模型看画面原创撰写。
         </span>
       </div>
     </div>

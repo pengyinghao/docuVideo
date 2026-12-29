@@ -6,18 +6,37 @@ import { formatMmSs } from '@/lib/workbench'
 export function ExportPreviewCard({
   projectName,
   keptTotalSec,
+  exportSpeed = 1,
+  exportVertical = false,
 }: {
   projectName: string
   keptTotalSec: number
+  exportSpeed?: number
+  exportVertical?: boolean
 }) {
   const [playing, setPlaying] = React.useState(false)
+  const outputSec = exportSpeed > 0 ? keptTotalSec / exportSpeed : keptTotalSec
 
   return (
     <Card className="p-5">
-      <h2 className="mb-3.5 flex items-center gap-2 text-base font-bold text-[#173342]">
-        <Play className="h-4 w-4 fill-[#0e9f8a] text-[#0e9f8a]" />
-        成片预览
-      </h2>
+      <div className="mb-3.5 flex items-center justify-between gap-2">
+        <h2 className="flex items-center gap-2 text-base font-bold text-[#173342]">
+          <Play className="h-4 w-4 fill-[#0e9f8a] text-[#0e9f8a]" />
+          成片预览
+        </h2>
+        <div className="flex items-center gap-1.5">
+          {exportVertical && (
+            <Badge variant="info" className="text-[10px]">
+              9:16 竖屏
+            </Badge>
+          )}
+          {Math.abs(exportSpeed - 1) > 0.01 && (
+            <Badge variant="default" className="text-[10px] tabular-nums">
+              {exportSpeed.toFixed(2)}×
+            </Badge>
+          )}
+        </div>
+      </div>
       <div className="relative overflow-hidden rounded-2xl bg-[#10222c]">
         <img
           src="/demo/frames/ch-1.jpg"
@@ -56,7 +75,7 @@ export function ExportPreviewCard({
         </button>
 
         <div className="flex items-center justify-between bg-black/75 px-3.5 py-2 text-xs text-white">
-          <span className="tabular-nums">00:00 / {formatMmSs(keptTotalSec)}</span>
+          <span className="tabular-nums">00:00 / {formatMmSs(outputSec)}</span>
           <div className="flex items-center gap-2.5 text-white/85">
             <Volume2 className="h-3.5 w-3.5" />
             <Maximize2 className="h-3.5 w-3.5" />
@@ -74,6 +93,10 @@ interface QualityChecklistCardProps {
   deletedCount: number
   deAiHitCount: number
   originalityAvg: number
+  exportSpeed?: number
+  exportVertical?: boolean
+  bgmEnabled?: boolean
+  bgmApproved?: boolean
 }
 
 export function QualityChecklistCard({
@@ -82,7 +105,12 @@ export function QualityChecklistCard({
   deletedCount,
   deAiHitCount,
   originalityAvg,
+  exportSpeed = 1,
+  exportVertical = false,
+  bgmEnabled = false,
+  bgmApproved = false,
 }: QualityChecklistCardProps) {
+  const outputSec = exportSpeed > 0 ? keptTotalSec / exportSpeed : keptTotalSec
   const compressionRatio =
     sourceTotalSec > 0
       ? Math.round(((sourceTotalSec - keptTotalSec) / sourceTotalSec) * 100)
@@ -114,9 +142,11 @@ export function QualityChecklistCard({
       status: 'pass',
     },
     {
-      label: '画面清晰度与合规',
-      detail: '1080p 符合要求 · 未发现违规内容',
-      status: 'pass',
+      label: '输出规格与配乐',
+      detail: `${exportVertical ? '1080×1920（9:16 竖屏裁切）' : '1920×1080（16:9 横屏）'} · ${exportSpeed.toFixed(2)}× · ${
+        bgmEnabled ? (bgmApproved ? 'BGM 已授权' : 'BGM 未确认授权') : '无 BGM'
+      }`,
+      status: bgmEnabled && !bgmApproved ? 'warn' : 'pass',
     },
   ]
 
@@ -127,13 +157,14 @@ export function QualityChecklistCard({
         质量检查清单
       </h2>
 
-      <div className="mb-3.5 flex items-center justify-between gap-2 rounded-xl border border-[#d4ebe2] bg-[#edf9f4] px-3.5 py-2.5 text-xs tabular-nums">
+      <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#d4ebe2] bg-[#edf9f4] px-3.5 py-2.5 text-xs tabular-nums">
         <span className="inline-flex items-center gap-1.5 font-semibold text-[#173342]">
           <Scissors className="h-3.5 w-3.5 text-[#0e9f8a]" />
-          删减摘要
+          成片摘要
         </span>
         <span className="font-semibold text-[#0b6b5c]">
-          原片 {formatMmSs(sourceTotalSec)} → 成片 {formatMmSs(keptTotalSec)}（已删 {deletedCount} 段 / 省 {compressionRatio}%）
+          原片 {formatMmSs(sourceTotalSec)} → 剪辑 {formatMmSs(keptTotalSec)} → 成片{' '}
+          {formatMmSs(outputSec)}（删 {deletedCount} 段 / 省 {compressionRatio}% / {exportSpeed.toFixed(2)}×）
         </span>
       </div>
 

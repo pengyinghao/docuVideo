@@ -8,6 +8,7 @@ use crate::time_util::now_iso8601;
 const SEED_V1_MARKER_KEY: &str = "seed_v1_applied";
 const SEED_V2_MARKER_KEY: &str = "seed_v2_applied";
 const SEED_V3_MARKER_KEY: &str = "seed_v3_applied";
+const SEED_V4_MARKER_KEY: &str = "seed_v4_applied";
 const APP_SETTINGS_KEY: &str = "app_settings";
 
 /// Demo workbench chapters aligned 1:1 with `INITIAL_CHAPTERS` in `src/data/mockData.ts`.
@@ -266,6 +267,18 @@ const DEMO_SCRIPTS: &[DemoScriptRow] = &[
 pub fn seed_demo_data(db: &Database) -> AppResult<bool> {
     let mut conn = db.lock()?;
 
+    let v4_seeded: bool = conn
+        .query_row(
+            "SELECT 1 FROM settings WHERE key = ?1",
+            params![SEED_V4_MARKER_KEY],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+
+    if v4_seeded {
+        return Ok(false);
+    }
+
     let v3_seeded: bool = conn
         .query_row(
             "SELECT 1 FROM settings WHERE key = ?1",
@@ -273,10 +286,6 @@ pub fn seed_demo_data(db: &Database) -> AppResult<bool> {
             |_| Ok(true),
         )
         .unwrap_or(false);
-
-    if v3_seeded {
-        return Ok(false);
-    }
 
     let v2_seeded: bool = conn
         .query_row(
@@ -297,12 +306,28 @@ pub fn seed_demo_data(db: &Database) -> AppResult<bool> {
     let now = now_iso8601();
     let tx = conn.transaction()?;
 
+    if v3_seeded {
+        // Align voice presets canonical params and rights/availability metadata (RV-03)
+        align_voice_presets_canonical(&tx)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)",
+            params![SEED_V4_MARKER_KEY, "true", now],
+        )?;
+        tx.commit()?;
+        return Ok(true);
+    }
+
     if v2_seeded {
-        // Existing v2 database upgrading to schema v4: seed episodes & backfill material links idempotently
+        // Existing v2 database upgrading to schema v4+: seed episodes & backfill material links idempotently
         insert_demo_episodes_and_links(&tx, &now)?;
+        align_voice_presets_canonical(&tx)?;
         tx.execute(
             "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)",
             params![SEED_V3_MARKER_KEY, "true", now],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)",
+            params![SEED_V4_MARKER_KEY, "true", now],
         )?;
         tx.commit()?;
         return Ok(true);
@@ -337,6 +362,7 @@ pub fn seed_demo_data(db: &Database) -> AppResult<bool> {
         }
 
         insert_demo_episodes_and_links(&tx, &now)?;
+        align_voice_presets_canonical(&tx)?;
         tx.execute(
             "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)",
             params![SEED_V2_MARKER_KEY, "true", now],
@@ -344,6 +370,10 @@ pub fn seed_demo_data(db: &Database) -> AppResult<bool> {
         tx.execute(
             "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)",
             params![SEED_V3_MARKER_KEY, "true", now],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)",
+            params![SEED_V4_MARKER_KEY, "true", now],
         )?;
         tx.commit()?;
         return Ok(true);
@@ -522,7 +552,9 @@ pub fn seed_demo_data(db: &Database) -> AppResult<bool> {
     // 5b. Demo episodes (7 rows aligned with INITIAL_EPISODES) + material category/episode links
     insert_demo_episodes_and_links(&tx, &now)?;
 
-    // 6. Voice presets (4 open-source real-human voice presets; NO voice cloning)
+    // 6. Voice presets (4 canonical open-source real-human voice presets; NO voice cloning)
+    // Canonical params: { speed, pitch, pauseMs } aligned with Python sidecar.
+    // All presets default to rights_verified=0 (unverified) until license clearance is recorded.
     let voices = [
         (
             "voice-docu-male",
@@ -531,46 +563,59 @@ pub fn seed_demo_data(db: &Database) -> AppResult<bool> {
             "纪实 / 机械",
             "低频扎实、吐字克制，适合机械维修、自然探索与硬核深度解说。",
             "锈死的轮毂在高温喷枪下发出轻微爆裂声，真正的考验才刚刚开始。",
-            "CosyVoice2-0.5B",
-            r#"{"speed":1.0,"pauseLevel":55,"emotionLevel":60,"pitch":0.0}"#,
+            "Piper zh_CN-huayan-medium",
+            0_i32,
+            0_i32,
+            "unverified",
+            r#"{"speed":1.0,"pitch":0.0,"pauseMs":300}"#,
         ),
         (
             "voice-warm-female",
             "温暖治愈女声",
             "女声 · 柔润",
             "人文 / 旅行",
-            "呼吸感自然、音色亲和，适合旅行风景、人文故事与慢节奏纪实。",
+            "呼吸感自然、音色亲和，适合旅行风景、人文故事与慢节奏纪实（槽位待接入）。",
             "黄昏落进山谷，海风把一整天的疲惫都悄悄带走了。",
             "CosyVoice2-0.5B",
-            r#"{"speed":0.95,"pauseLevel":62,"emotionLevel":68,"pitch":0.0}"#,
+            0_i32,
+            0_i32,
+            "unverified",
+            r#"{"speed":0.95,"pitch":0.0,"pauseMs":350}"#,
         ),
         (
             "voice-casual-host",
             "轻松解说男声",
             "男声 · 明快",
             "科普 / 日常",
-            "语感松弛、口语自然，适合抖音长视频二创与趣味知识解说。",
+            "语感松弛、口语自然，适合抖音长视频二创与趣味知识解说（槽位待接入）。",
             "别看这颗螺栓小得不起眼，没了它整辆重卡真得趴窝在半路。",
             "F5-TTS",
-            r#"{"speed":1.05,"pauseLevel":48,"emotionLevel":65,"pitch":0.0}"#,
+            0_i32,
+            0_i32,
+            "unverified",
+            r#"{"speed":1.05,"pitch":0.0,"pauseMs":250}"#,
         ),
         (
             "voice-news-anchor",
             "清晰新闻播报",
             "女声 · 干练",
             "资讯 / 盘点",
-            "断句精准、咬字清晰，适合工程盘点、工艺拆解与客观陈述段落。",
+            "断句精准、咬字清晰，适合工程盘点、工艺拆解与客观陈述段落（槽位待接入）。",
             "完成轴承校正后，维修团队进行了三组冷启动与载重路试。",
             "Kokoro-82M",
-            r#"{"speed":1.0,"pauseLevel":45,"emotionLevel":40,"pitch":0.0}"#,
+            0_i32,
+            0_i32,
+            "unverified",
+            r#"{"speed":1.0,"pitch":0.0,"pauseMs":220}"#,
         ),
     ];
-    for (id, name, gender, style, desc, sample, model, params_json) in voices {
+    for (id, name, gender, style, desc, sample, model, avail, verified, lic, params_json) in voices
+    {
         tx.execute(
             "INSERT OR IGNORE INTO voice_presets
-             (id, name, gender_label, style_tag, description, sample_text, source_model, is_builtin, params_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9)",
-            params![id, name, gender, style, desc, sample, model, params_json, now],
+             (id, name, gender_label, style_tag, description, sample_text, source_model, is_builtin, available, rights_verified, license_status, params_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?11, ?12)",
+            params![id, name, gender, style, desc, sample, model, avail, verified, lic, params_json, now],
         )?;
     }
 
@@ -584,13 +629,13 @@ pub fn seed_demo_data(db: &Database) -> AppResult<bool> {
             "running",
             "画面分析",
             68_i32,
-            Some("Qwen2.5-VL-7B-Instruct · MLX 4-bit"),
+            Some("docuvideo-qwen3-vl:2b"),
             None::<&str>,
             None::<&str>,
             1_i32,
             Some(now.as_str()),
             None::<&str>,
-            r#"{"episodeLabel":"第27集","projectLabel":"巴铁维修","memoryGb":6.8,"thumbnail":"/demo/frames/ch-1.jpg"}"#,
+            r#"{"episodeLabel":"第27集","projectLabel":"巴铁维修","memoryGb":3.2,"thumbnail":"/demo/frames/ch-1.jpg"}"#,
         ),
         (
             "task-28",
@@ -600,13 +645,13 @@ pub fn seed_demo_data(db: &Database) -> AppResult<bool> {
             "queued",
             "删减建议",
             0_i32,
-            Some("Qwen2.5-7B-Instruct · llama.cpp Q4_K_M"),
+            Some("docuvideo-qwen3:1.7b"),
             None::<&str>,
             None::<&str>,
             1_i32,
             None::<&str>,
             None::<&str>,
-            r#"{"episodeLabel":"第28集","projectLabel":"巴铁维修","memoryGb":5.4,"thumbnail":"/images/truck-banner.webp"}"#,
+            r#"{"episodeLabel":"第28集","projectLabel":"巴铁维修","memoryGb":2.8,"thumbnail":"/images/truck-banner.webp"}"#,
         ),
         (
             "task-30",
@@ -671,9 +716,42 @@ pub fn seed_demo_data(db: &Database) -> AppResult<bool> {
         "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)",
         params![SEED_V3_MARKER_KEY, "true", now],
     )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)",
+        params![SEED_V4_MARKER_KEY, "true", now],
+    )?;
 
     tx.commit()?;
     Ok(true)
+}
+
+fn align_voice_presets_canonical(tx: &rusqlite::Transaction<'_>) -> AppResult<()> {
+    tx.execute(
+        "UPDATE voice_presets
+         SET source_model = 'Piper zh_CN-huayan-medium',
+             params_json = '{\"speed\":1.0,\"pitch\":0.0,\"pauseMs\":300}',
+             license_status = 'unverified',
+             rights_verified = 0
+         WHERE id = 'voice-docu-male'",
+        [],
+    )?;
+    for (id, speed, pause_ms) in [
+        ("voice-warm-female", 0.95_f64, 350_i64),
+        ("voice-casual-host", 1.05_f64, 250_i64),
+        ("voice-news-anchor", 1.0_f64, 220_i64),
+    ] {
+        let p = format!("{{\"speed\":{speed},\"pitch\":0.0,\"pauseMs\":{pause_ms}}}");
+        tx.execute(
+            "UPDATE voice_presets
+             SET params_json = ?1,
+                 available = 0,
+                 rights_verified = 0,
+                 license_status = 'unverified'
+             WHERE id = ?2",
+            params![p, id],
+        )?;
+    }
+    Ok(())
 }
 
 /// Inserts the 7 demo episodes aligned 1:1 with `INITIAL_EPISODES` in `src/data/mockData.ts`

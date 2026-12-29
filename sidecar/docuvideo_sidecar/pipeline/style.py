@@ -1,0 +1,169 @@
+"""Extract aggregate style statistics from local reference videos."""
+
+import re
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from ..errors import SidecarError, require
+from ..media.edl import interval_union
+from ..runner import check_cancel
+from .script import speech_char_count
+
+SCENE_THRESHOLD = 0.30
+FALLBACK_CODES = {"MODEL_MISSING", "INFERENCE_UNAVAILABLE", "MEMORY_INSUFFICIENT"}
+
+
+def _video_stats(media, path, info, cancel):
+    # Downscale for scene scoring, retaining the original frame cadence.
+    cuts = 0
+
+    def count_cut(line):
+        nonlocal cuts
+        if line.startswith("lavfi.scene_score="):
+            cuts += 1
+
+    media.ffmpeg([
+        "-xerror", *media.local_input(path), "-map", f"0:{info['videoStreamIndex']}", "-an", "-vf",
+        f"scale=160:-2,select='gt(scene,{SCENE_THRESHOLD})',"
+        "metadata=mode=print:key=lavfi.scene_score:file=-",
+        "-f", "null", "-",
+    ], on_line=count_cut, cancel_event=cancel)
+    return cuts
+
+
+def _active_audio(media, path, duration, cancel):
+    silence = 0
+    start = None
+
+    def accumulate_silence(line):
+        nonlocal start, silence
+        if line.startswith("lavfi.silence_start="):
+            start = float(line.split("=", 1)[1])
+        elif line.startswith("lavfi.silence_end=") and start is not None:
+            end = min(duration, float(line.split("=", 1)[1]))
+            silence += max(0, end - max(0, start))
+            start = None
+
+    media.ffmpeg([
+        "-xerror", *media.local_input(path), "-map", "0:a:0", "-vn", "-af",
+        f"aresample=16000:first_pts=0,apad=whole_dur={duration},atrim=duration={duration},"
+        "silencedetect=noise=-40dB:duration=0.25,ametadata=mode=print:file=-",
+        "-f", "null", "-",
+    ], on_line=accumulate_silence, cancel_event=cancel)
+    if start is not None:
+        silence += max(0, duration - max(0, start))
+    return max(0, duration - silence)
+
+
+def _speech_stats(media, path, duration, provider, cancel):
+    require(provider and provider.ready(), "Local ASR model or runtime is unavailable", "MODEL_MISSING")
+    media.config.work_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=media.config.work_dir) as work:
+        audio = Path(work) / "reference.wav"
+        media.ffmpeg([
+            "-xerror", *media.local_input(path), "-map", "0:a:0", "-vn", "-ar", "16000", "-ac", "1",
+            "-t", str(duration), str(audio),
+        ], cancel_event=cancel)
+        transcript = provider.transcribe(audio, cancel)
+    chars = 0
+    intervals = []
+    for cue in transcript:
+        count = speech_char_count(cue["text"])
+        start, end = max(0, cue["start"]), min(duration, cue["end"])
+        if count and start < end:
+            chars += count
+            intervals.append((start, end))
+    return chars, sum(end - start for start, end in interval_union(intervals))
+
+
+def _score(rate, ceiling):
+    return round(min(100, 100 * rate / ceiling), 2)
+
+
+def analyze_style(media, payload, *, provider=None, progress=None, cancel_event=None):
+    paths = payload.get("videoPaths")
+    require(isinstance(paths, list) and 1 <= len(paths) <= 10, "videoPaths must contain 1–10 paths")
+    use_model = payload.get("useModel", True)
+    allow_fallback = payload.get("allowFallback", True)
+    require(type(use_model) is bool and type(allow_fallback) is bool,
+            "useModel and allowFallback must be booleans")
+    sample_text = payload.get("sampleText", "")
+    require(isinstance(sample_text, str) and len(sample_text) <= 20000,
+            "sampleText must contain at most 20000 characters")
+
+    videos, fallback_codes = [], set()
+    for index, path in enumerate(paths):
+        check_cancel(cancel_event)
+        info = media.probe(path, cancel_event)
+        require(info["hasVideo"], "Reference must have a playable video stream", "INVALID_MEDIA")
+        duration = info["duration"]
+        cuts = _video_stats(media, path, info, cancel_event)
+        active = _active_audio(media, path, duration, cancel_event) if info["hasAudio"] else 0
+        chars, speech = None, None
+        if use_model and active > 0:
+            try:
+                chars, speech = _speech_stats(media, path, duration, provider, cancel_event)
+            except SidecarError as exc:
+                if not allow_fallback or exc.code not in FALLBACK_CODES:
+                    raise
+                fallback_codes.add(exc.code)
+        videos.append({
+            "durationSec": duration, "cutCount": cuts, "shotCount": cuts + 1,
+            "avgShotDurationSec": duration / (cuts + 1), "hasAudioTrack": info["hasAudio"],
+            "activeAudioSec": active, "speechSec": speech, "speechCharCount": chars,
+            "speechCharsPerSec": chars / speech if speech else None,
+            "speechDetected": bool(speech) if speech is not None else (False if not active else None),
+            "speechEngine": "faster-whisper" if speech is not None else "missing",
+        })
+        if progress:
+            progress("style", (index + 1) / len(paths) * 99, "Analyzed reference video")
+
+    check_cancel(cancel_event)
+    total = sum(video["durationSec"] for video in videos)
+    cut_count = sum(video["cutCount"] for video in videos)
+    shot_count = sum(video["shotCount"] for video in videos)
+    active = sum(video["activeAudioSec"] for video in videos)
+    asr_videos = [video for video in videos if video["speechSec"] is not None]
+    reviewed = sum(video["durationSec"] for video in asr_videos)
+    evaluated = reviewed + sum(video["durationSec"] for video in videos if not video["activeAudioSec"])
+    speech = sum(video["speechSec"] for video in asr_videos)
+    chars = sum(video["speechCharCount"] for video in asr_videos)
+    speech_rate = chars / speech if speech else None
+    shot_score = _score(cut_count / total, 1)
+    speech_score = _score(speech_rate, 8) if speech_rate is not None else None
+    notes = [
+        "画面切点与音频活动由 FFmpeg 启发式估计。得分表示节奏或活动强度。",
+        "ASR 检出的语音可能包含对白。环境声、音乐和解说角色分离缺少可核验的分类数据。",
+    ]
+    if not asr_videos:
+        notes.append("本次使用离线启发式，语音统计缺失或参考片无可检测音频。")
+    if fallback_codes:
+        notes.append("部分音轨的本地 ASR 不可用，已回退到音频活动统计。")
+
+    lengths = [count for sentence in re.split(r"[。！？.!?；;\n]+", sample_text)
+               if (count := speech_char_count(sentence))]
+    sample_stats = {"charCount": sum(lengths), "sentenceCount": len(lengths),
+                    "avgSentenceChars": sum(lengths) / len(lengths) if lengths else None}
+    return {"styleProfile": {
+        "engine": "ffmpeg-heuristic+faster-whisper" if asr_videos else "ffmpeg-heuristic",
+        "scores": {"pacing": round((shot_score + speech_score) / 2, 2)
+                   if speech_score is not None else shot_score,
+                   "speechPacing": speech_score, "shotPacing": shot_score,
+                   "audioStyle": _score(active / total, 1)},
+        "features": {
+            "durationSec": total, "cutCount": cut_count, "shotCount": shot_count,
+            "avgShotDurationSec": total / shot_count, "activeAudioRatio": active / total,
+            "silenceRatio": 1 - active / total, "speechCharsPerSec": speech_rate,
+            "speechRatio": min(1, speech / evaluated) if evaluated else None,
+            "speechCoverageRatio": evaluated / total,
+            "unclassifiedActiveAudioRatio": max(
+                0, active - sum(min(v["activeAudioSec"], v["speechSec"]) for v in asr_videos)
+            ) / total,
+            "narrationRatio": None, "ambientRatio": None, "musicRatio": None,
+            "subtitles": "missing", "visualStyle": "missing", "sceneThreshold": SCENE_THRESHOLD,
+            "sampleTextStats": sample_stats if "sampleText" in payload else None,
+            "videos": videos,
+        },
+        "confidence": round(0.55 + 0.20 * reviewed / total, 2),
+        "fallbackCodes": sorted(fallback_codes), "notes": notes,
+    }}

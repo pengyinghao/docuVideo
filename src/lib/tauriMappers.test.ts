@@ -2,15 +2,20 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   formatAppError,
+  formatBytes,
   formatSpeedLabel,
+  isModelMissingError,
   mapChaptersToSnapshotInputs,
   mapEpisodeFromRust,
   mapMaterialFromRust,
+  mapModelItemFromRust,
   mapProjectFromRust,
   mapSegmentsFromRust,
   mapSettingsFromRust,
   mapSettingsToRust,
+  mapStyleProfileToRadar,
   mapTaskFromRust,
+  mapYoutubeCandidateToItem,
   materialStatusToFrontend,
   materialStatusToRust,
   parseClockDurationSec,
@@ -352,5 +357,84 @@ describe('tauriMappers entity conversions', () => {
     assert.equal(uiSettings.modelCacheGb, 4.8)
     const back = mapSettingsToRust({ ...uiSettings, voiceSpeed: '1.15×（紧凑）' }, rustSettings)
     assert.equal(back.defaultVoiceSpeed, 1.15)
+  })
+
+  it('maps ModelItem, formats byte sizes, and detects MODEL_MISSING errors', () => {
+    assert.equal(formatBytes(0), '0 B')
+    assert.equal(formatBytes(512), '512 B')
+    assert.equal(formatBytes(1536), '1.50 KB')
+    assert.equal(formatBytes(1_900_000_000), '1.77 GB')
+
+    assert.equal(isModelMissingError({ code: 'MODEL_MISSING', message: 'missing vlm' }), true)
+    assert.equal(isModelMissingError({ code: 'RIGHTS_BLOCKED', message: 'blocked' }), false)
+
+    const mapped = mapModelItemFromRust({
+      id: 'qwen3-vl-2b',
+      role: 'vlm',
+      name: 'Qwen3-VL 2B Instruct',
+      description: '视觉理解模型',
+      required: true,
+      license: 'Apache-2.0',
+      source: 'Qwen/Qwen3-VL-2B-Instruct-GGUF',
+      version: 'Q4_K_M',
+      totalBytes: 1_900_000_000,
+      installed: false,
+      status: 'missing',
+      installedBytes: 0,
+      files: [],
+      ollamaModel: 'docuvideo-qwen3-vl:2b',
+    })
+    assert.equal(mapped.role, 'VLM')
+    assert.equal(mapped.framework, 'Ollama')
+    assert.equal(mapped.required, true)
+    assert.equal(mapped.ollamaModel, 'docuvideo-qwen3-vl:2b')
+    assert.equal(mapped.status, 'missing')
+    assert.equal(mapped.sizeGb, 1.9)
+  })
+
+  it('maps IN-03 YouTube candidates with dedup check and NEW-03 style radar with null speechPacing', () => {
+    const cand = mapYoutubeCandidateToItem(
+      {
+        id: 'dQw4w9WgXcQ',
+        title: 'Heavy Truck Repair',
+        durationSec: 605,
+        thumbnail: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
+        uploader: 'Field Docs',
+        webpageUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        rightsStatus: 'unknown',
+      },
+      new Set(['https://www.youtube.com/watch?v=dQw4w9WgXcQ'])
+    )
+    assert.equal(cand.duration, '10:05')
+    assert.equal(cand.rightsStatus, 'unknown')
+    assert.equal(cand.addedToPool, true)
+    assert.equal(cand.isDemo, false)
+
+    const radar = mapStyleProfileToRadar({
+      id: 'style-1',
+      projectId: 'proj-1',
+      version: 1,
+      scores: { pacing: 72, shotPacing: 72, speechPacing: null, audioStyle: 60 },
+      features: {},
+      confidence: 0.55,
+      engine: 'ffmpeg-heuristic',
+      notes: ['启发式分析'],
+      fallbackCodes: ['MODEL_MISSING'],
+      sourceVideos: [],
+      createdAt: '',
+    })
+    assert.equal(radar.length, 4)
+    const speech = radar.find((r) => r.label === '口播节奏')
+    assert.equal(speech?.available, false)
+    assert.equal(speech?.current, 0)
+    const shot = radar.find((r) => r.label === '镜头节奏')
+    assert.equal(shot?.available, true)
+    assert.equal(shot?.current, 72)
+
+    const errMsg = formatAppError(
+      { code: 'INGEST_RATE_LIMITED', message: '429 too many requests' },
+      '搜索失败'
+    )
+    assert.ok(errMsg.includes('频率受限'))
   })
 })

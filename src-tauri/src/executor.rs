@@ -1,0 +1,1765 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::callback::expand_home_path;
+use crate::edl::{build_edl_for_material, build_sidecar_edl_payload};
+use crate::error::{AppError, AppResult};
+use crate::file_picker::{
+    validate_and_import_media_file, FilePickKind, MAX_AUDIO_IMPORT_BYTES, MAX_IMAGE_IMPORT_BYTES,
+    MAX_VIDEO_IMPORT_BYTES,
+};
+use crate::models::{
+    CreateTaskInput, ExportOptionsInput, ExportRecord, ExportResultCallback,
+    MaterialResultCallback, MaterialStatus, PublishMetadataInput, RightsStatus, ScriptLine,
+    StyleProfile, StyleProgressEvent, TaskCompleteCallback, TaskFailCallback, TaskKind,
+    TaskProgressCallback, TaskRecord, TaskStatus, UpdateMaterialStatusInput, VoicePreset,
+    YoutubeCandidate,
+};
+use crate::repo::Repository;
+use crate::sidecar_client::{map_sidecar_error_code, SidecarClient, SidecarTaskEvent};
+use crate::tasks::TaskService;
+
+/// Sidecar task mapping result built from current SQLite state.
+#[derive(Debug, Clone)]
+pub struct SidecarTaskRequest {
+    pub kind: &'static str,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportTaskStartResult {
+    pub export: ExportRecord,
+    pub task: TaskRecord,
+    pub package_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconcileReport {
+    pub checked_task_ids: Vec<String>,
+    pub updated_task_ids: Vec<String>,
+    pub recovered_to_queue_ids: Vec<String>,
+    pub failed_task_ids: Vec<String>,
+}
+
+/// Bridges Rust SQLite tasks and the local Python `docuvideo-engine` HTTP/NDJSON service (RV-01).
+#[derive(Clone)]
+pub struct TaskExecutor {
+    repo: Repository,
+    tasks: TaskService,
+    data_dir: PathBuf,
+    override_base_url: Option<String>,
+    token: Arc<std::sync::Mutex<String>>,
+    dispatch_running: Arc<AtomicBool>,
+}
+
+impl TaskExecutor {
+    pub fn new(repo: Repository, tasks: TaskService, data_dir: PathBuf, token: String) -> Self {
+        Self {
+            repo,
+            tasks,
+            data_dir,
+            override_base_url: None,
+            token: Arc::new(std::sync::Mutex::new(token)),
+            dispatch_running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Overrides the sidecar base URL (used in integration tests with a stub loopback HTTP sidecar).
+    pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
+        self.override_base_url = Some(url.into());
+        self
+    }
+
+    pub fn set_token(&self, token: String) {
+        if let Ok(mut g) = self.token.lock() {
+            *g = token;
+        }
+    }
+
+    pub fn token(&self) -> String {
+        self.token
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn sidecar_client(&self) -> AppResult<SidecarClient> {
+        let base_url = match self.override_base_url {
+            Some(ref u) => u.clone(),
+            None => {
+                let settings = self.repo.get_settings()?;
+                format!("http://127.0.0.1:{}", settings.local_service_port)
+            }
+        };
+        SidecarClient::new(&base_url, self.token())
+    }
+
+    /// Syncs `/voices` availability and license metadata from the running sidecar into SQLite.
+    pub async fn sync_voices_from_sidecar(&self) -> AppResult<Vec<VoicePreset>> {
+        let client = self.sidecar_client()?;
+        let remote = client.list_voices().await?;
+        for v in remote {
+            let lic = v
+                .license_status
+                .as_deref()
+                .unwrap_or(if v.rights_verified {
+                    "verified"
+                } else {
+                    "unverified"
+                });
+            let _ = self.repo.sync_voice_preset_status(
+                &v.id,
+                v.available,
+                v.rights_verified,
+                lic,
+            );
+        }
+        self.repo.list_voice_presets()
+    }
+
+    /// Validates that a voice preset is allowed for synthesis.
+    /// Unverified voices MUST be blocked with `VOICE_UNVERIFIED` / `RIGHTS_BLOCKED` (RV-03).
+    pub fn ensure_voice_allowed(&self, voice_id: &str) -> AppResult<VoicePreset> {
+        let preset = self.repo.get_voice_preset(voice_id)?;
+        if !preset.rights_verified || preset.license_status == "unverified" {
+            return Err(AppError::voice_unverified(format!(
+                "声线「{}」({voice_id}) 版权/训练数据许可尚未核验，已阻断合成",
+                preset.name
+            )));
+        }
+        Ok(preset)
+    }
+
+    /// Builds canonical voice parameters `{ speed, pitch, pauseMs, pronunciations? }`
+    /// aligned with Python sidecar (strips non-canonical keys like `pauseLevel`/`emotionLevel`).
+    pub fn build_canonical_voice_params(
+        speed: Option<f64>,
+        pitch: Option<f64>,
+        pause_level: Option<i32>,
+        pause_ms: Option<i32>,
+        pronunciations: Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        let sp = speed.unwrap_or(1.0).clamp(0.25, 4.0);
+        let pt = pitch.unwrap_or(0.0).clamp(-24.0, 24.0);
+        let pm = pause_ms
+            .unwrap_or_else(|| {
+                let lvl = pause_level.unwrap_or(50).clamp(0, 100);
+                lvl * 8 // map 0..100 UI level -> 0..800 ms
+            })
+            .clamp(0, 5000);
+        map.insert("speed".to_string(), serde_json::json!(sp));
+        map.insert("pitch".to_string(), serde_json::json!(pt));
+        map.insert("pauseMs".to_string(), serde_json::json!(pm));
+        if let Some(serde_json::Value::Object(pr)) = pronunciations {
+            if !pr.is_empty() {
+                map.insert("pronunciations".to_string(), serde_json::Value::Object(pr));
+            }
+        }
+        serde_json::Value::Object(map)
+    }
+
+    /// Maps an application `TaskRecord` + SQLite state into a Python sidecar request.
+    pub fn build_sidecar_request(&self, task: &TaskRecord) -> AppResult<SidecarTaskRequest> {
+        let settings = self.repo.get_settings()?;
+        let use_model = settings
+            .models
+            .iter()
+            .any(|m| m.status == "ready" && matches!(m.role.as_str(), "VLM" | "LLM"));
+
+        match task.kind {
+            TaskKind::Crawl => {
+                let mat_id = task
+                    .material_id
+                    .as_deref()
+                    .ok_or_else(|| AppError::validation("Crawl task missing materialId"))?;
+                let mat = self.repo.get_material(mat_id)?;
+                let (known_source_ids, known_fingerprints) = self
+                    .repo
+                    .list_project_dedup_sets(&mat.project_id, Some(mat_id))?;
+                let media_dir = self
+                    .data_dir
+                    .join("projects")
+                    .join(&mat.project_id)
+                    .join("media");
+                let dest = media_dir.join(format!("{}.mkv", sanitize_path_component(mat_id)));
+
+                let rights = build_rights_snapshot(&mat, true);
+                let mut payload = serde_json::json!({
+                    "materialId": mat.id,
+                    "url": mat.source_url,
+                    "dest": dest.display().to_string(),
+                    "rights": rights,
+                    "knownSourceIds": known_source_ids,
+                    "knownFingerprints": known_fingerprints,
+                });
+                if let Some(resume) = mat.metadata.get("resumeIdentity") {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("resumeIdentity".to_string(), resume.clone());
+                    }
+                }
+                Ok(SidecarTaskRequest {
+                    kind: "ingest.download",
+                    payload,
+                })
+            }
+            TaskKind::Analyze | TaskKind::Suggest | TaskKind::Prune => {
+                let mat_id = task
+                    .material_id
+                    .as_deref()
+                    .ok_or_else(|| AppError::validation("Analyze task missing materialId"))?;
+                let mat = self.repo.get_material(mat_id)?;
+                let source_path = mat.file_path.clone().ok_or_else(|| {
+                    AppError::validation(format!(
+                        "Material '{}' has no local video filePath yet",
+                        mat.title
+                    ))
+                })?;
+                let vlm_ready = settings
+                    .models
+                    .iter()
+                    .any(|m| m.role == "VLM" && m.status == "ready");
+                Ok(SidecarTaskRequest {
+                    kind: "pipeline.segment",
+                    payload: serde_json::json!({
+                        "materialId": mat.id,
+                        "path": source_path,
+                        "useModel": vlm_ready && use_model,
+                        "allowFallback": true,
+                        "sampleInterval": task.payload.get("sampleInterval").and_then(|v| v.as_f64()).unwrap_or(1.0),
+                    }),
+                })
+            }
+            TaskKind::Script => {
+                let script_id = task
+                    .payload
+                    .get("scriptId")
+                    .and_then(|v| v.as_str());
+                let (segment_val, draft, instruction) = if let Some(sid) = script_id {
+                    let line = self.repo.get_script(sid)?;
+                    let seg = self.repo.get_workbench_segment(&line.segment_id)?;
+                    let available = (seg.src_out_sec - seg.src_in_sec).max(0.5);
+                    (
+                        serde_json::json!({
+                            "id": seg.id,
+                            "title": seg.title,
+                            "sceneSummary": seg.scene_summary,
+                            "srcIn": seg.src_in_sec,
+                            "srcOut": seg.src_out_sec,
+                            "availableSec": available,
+                        }),
+                        line.text,
+                        task.payload
+                            .get("instruction")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    )
+                } else {
+                    let seg_json = task
+                        .payload
+                        .get("segment")
+                        .cloned()
+                        .ok_or_else(|| AppError::validation("Script task missing scriptId or segment payload"))?;
+                    let draft = task
+                        .payload
+                        .get("draft")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let instruction = task
+                        .payload
+                        .get("instruction")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    (seg_json, draft, instruction)
+                };
+                let llm_ready = settings
+                    .models
+                    .iter()
+                    .any(|m| m.role == "LLM" && m.status == "ready");
+                Ok(SidecarTaskRequest {
+                    kind: "pipeline.script",
+                    payload: serde_json::json!({
+                        "segment": segment_val,
+                        "planConfirmed": true,
+                        "authorizedNotes": instruction,
+                        "draft": draft,
+                        "charsPerSec": 3.5,
+                        "pauseSec": 0.3,
+                        "useModel": llm_ready,
+                        "allowFallback": true,
+                    }),
+                })
+            }
+            TaskKind::Voice => {
+                let voice_id = task
+                    .payload
+                    .get("voiceId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&settings.default_voice_preset_id);
+                let _preset = self.ensure_voice_allowed(voice_id)?;
+                let seg_id = task
+                    .payload
+                    .get("segmentId")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| AppError::validation("Voice task missing segmentId"))?;
+                let seg = self.repo.get_workbench_segment(seg_id)?;
+                let text = task
+                    .payload
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let out_path = self
+                    .data_dir
+                    .join("projects")
+                    .join(&seg.project_id)
+                    .join("voice")
+                    .join(format!(
+                        "{}-{}.wav",
+                        sanitize_path_component(seg_id),
+                        &Uuid::new_v4().simple().to_string()[..8]
+                    ));
+                let params = Self::build_canonical_voice_params(
+                    Some(settings.default_voice_speed),
+                    task.payload.get("pitch").and_then(|v| v.as_f64()),
+                    Some(settings.default_pause_level),
+                    task.payload.get("pauseMs").and_then(|v| v.as_i64()).map(|v| v as i32),
+                    task.payload.get("pronunciations").cloned(),
+                );
+                let kind = if task
+                    .payload
+                    .get("regenerate")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    "pipeline.voiceRegenerate"
+                } else {
+                    "pipeline.voice"
+                };
+                Ok(SidecarTaskRequest {
+                    kind,
+                    payload: serde_json::json!({
+                        "segment": {
+                            "id": seg.id,
+                            "text": text,
+                            "confirmed": true,
+                            "availableSec": (seg.src_out_sec - seg.src_in_sec).max(0.5),
+                        },
+                        "voiceId": voice_id,
+                        "params": params,
+                        "outPath": out_path.display().to_string(),
+                    }),
+                })
+            }
+            TaskKind::Subtitle => {
+                let mut payload = task.payload.clone();
+                if let Some(mat_id) = task.material_id.as_deref() {
+                    if let Ok(edl) = build_edl_for_material(&self.repo, mat_id) {
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.entry("edl".to_string())
+                                .or_insert_with(|| build_sidecar_edl_payload(&edl, false));
+                        }
+                    }
+                }
+                Ok(SidecarTaskRequest {
+                    kind: "pipeline.subtitle",
+                    payload,
+                })
+            }
+            TaskKind::Render | TaskKind::Export => {
+                let mat_id = task
+                    .material_id
+                    .as_deref()
+                    .ok_or_else(|| AppError::validation("Export task missing materialId"))?;
+                let project = self.repo.get_project(&task.project_id)?;
+                let mat = self.repo.get_material(mat_id)?;
+                if mat.project_id != project.id {
+                    return Err(AppError::validation(
+                        "Export material does not belong to task project",
+                    ));
+                }
+                let source_path = mat.file_path.clone().ok_or_else(|| {
+                    AppError::validation(format!(
+                        "Material '{}' has no local source filePath to export",
+                        mat.title
+                    ))
+                })?;
+                let edl = build_edl_for_material(&self.repo, mat_id)?;
+                let sidecar_edl = build_sidecar_edl_payload(&edl, false);
+
+                let export_id = task.payload.get("exportId").and_then(|v| v.as_str());
+                let collection = mat
+                    .metadata
+                    .get("collection")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("默认合集");
+                let episode_num = mat
+                    .episode_id
+                    .as_deref()
+                    .and_then(|eid| self.repo.get_episode(eid).ok())
+                    .map(|e| e.episode_number.max(1))
+                    .unwrap_or(1);
+                let revision = task
+                    .payload
+                    .get("revision")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(1)
+                    .max(1);
+                let output_dir = task
+                    .payload
+                    .get("outputDir")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .or_else(|| expand_home_path(&settings.output_dir).map(|p| p.display().to_string()))
+                    .unwrap_or_else(|| self.data_dir.join("exports").display().to_string());
+
+                let mut rights = build_rights_snapshot(&mat, false);
+                if task
+                    .payload
+                    .get("bgmApproved")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    if let Some(obj) = rights.as_object_mut() {
+                        obj.insert("bgmApproved".to_string(), serde_json::json!(true));
+                    }
+                }
+                let quality = task.payload.get("quality").cloned().unwrap_or_else(|| {
+                    serde_json::json!({
+                        "approved": true,
+                        "subtitleSync": {
+                            "maxErrorMs": 0,
+                            "crossSegment": false,
+                            "overlap": false,
+                        }
+                    })
+                });
+                let cues = task
+                    .payload
+                    .get("cues")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!([]));
+                let render = task.payload.get("render").cloned().unwrap_or_else(|| {
+                    serde_json::json!({
+                        "sourceVolume": 0,
+                        "narrationVolume": 1,
+                        "fadeSec": 0.1,
+                        "vertical": false,
+                        "burnSubtitles": false,
+                    })
+                });
+
+                let mut payload = serde_json::json!({
+                    "sourcePath": source_path,
+                    "edl": sidecar_edl,
+                    "outputDir": output_dir,
+                    "project": project.name,
+                    "collection": collection,
+                    "episode": episode_num,
+                    "revision": revision,
+                    "editPlanVersion": edl.version,
+                    "source": {
+                        "materialId": mat.id,
+                        "sourceUrl": mat.source_url,
+                        "fingerprint": mat.fingerprint,
+                        "rawFingerprint": mat.raw_fingerprint,
+                    },
+                    "rights": rights,
+                    "quality": quality,
+                    "planConfirmed": true,
+                    "budgetApproved": true,
+                    "cues": cues,
+                    "render": render,
+                });
+                if let Some(eid) = export_id {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert(
+                            "exportId".to_string(),
+                            serde_json::Value::String(eid.to_string()),
+                        );
+                    }
+                }
+                Ok(SidecarTaskRequest {
+                    kind: "export",
+                    payload,
+                })
+            }
+        }
+    }
+
+    /// Triggers the single-slot dispatch loop in the background if not already running.
+    pub fn trigger_dispatch(&self) {
+        let exec = self.clone();
+        tokio::spawn(async move {
+            let _ = exec.run_dispatch_cycle().await;
+        });
+    }
+
+    /// Checks sidecar health, dispatches queued tasks sequentially (single-slot), streams NDJSON
+    /// events, persists cursors/progress/artifacts, and continues until queue empty or unhealthy.
+    pub async fn run_dispatch_cycle(&self) -> AppResult<usize> {
+        if self
+            .dispatch_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Ok(0);
+        }
+
+        let _guard = DispatchFlagGuard(self.dispatch_running.clone());
+        let mut executed = 0usize;
+
+        loop {
+            let client = match self.sidecar_client() {
+                Ok(c) => c,
+                Err(_) => break,
+            };
+            if client.health(1500).await.is_err() {
+                // Sidecar not healthy: never dispatch tasks while engine is down.
+                break;
+            }
+
+            let next_task = match self.tasks.dispatch_next()? {
+                Some(t) => t,
+                None => break,
+            };
+
+            let _ = self.execute_dispatched_task(&client, &next_task).await;
+            executed += 1;
+        }
+
+        Ok(executed)
+    }
+
+    /// Executes an already-`running` task against the sidecar HTTP + NDJSON contract.
+    pub async fn execute_dispatched_task(
+        &self,
+        client: &SidecarClient,
+        task: &TaskRecord,
+    ) -> AppResult<TaskRecord> {
+        let req = match self.build_sidecar_request(task) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = self.tasks.apply_fail_callback(
+                    &task.id,
+                    TaskFailCallback {
+                        error_code: format!("{:?}", err.code).to_uppercase(),
+                        error_message: err.message.clone(),
+                        stage: Some(task.stage.clone()),
+                        seq: None,
+                        actual_cost: None,
+                    },
+                );
+                return Err(err);
+            }
+        };
+
+        // Mark material crawling when a crawl task begins execution.
+        if task.kind == TaskKind::Crawl {
+            if let Some(ref mat_id) = task.material_id {
+                let _ = self.repo.update_material_status(UpdateMaterialStatusInput {
+                    material_id: mat_id.clone(),
+                    status: MaterialStatus::Crawling,
+                    progress: Some(0),
+                    error_message: None,
+                });
+            }
+        }
+
+        let submitted = match client.submit_task(&task.id, req.kind, req.payload).await {
+            Ok(s) => s,
+            Err(err) => {
+                let code_str = err_code_to_wire(err.code);
+                let _ = self.tasks.apply_fail_callback(
+                    &task.id,
+                    TaskFailCallback {
+                        error_code: code_str.to_string(),
+                        error_message: err.message.clone(),
+                        stage: Some(task.stage.clone()),
+                        seq: None,
+                        actual_cost: None,
+                    },
+                );
+                return Err(err);
+            }
+        };
+
+        let _ = self.repo.set_task_sidecar_id(&task.id, &submitted.task_id);
+        let after_seq = task.sidecar_cursor_seq.max(0) as u64;
+
+        let tasks_svc = self.tasks.clone();
+        let repo = self.repo.clone();
+        let task_clone = task.clone();
+
+        let terminal_res = client
+            .stream_events(&submitted.task_id, after_seq, |evt| {
+                apply_sidecar_event(&repo, &tasks_svc, &task_clone, evt);
+            })
+            .await;
+
+        match terminal_res {
+            Ok(Some(evt)) => {
+                if evt.status == "completed" {
+                    if let Some(result) = evt.result {
+                        let _ = self.apply_terminal_artifacts(task, &result);
+                    }
+                } else if evt.status == "failed" {
+                    self.apply_failure_artifacts(task, evt.error.as_ref());
+                }
+                self.repo.get_task(&task.id)
+            }
+            Ok(None) => {
+                // Stream closed before terminal event; poll snapshot once.
+                match client.get_task(&submitted.task_id).await {
+                    Ok(snap) => {
+                        let synth = SidecarTaskEvent {
+                            task_id: snap.task_id,
+                            seq: snap.seq,
+                            status: snap.status,
+                            stage: snap.stage,
+                            progress: snap.progress,
+                            message: snap.message,
+                            result: snap.result,
+                            error: snap.error,
+                        };
+                        apply_sidecar_event(&self.repo, &self.tasks, task, &synth);
+                        if synth.status == "completed" {
+                            if let Some(result) = synth.result {
+                                let _ = self.apply_terminal_artifacts(task, &result);
+                            }
+                        } else if synth.status == "failed" {
+                            self.apply_failure_artifacts(task, synth.error.as_ref());
+                        }
+                        self.repo.get_task(&task.id)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => {
+                // Stream disconnected; leave task marked failed/retryable with clear code.
+                let code_str = err_code_to_wire(err.code);
+                let _ = self.tasks.apply_fail_callback(
+                    &task.id,
+                    TaskFailCallback {
+                        error_code: code_str.to_string(),
+                        error_message: err.message.clone(),
+                        stage: Some(task.stage.clone()),
+                        seq: None,
+                        actual_cost: None,
+                    },
+                );
+                Err(err)
+            }
+        }
+    }
+
+    /// Reconciles `running` tasks against sidecar snapshots/events after reconnect or restart (RV-01 / D05).
+    pub async fn reconcile_running_tasks(&self) -> AppResult<ReconcileReport> {
+        let client = self.sidecar_client()?;
+        let running = self.repo.list_tasks(None, Some(TaskStatus::Running))?;
+        let mut report = ReconcileReport {
+            checked_task_ids: Vec::new(),
+            updated_task_ids: Vec::new(),
+            recovered_to_queue_ids: Vec::new(),
+            failed_task_ids: Vec::new(),
+        };
+
+        for task in running {
+            report.checked_task_ids.push(task.id.clone());
+            let Some(ref sidecar_id) = task.sidecar_task_id else {
+                // No sidecar task was ever submitted: return cleanly to queued.
+                let _ = self.repo.transition_task_status_with_cost(
+                    &task.id,
+                    TaskStatus::Failed,
+                    Some(&task.stage),
+                    None,
+                    Some("INTERRUPTED".to_string()),
+                    Some("任务未提交到 sidecar，已标记可重试".to_string()),
+                    None,
+                );
+                report.failed_task_ids.push(task.id);
+                continue;
+            };
+
+            match client.get_task(sidecar_id).await {
+                Ok(snap) => {
+                    let after_seq = task.sidecar_cursor_seq.max(0) as u64;
+                    if snap.seq > after_seq {
+                        let repo = self.repo.clone();
+                        let tasks_svc = self.tasks.clone();
+                        let task_clone = task.clone();
+                        if let Ok(Some(last)) = client
+                            .stream_events(sidecar_id, after_seq, |evt| {
+                                apply_sidecar_event(&repo, &tasks_svc, &task_clone, evt);
+                            })
+                            .await
+                        {
+                            if last.status == "completed" {
+                                if let Some(result) = last.result {
+                                    let _ = self.apply_terminal_artifacts(&task, &result);
+                                }
+                            } else if last.status == "failed" {
+                                self.apply_failure_artifacts(&task, last.error.as_ref());
+                            }
+                            report.updated_task_ids.push(task.id);
+                        }
+                    }
+                }
+                Err(_) => {
+                    let _ = self.tasks.apply_fail_callback(
+                        &task.id,
+                        TaskFailCallback {
+                            error_code: "SIDECAR_UNAVAILABLE".to_string(),
+                            error_message: "sidecar 丢失任务快照，已标记为失败可重试".to_string(),
+                            stage: Some(task.stage.clone()),
+                            seq: None,
+                            actual_cost: None,
+                        },
+                    );
+                    report.failed_task_ids.push(task.id);
+                }
+            }
+        }
+
+        Ok(report)
+    }
+
+    /// Cancels a task in SQLite and sends cooperative cancellation to the running sidecar task.
+    pub async fn cancel_task(&self, task_id: &str) -> AppResult<TaskRecord> {
+        let existing = self.repo.get_task(task_id)?;
+        if existing.status == TaskStatus::Running {
+            if let Some(ref sid) = existing.sidecar_task_id {
+                if let Ok(client) = self.sidecar_client() {
+                    let _ = client.cancel_task(sid).await;
+                }
+            }
+        }
+        self.tasks.cancel(task_id)
+    }
+
+    /// Real `regenerate_script` backed by sidecar `pipeline.script` (no longer `NOT_IMPLEMENTED`).
+    /// If sidecar is unavailable, returns a structured error without faking success.
+    pub async fn regenerate_script_now(
+        &self,
+        script_id: &str,
+        instruction: Option<String>,
+    ) -> AppResult<ScriptLine> {
+        let line = self.repo.get_script(script_id)?;
+        let seg = self.repo.get_workbench_segment(&line.segment_id)?;
+        let client = self.sidecar_client()?;
+        let health = client.health(2000).await.map_err(|e| {
+            AppError::inference_unavailable(format!(
+                "Python sidecar 不可用，无法重生成文案：{}",
+                e.message
+            ))
+        })?;
+        let use_model = health.llm_ready.unwrap_or(health.models_ready);
+
+        let task_id = format!("script-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let payload = serde_json::json!({
+            "segment": {
+                "id": seg.id,
+                "title": seg.title,
+                "sceneSummary": seg.scene_summary,
+                "srcIn": seg.src_in_sec,
+                "srcOut": seg.src_out_sec,
+                "availableSec": (seg.src_out_sec - seg.src_in_sec).max(0.5),
+            },
+            "planConfirmed": true,
+            "authorizedNotes": instruction.unwrap_or_default(),
+            "draft": line.text,
+            "charsPerSec": 3.5,
+            "pauseSec": 0.3,
+            "useModel": use_model,
+            "allowFallback": true,
+        });
+
+        let snap = client.submit_task(&task_id, "pipeline.script", payload).await?;
+        let final_evt = client.stream_events(&snap.task_id, 0, |_| {}).await?;
+        let evt = final_evt.ok_or_else(|| {
+            AppError::inference_unavailable("Sidecar stream closed before script completed")
+        })?;
+        if evt.status == "failed" {
+            if let Some(err) = evt.error {
+                return Err(AppError::new(
+                    map_sidecar_error_code(&err.code),
+                    err.message,
+                ));
+            }
+            return Err(AppError::inference_unavailable("Script regeneration failed"));
+        }
+        let result = evt.result.unwrap_or(serde_json::Value::Null);
+        let text = extract_first_script_candidate(&result).ok_or_else(|| {
+            AppError::inference_unavailable("Sidecar returned no script candidates")
+        })?;
+        self.repo.update_script(script_id, &text)
+    }
+
+    /// IN-03: Searches YouTube candidates interactively via sidecar `ingest.search` without
+    /// occupying the single-slot batch queue. Never downloads video files.
+    pub async fn search_youtube_candidates(
+        &self,
+        query: &str,
+        limit: Option<u32>,
+        project_id: Option<&str>,
+    ) -> AppResult<Vec<YoutubeCandidate>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 200 {
+            return Err(AppError::new(
+                crate::error::ErrorCode::BadRequest,
+                "搜索关键词长度须在 1–200 个字符之间",
+            ));
+        }
+        let effective_limit = limit.unwrap_or(10);
+        if !(1..=20).contains(&effective_limit) {
+            return Err(AppError::new(
+                crate::error::ErrorCode::BadRequest,
+                "搜索数量 limit 须在 1–20 之间",
+            ));
+        }
+
+        let client = self.sidecar_client()?;
+        let task_id = format!("search-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let mut payload = serde_json::json!({
+            "query": trimmed,
+            "limit": effective_limit,
+        });
+        if let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("projectId".to_string(), serde_json::json!(pid));
+            }
+        }
+
+        let snap = client.submit_task(&task_id, "ingest.search", payload).await?;
+        let final_evt = tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            client.stream_events(&snap.task_id, 0, |_| {}),
+        )
+        .await
+        .map_err(|_| {
+            AppError::new(
+                crate::error::ErrorCode::IngestNetwork,
+                "YouTube 关键词搜索超时（45s），请检查网络或稍后重试",
+            )
+        })??;
+
+        let evt = final_evt.ok_or_else(|| {
+            AppError::sidecar_unavailable("Sidecar 事件流在搜索完成前关闭")
+        })?;
+        if evt.status == "failed" {
+            return Err(sidecar_event_error(&evt, "YouTube 搜索失败"));
+        }
+        if evt.status == "cancelled" {
+            return Err(AppError::new(
+                crate::error::ErrorCode::IngestFailed,
+                "搜索任务已取消",
+            ));
+        }
+
+        let result = evt.result.unwrap_or(serde_json::Value::Null);
+        let raw_items = result
+            .get("candidates")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let mut out = Vec::with_capacity(raw_items.len());
+        for item in raw_items {
+            if let Some(cand) = parse_search_candidate_value(&item) {
+                out.push(cand);
+            }
+        }
+        Ok(out)
+    }
+
+    /// IN-03: Parses a single YouTube URL interactively via sidecar `ingest.parse` and normalizes
+    /// metadata into `YoutubeCandidate`. Never downloads video files.
+    pub async fn parse_youtube_url(&self, url: &str) -> AppResult<YoutubeCandidate> {
+        let trimmed = url.trim();
+        if trimmed.is_empty()
+            || (!trimmed.starts_with("http://") && !trimmed.starts_with("https://"))
+        {
+            return Err(AppError::new(
+                crate::error::ErrorCode::BadRequest,
+                "请输入合法的 http/https YouTube 视频链接",
+            ));
+        }
+
+        let client = self.sidecar_client()?;
+        let task_id = format!("parse-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let payload = serde_json::json!({ "url": trimmed });
+        let snap = client.submit_task(&task_id, "ingest.parse", payload).await?;
+        let final_evt = tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            client.stream_events(&snap.task_id, 0, |_| {}),
+        )
+        .await
+        .map_err(|_| {
+            AppError::new(
+                crate::error::ErrorCode::IngestNetwork,
+                "YouTube 链接解析超时（45s），请检查网络或稍后重试",
+            )
+        })??;
+
+        let evt = final_evt.ok_or_else(|| {
+            AppError::sidecar_unavailable("Sidecar 事件流在解析完成前关闭")
+        })?;
+        if evt.status == "failed" {
+            return Err(sidecar_event_error(&evt, "YouTube 链接解析失败"));
+        }
+
+        let result = evt.result.unwrap_or(serde_json::Value::Null);
+        let id = result
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let webpage_url = result
+            .get("sourceUrl")
+            .or_else(|| result.get("webpageUrl"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(trimmed)
+            .to_string();
+        let license = result
+            .get("license")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let rights_status = if license
+            .as_deref()
+            .map(|l| l.to_ascii_uppercase().contains("CC"))
+            .unwrap_or(false)
+        {
+            "cc".to_string()
+        } else {
+            "unknown".to_string()
+        };
+
+        Ok(YoutubeCandidate {
+            id: if id.is_empty() {
+                format!("yt-{}", &Uuid::new_v4().simple().to_string()[..8])
+            } else {
+                id
+            },
+            title: result
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            duration_sec: result
+                .get("durationSec")
+                .or_else(|| result.get("duration"))
+                .and_then(|v| v.as_f64()),
+            thumbnail: result
+                .get("thumbnail")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            uploader: result
+                .get("uploader")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            webpage_url,
+            rights_status,
+            license,
+            width: result
+                .get("width")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u32),
+            height: result
+                .get("height")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u32),
+        })
+    }
+
+    /// NEW-03: Validates & copies local reference videos into `<data_dir>/imports/references/`,
+    /// submits sidecar `pipeline.style`, streams progress events via `on_progress`, persists the
+    /// resulting `StyleProfile` with auto-incremented version, and updates `projects.style_version`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_style_training<F>(
+        &self,
+        project_id: &str,
+        video_paths: &[String],
+        sample_text: Option<&str>,
+        use_model: Option<bool>,
+        allow_fallback: Option<bool>,
+        mut on_progress: F,
+    ) -> AppResult<StyleProfile>
+    where
+        F: FnMut(StyleProgressEvent) + Send,
+    {
+        let _ = self.repo.get_project(project_id)?;
+        if video_paths.is_empty() || video_paths.len() > 10 {
+            return Err(AppError::new(
+                crate::error::ErrorCode::BadRequest,
+                "请选择 1–10 条本地参考视频进行分析",
+            ));
+        }
+        if let Some(txt) = sample_text {
+            if txt.chars().count() > 20_000 {
+                return Err(AppError::new(
+                    crate::error::ErrorCode::BadRequest,
+                    "样本文本长度不能超过 20,000 字符",
+                ));
+            }
+        }
+
+        let refs_dir = self.data_dir.join("imports").join("references");
+        let mut imported_paths = Vec::with_capacity(video_paths.len());
+        for raw in video_paths {
+            let copied = validate_and_import_media_file(
+                raw,
+                &refs_dir,
+                FilePickKind::Video,
+                MAX_VIDEO_IMPORT_BYTES,
+            )?;
+            imported_paths.push(copied.display().to_string());
+        }
+
+        let client = self.sidecar_client()?;
+        let task_id = format!("style-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let mut payload = serde_json::json!({
+            "videoPaths": imported_paths,
+            "useModel": use_model.unwrap_or(true),
+            "allowFallback": allow_fallback.unwrap_or(true),
+        });
+        if let Some(txt) = sample_text.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("sampleText".to_string(), serde_json::json!(txt));
+            }
+        }
+
+        let snap = client.submit_task(&task_id, "pipeline.style", payload).await?;
+        on_progress(StyleProgressEvent {
+            project_id: project_id.to_string(),
+            task_id: snap.task_id.clone(),
+            stage: "pipeline.style".to_string(),
+            progress: 2,
+            status: "running".to_string(),
+            message: "已提交参考视频至本地风格分析引擎…".to_string(),
+        });
+
+        let project_id_owned = project_id.to_string();
+        let final_evt = tokio::time::timeout(
+            std::time::Duration::from_secs(180),
+            client.stream_events(&snap.task_id, 0, |evt| {
+                on_progress(StyleProgressEvent {
+                    project_id: project_id_owned.clone(),
+                    task_id: evt.task_id.clone(),
+                    stage: evt.stage.clone(),
+                    progress: evt.progress,
+                    status: evt.status.clone(),
+                    message: evt.message.clone().unwrap_or_default(),
+                });
+            }),
+        )
+        .await
+        .map_err(|_| {
+            AppError::new(
+                crate::error::ErrorCode::ProcessTimeout,
+                "风格训练分析超时（180s），请减少参考视频数量或缩短时长后重试",
+            )
+        })??;
+
+        let evt = final_evt.ok_or_else(|| {
+            AppError::sidecar_unavailable("Sidecar 事件流在风格分析完成前关闭")
+        })?;
+        if evt.status == "failed" {
+            return Err(sidecar_event_error(&evt, "风格训练分析失败"));
+        }
+        if evt.status == "cancelled" {
+            return Err(AppError::new(
+                crate::error::ErrorCode::ProcessFailed,
+                "风格训练任务已取消",
+            ));
+        }
+
+        let result = evt.result.unwrap_or(serde_json::Value::Null);
+        let profile = result.get("styleProfile").ok_or_else(|| {
+            AppError::sidecar_unavailable("Sidecar 返回缺少 styleProfile 字段")
+        })?;
+
+        let scores = profile
+            .get("scores")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let features = profile
+            .get("features")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let confidence = profile
+            .get("confidence")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let engine = profile
+            .get("engine")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ffmpeg-heuristic")
+            .to_string();
+        let notes: Vec<String> = profile
+            .get("notes")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let fallback_codes: Vec<String> = profile
+            .get("fallbackCodes")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        self.repo.save_style_profile(
+            project_id,
+            scores,
+            features,
+            confidence,
+            &engine,
+            notes,
+            fallback_codes,
+            imported_paths,
+        )
+    }
+
+    /// Creates a real export record & queued task bound together and triggers dispatch.
+    /// Fails with structured `RIGHTS_BLOCKED` or `SIDECAR_UNAVAILABLE` rather than faking success.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_export_task(
+        &self,
+        project_id: &str,
+        material_id: &str,
+        output_dir: Option<&str>,
+        publish_meta: Option<PublishMetadataInput>,
+        quality: Option<serde_json::Value>,
+        render: Option<serde_json::Value>,
+        cues: Option<serde_json::Value>,
+        export_options: Option<ExportOptionsInput>,
+    ) -> AppResult<ExportTaskStartResult> {
+        let project = self.repo.get_project(project_id)?;
+        let mat = self.repo.get_material(material_id)?;
+        if mat.project_id != project.id {
+            return Err(AppError::validation(
+                "Material does not belong to the specified project",
+            ));
+        }
+
+        let settings = self.repo.get_settings()?;
+        if settings.rights_gate_enabled
+            && matches!(
+                mat.rights_status,
+                RightsStatus::Unknown | RightsStatus::Restricted
+            )
+        {
+            return Err(AppError::rights_blocked(format!(
+                "导出被权利门禁拦截：素材「{}」当前权利状态为 {}",
+                mat.title,
+                mat.rights_status.as_str()
+            )));
+        }
+
+        // Validate EDL before enqueueing
+        let edl = build_edl_for_material(&self.repo, material_id)?;
+
+        // Merge & validate ED-03 advanced export options (speed / vertical / BGM / cover copy)
+        let opts = export_options.unwrap_or_default();
+        let speed = opts.speed.unwrap_or(settings.export_speed);
+        if !speed.is_finite() || !(0.5..=2.0).contains(&speed) {
+            return Err(AppError::new(
+                crate::error::ErrorCode::BadRequest,
+                format!("导出倍速必须在 0.5–2.0 之间（当前：{speed}）"),
+            ));
+        }
+        let vertical = opts.vertical.unwrap_or(settings.export_vertical);
+        let raw_bgm = opts
+            .bgm_path
+            .as_deref()
+            .or(settings.bgm_path.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let bgm_volume = opts.bgm_volume.unwrap_or(settings.bgm_volume);
+        if !bgm_volume.is_finite() || !(0.0..=1.0).contains(&bgm_volume) {
+            return Err(AppError::new(
+                crate::error::ErrorCode::BadRequest,
+                format!("BGM 音量必须在 0–1 之间（当前：{bgm_volume}）"),
+            ));
+        }
+        let bgm_fade_sec = opts.bgm_fade_sec.unwrap_or(settings.bgm_fade_sec);
+        if !bgm_fade_sec.is_finite() || bgm_fade_sec < 0.0 {
+            return Err(AppError::new(
+                crate::error::ErrorCode::BadRequest,
+                format!("BGM 淡出秒数不能为负数（当前：{bgm_fade_sec}）"),
+            ));
+        }
+        let bgm_approved = opts.bgm_approved.unwrap_or(settings.bgm_approved);
+
+        // Enforce BGM authorization gate & copy user-picked BGM into imports/bgm/ (allowed root)
+        let imported_bgm_path: Option<String> = if let Some(bgm_raw) = raw_bgm {
+            if !bgm_approved {
+                return Err(AppError::rights_blocked(
+                    "使用背景音乐 (BGM) 前必须勾选并确认音乐使用授权",
+                ));
+            }
+            let bgm_dir = self.data_dir.join("imports").join("bgm");
+            let copied = validate_and_import_media_file(
+                bgm_raw,
+                &bgm_dir,
+                FilePickKind::Audio,
+                MAX_AUDIO_IMPORT_BYTES,
+            )?;
+            Some(copied.display().to_string())
+        } else {
+            None
+        };
+
+        // Import cover image into app data if it is a local absolute path outside bundled assets
+        let normalized_publish_meta = publish_meta.map(|mut pm| {
+            if let Some(ref cov) = pm.cover_path {
+                let t = cov.trim();
+                let is_bundled = t.starts_with("/demo/")
+                    || t.starts_with("/images/")
+                    || t.starts_with("/assets/");
+                if !t.is_empty() && !is_bundled && std::path::Path::new(t).is_absolute() {
+                    let covers_dir = self.data_dir.join("imports").join("covers");
+                    if let Ok(copied) = validate_and_import_media_file(
+                        t,
+                        &covers_dir,
+                        FilePickKind::Image,
+                        MAX_IMAGE_IMPORT_BYTES,
+                    ) {
+                        pm.cover_path = Some(copied.display().to_string());
+                    }
+                }
+            }
+            pm
+        });
+
+        let timing = opts
+            .timing
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("output");
+        if timing != "output" && timing != "beforeSpeed" {
+            return Err(AppError::new(
+                crate::error::ErrorCode::BadRequest,
+                format!("不支持的 render.timing 值：'{timing}'"),
+            ));
+        }
+
+        // Build sidecar `render` payload — omit `bgmPath` completely when no BGM is selected!
+        let mut render_map = match render {
+            Some(serde_json::Value::Object(m)) => m,
+            _ => serde_json::Map::new(),
+        };
+        render_map.entry("sourceVolume".to_string()).or_insert_with(|| {
+            serde_json::json!(opts.source_volume.unwrap_or(0.0))
+        });
+        render_map.entry("narrationVolume".to_string()).or_insert_with(|| {
+            serde_json::json!(opts.narration_volume.unwrap_or(1.0))
+        });
+        render_map.entry("fadeSec".to_string()).or_insert_with(|| {
+            serde_json::json!(opts.fade_sec.unwrap_or(0.1))
+        });
+        render_map.insert("speed".to_string(), serde_json::json!(speed));
+        render_map.insert("vertical".to_string(), serde_json::json!(vertical));
+        render_map.insert("timing".to_string(), serde_json::json!(timing));
+        if let Some(b) = opts.burn_subtitles {
+            render_map.insert("burnSubtitles".to_string(), serde_json::json!(b));
+        } else {
+            render_map
+                .entry("burnSubtitles".to_string())
+                .or_insert_with(|| serde_json::json!(false));
+        }
+        if let Some(ref bgm_abs) = imported_bgm_path {
+            render_map.insert("bgmPath".to_string(), serde_json::json!(bgm_abs));
+            render_map.insert("bgmVolume".to_string(), serde_json::json!(bgm_volume));
+            render_map.insert("bgmFadeSec".to_string(), serde_json::json!(bgm_fade_sec));
+        } else {
+            render_map.remove("bgmPath");
+        }
+        let merged_render = serde_json::Value::Object(render_map);
+
+        // Check sidecar availability up front so UI gets immediate structured error when down.
+        let client = self.sidecar_client()?;
+        let _health = client.health(2000).await?;
+
+        let base_dir = output_dir
+            .map(|s| s.to_string())
+            .or_else(|| expand_home_path(&settings.output_dir).map(|p| p.display().to_string()))
+            .unwrap_or_else(|| self.data_dir.join("exports").display().to_string());
+        let collection = mat
+            .metadata
+            .get("collection")
+            .and_then(|v| v.as_str())
+            .unwrap_or("默认合集");
+        let episode_num = mat
+            .episode_id
+            .as_deref()
+            .and_then(|eid| self.repo.get_episode(eid).ok())
+            .map(|e| e.episode_number.max(1))
+            .unwrap_or(1);
+        let existing_count = self
+            .repo
+            .list_exports(Some(project_id))?
+            .into_iter()
+            .filter(|e| e.material_id == material_id)
+            .count() as i64;
+        let revision = (existing_count + 1).max(1);
+        let pkg_name = format!(
+            "{}-{}-E{:03}-r{:02}",
+            sanitize_path_component(&project.name),
+            sanitize_path_component(collection),
+            episode_num,
+            revision
+        );
+        let package_dir = format!("{}/{pkg_name}", base_dir.trim_end_matches('/'));
+
+        let export = self.repo.create_export_record(
+            project_id,
+            material_id,
+            None,
+            &package_dir,
+            normalized_publish_meta,
+            serde_json::json!({
+                "originalDurationSec": edl.original_duration_sec,
+                "keptDurationSec": edl.edited_duration_sec,
+                "outputDurationSec": edl.edited_duration_sec / speed,
+                "deletedDurationSec": edl.deleted_duration_sec,
+                "revision": revision,
+                "packageName": pkg_name,
+                "speed": speed,
+                "vertical": vertical,
+                "timing": timing,
+                "bgmPath": imported_bgm_path,
+                "bgmVolume": bgm_volume,
+                "bgmFadeSec": bgm_fade_sec,
+                "bgmApproved": imported_bgm_path.is_some() && bgm_approved,
+            }),
+        )?;
+
+        let task = self.tasks.enqueue(CreateTaskInput {
+            project_id: project_id.to_string(),
+            material_id: Some(material_id.to_string()),
+            kind: TaskKind::Export,
+            stage: Some("导出封装".to_string()),
+            model_used: Some("FFmpeg".to_string()),
+            idempotency_key: Some(format!("export:{}:r{revision}", export.id)),
+            payload: Some(serde_json::json!({
+                "exportId": export.id,
+                "outputDir": base_dir,
+                "revision": revision,
+                "episodeLabel": format!("E{episode_num:03}"),
+                "projectLabel": collection,
+                "quality": quality,
+                "render": merged_render,
+                "cues": cues,
+                "bgmApproved": imported_bgm_path.is_some() && bgm_approved,
+            })),
+            priority: Some(60),
+            estimated_cost: None,
+        })?;
+
+        self.repo.bind_export_task(&export.id, &task.id)?;
+        let bound_export = self.repo.get_export(&export.id)?;
+
+        // Kick off scheduler in background
+        self.trigger_dispatch();
+
+        Ok(ExportTaskStartResult {
+            export: bound_export,
+            task,
+            package_dir,
+        })
+    }
+
+    fn apply_terminal_artifacts(&self, task: &TaskRecord, result: &serde_json::Value) -> AppResult<()> {
+        match task.kind {
+            TaskKind::Crawl => {
+                if let Some(ref mat_id) = task.material_id {
+                    let status = result
+                        .get("materialStatus")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<MaterialStatus>().ok())
+                        .unwrap_or(MaterialStatus::Ready);
+                    let raw_fp = result
+                        .get("rawFingerprint")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let pub_fp = result
+                        .get("publishedFingerprint")
+                        .or_else(|| result.get("fingerprint"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let _ = self.repo.apply_material_result(
+                        mat_id,
+                        MaterialResultCallback {
+                            task_id: Some(task.id.clone()),
+                            status: Some(status),
+                            file_path: result.get("filePath").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                            duration_sec: result.get("durationSec").and_then(|v| v.as_f64()),
+                            fingerprint: pub_fp.clone(),
+                            raw_fingerprint: raw_fp,
+                            published_fingerprint: pub_fp,
+                            source_id: result.get("sourceId").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                            validator: result.get("validator").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                            error_message: None,
+                            metadata: result.get("metadata").cloned(),
+                        },
+                    );
+                }
+            }
+            TaskKind::Analyze | TaskKind::Suggest | TaskKind::Prune => {
+                if let Some(ref mat_id) = task.material_id {
+                    if let Some(segs) = result.get("segments").and_then(|v| v.as_array()) {
+                        let _ = self.repo.apply_analysis_segments(mat_id, segs);
+                    }
+                }
+            }
+            TaskKind::Script => {
+                if let Some(text) = extract_first_script_candidate(result) {
+                    if let Some(script_id) = task.payload.get("scriptId").and_then(|v| v.as_str()) {
+                        let _ = self.repo.update_script(script_id, &text);
+                    } else if let Some(seg_id) = task.payload.get("segmentId").and_then(|v| v.as_str()) {
+                        let _ = self.repo.upsert_script_for_segment(seg_id, &text);
+                    }
+                }
+            }
+            TaskKind::Voice => {
+                if let (Some(seg_id), Some(audio_path)) = (
+                    result.get("segmentId").and_then(|v| v.as_str()),
+                    result.get("path").and_then(|v| v.as_str()),
+                ) {
+                    let _ = self.repo.update_segment_audio_src(seg_id, audio_path);
+                }
+            }
+            TaskKind::Export | TaskKind::Render => {
+                if let Some(export_id) = task.payload.get("exportId").and_then(|v| v.as_str()) {
+                    let _ = self.repo.apply_export_result(
+                        export_id,
+                        ExportResultCallback {
+                            task_id: Some(task.id.clone()),
+                            status: "completed".to_string(),
+                            package_path: result
+                                .get("packagePath")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string()),
+                            metadata: result.get("metadata").cloned(),
+                        },
+                    );
+                }
+            }
+            TaskKind::Subtitle => {}
+        }
+        Ok(())
+    }
+
+    fn apply_failure_artifacts(&self, task: &TaskRecord, error: Option<&crate::sidecar_client::SidecarErrorBody>) {
+        if task.kind == TaskKind::Crawl {
+            if let Some(ref mat_id) = task.material_id {
+                let code = error.map(|e| e.code.as_str()).unwrap_or("");
+                let next_status = if matches!(
+                    code,
+                    "RIGHTS_BLOCKED" | "INGEST_LOGIN_REQUIRED" | "INGEST_RATE_LIMITED" | "INGEST_UNAVAILABLE"
+                ) {
+                    MaterialStatus::WaitingUpload
+                } else {
+                    MaterialStatus::Failed
+                };
+                let _ = self.repo.update_material_status(UpdateMaterialStatusInput {
+                    material_id: mat_id.clone(),
+                    status: next_status,
+                    progress: None,
+                    error_message: error.map(|e| e.message.clone()),
+                });
+            }
+        }
+        if matches!(task.kind, TaskKind::Export | TaskKind::Render) {
+            if let Some(export_id) = task.payload.get("exportId").and_then(|v| v.as_str()) {
+                let _ = self.repo.apply_export_result(
+                    export_id,
+                    ExportResultCallback {
+                        task_id: Some(task.id.clone()),
+                        status: "failed".to_string(),
+                        package_path: None,
+                        metadata: error.map(|e| {
+                            serde_json::json!({
+                                "errorCode": e.code,
+                                "errorMessage": e.message,
+                            })
+                        }),
+                    },
+                );
+            }
+        }
+    }
+}
+
+struct DispatchFlagGuard(Arc<AtomicBool>);
+impl Drop for DispatchFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn apply_sidecar_event(
+    repo: &Repository,
+    tasks: &TaskService,
+    task: &TaskRecord,
+    evt: &SidecarTaskEvent,
+) {
+    let _ = repo.update_task_sidecar_cursor(&task.id, evt.seq);
+    match evt.status.as_str() {
+        "completed" => {
+            let _ = tasks.apply_complete_callback(
+                &task.id,
+                TaskCompleteCallback {
+                    stage: if evt.stage.is_empty() { None } else { Some(evt.stage.clone()) },
+                    model_used: evt
+                        .result
+                        .as_ref()
+                        .and_then(|r| r.get("modelVersion"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    message: evt.message.clone(),
+                    seq: Some(evt.seq),
+                    result_payload: evt.result.clone(),
+                    actual_cost: None,
+                },
+            );
+        }
+        "failed" => {
+            let (code, msg) = match evt.error {
+                Some(ref e) => (e.code.clone(), e.message.clone()),
+                None => ("SIDECAR_FAILED".to_string(), "Sidecar task failed".to_string()),
+            };
+            let _ = tasks.apply_fail_callback(
+                &task.id,
+                TaskFailCallback {
+                    error_code: code,
+                    error_message: msg,
+                    stage: if evt.stage.is_empty() { None } else { Some(evt.stage.clone()) },
+                    seq: Some(evt.seq),
+                    actual_cost: None,
+                },
+            );
+        }
+        "cancelled" => {
+            let _ = tasks.apply_progress_callback(
+                &task.id,
+                TaskProgressCallback {
+                    status: Some(TaskStatus::Cancelled),
+                    stage: if evt.stage.is_empty() { None } else { Some(evt.stage.clone()) },
+                    progress: evt.progress,
+                    model_used: None,
+                    message: evt.message.clone().or_else(|| Some("任务已取消".to_string())),
+                    seq: Some(evt.seq),
+                    payload: None,
+                },
+            );
+        }
+        "running" | "queued" => {
+            let _ = tasks.apply_progress_callback(
+                &task.id,
+                TaskProgressCallback {
+                    status: Some(TaskStatus::Running),
+                    stage: if evt.stage.is_empty() { None } else { Some(evt.stage.clone()) },
+                    progress: evt.progress,
+                    model_used: None,
+                    message: evt.message.clone(),
+                    seq: Some(evt.seq),
+                    payload: None,
+                },
+            );
+        }
+        _ => {}
+    }
+}
+
+fn build_rights_snapshot(mat: &crate::models::Material, platform: bool) -> serde_json::Value {
+    let status = match mat.rights_status {
+        RightsStatus::Cc => "CC",
+        RightsStatus::Authorized => "AUTHORIZED",
+        RightsStatus::Restricted => "RESTRICTED",
+        RightsStatus::Unknown => "UNKNOWN",
+    };
+    let evidence_ref = mat
+        .metadata
+        .get("evidenceRef")
+        .and_then(|v| v.as_str())
+        .unwrap_or(if matches!(mat.rights_status, RightsStatus::Cc | RightsStatus::Authorized) {
+            "user-verified-record"
+        } else {
+            ""
+        });
+    let approved = matches!(mat.rights_status, RightsStatus::Cc | RightsStatus::Authorized);
+    let attribution = mat
+        .metadata
+        .get("attribution")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let local_audio = mat
+        .metadata
+        .get("localSourceAudioApproved")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let mut map = serde_json::Map::new();
+    map.insert("status".to_string(), serde_json::json!(status));
+    map.insert("evidenceRef".to_string(), serde_json::json!(evidence_ref));
+    map.insert("scopeApproved".to_string(), serde_json::json!(approved));
+    map.insert("validNow".to_string(), serde_json::json!(approved));
+    map.insert("localSourceAudioApproved".to_string(), serde_json::json!(local_audio));
+    if platform {
+        map.insert("platformPathApproved".to_string(), serde_json::json!(approved));
+    }
+    if !attribution.is_empty() {
+        map.insert("attribution".to_string(), serde_json::json!(attribution));
+    }
+    serde_json::Value::Object(map)
+}
+
+fn extract_first_script_candidate(result: &serde_json::Value) -> Option<String> {
+    if let Some(arr) = result.get("candidates").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                if !s.trim().is_empty() {
+                    return Some(s.trim().to_string());
+                }
+            } else if let Some(s) = item.get("text").and_then(|v| v.as_str()) {
+                if !s.trim().is_empty() {
+                    return Some(s.trim().to_string());
+                }
+            }
+        }
+    }
+    result
+        .get("text")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn sanitize_path_component(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_whitespace() => '-',
+            other => other,
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ');
+    if trimmed.is_empty() {
+        "item".to_string()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+fn err_code_to_wire(code: crate::error::ErrorCode) -> &'static str {
+    use crate::error::ErrorCode;
+    match code {
+        ErrorCode::InvalidTransition => "INVALID_TRANSITION",
+        ErrorCode::NotFound => "NOT_FOUND",
+        ErrorCode::ValidationError => "VALIDATION_ERROR",
+        ErrorCode::Conflict => "CONFLICT",
+        ErrorCode::DbError => "DB_ERROR",
+        ErrorCode::MigrationError => "MIGRATION_ERROR",
+        ErrorCode::ModelMissing => "MODEL_MISSING",
+        ErrorCode::MemoryInsufficient => "MEMORY_INSUFFICIENT",
+        ErrorCode::InferenceUnavailable => "INFERENCE_UNAVAILABLE",
+        ErrorCode::SidecarNotFound => "SIDECAR_NOT_FOUND",
+        ErrorCode::SidecarUnavailable => "SIDECAR_UNAVAILABLE",
+        ErrorCode::Unauthorized => "UNAUTHORIZED",
+        ErrorCode::RightsBlocked => "RIGHTS_BLOCKED",
+        ErrorCode::VoiceUnverified => "VOICE_UNVERIFIED",
+        ErrorCode::QualityBlocked => "QUALITY_BLOCKED",
+        ErrorCode::BudgetBlocked => "BUDGET_BLOCKED",
+        ErrorCode::DuplicateAsset => "DUPLICATE_ASSET",
+        ErrorCode::BadRequest => "BAD_REQUEST",
+        ErrorCode::PathForbidden => "PATH_FORBIDDEN",
+        ErrorCode::YtdlpNotFound => "YTDLP_NOT_FOUND",
+        ErrorCode::InvalidMedia => "INVALID_MEDIA",
+        ErrorCode::ProcessFailed => "PROCESS_FAILED",
+        ErrorCode::ProcessTimeout => "PROCESS_TIMEOUT",
+        ErrorCode::IngestNetwork => "INGEST_NETWORK",
+        ErrorCode::IngestRateLimited => "INGEST_RATE_LIMITED",
+        ErrorCode::IngestUnavailable => "INGEST_UNAVAILABLE",
+        ErrorCode::IngestFailed => "INGEST_FAILED",
+        ErrorCode::NotImplemented => "NOT_IMPLEMENTED",
+        ErrorCode::IoError => "IO_ERROR",
+        ErrorCode::InternalError => "INTERNAL_ERROR",
+    }
+}
+
+fn sidecar_event_error(evt: &SidecarTaskEvent, fallback_msg: &str) -> AppError {
+    if let Some(ref err) = evt.error {
+        let mut app_err = AppError::new(map_sidecar_error_code(&err.code), err.message.clone());
+        if let Some(ref detail) = err.detail {
+            app_err = app_err.with_details(detail.clone());
+        }
+        return app_err;
+    }
+    AppError::sidecar_unavailable(evt.message.clone().unwrap_or_else(|| fallback_msg.to_string()))
+}
+
+fn parse_search_candidate_value(item: &serde_json::Value) -> Option<YoutubeCandidate> {
+    let id = item.get("id")?.as_str()?.to_string();
+    let webpage_url = item
+        .get("webpageUrl")
+        .or_else(|| item.get("sourceUrl"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("https://www.youtube.com/watch?v={id}"));
+    Some(YoutubeCandidate {
+        id,
+        title: item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        duration_sec: item
+            .get("durationSec")
+            .or_else(|| item.get("duration"))
+            .and_then(|v| v.as_f64()),
+        thumbnail: item
+            .get("thumbnail")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        uploader: item
+            .get("uploader")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        webpage_url,
+        rights_status: item
+            .get("rightsStatus")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string(),
+        license: item
+            .get("license")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        width: item.get("width").and_then(|v| v.as_u64()).map(|n| n as u32),
+        height: item.get("height").and_then(|v| v.as_u64()).map(|n| n as u32),
+    })
+}
+
+// Sanity helper for tests
+pub fn ensure_parent_dir(path: &Path) -> AppResult<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}

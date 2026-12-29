@@ -10,22 +10,40 @@ import {
 } from '@/components/features/settings/SystemPreferenceCards'
 import type {
   AppInfo,
+  ModelProgressEvent,
+  ModelsDirInfo,
+  ModelStatusSummary,
   SidecarHealth,
   SidecarLogEvent,
   SidecarStatusInfo,
 } from '@/lib/tauriBindings'
-import type { AppSettings, VoicePresetItem } from '@/types/app'
+import type { AppSettings, LocalModelItem, VoicePresetItem } from '@/types/app'
 
 interface SettingsPageProps {
   settings: AppSettings
   voicePresets?: VoicePresetItem[]
+  models: LocalModelItem[]
+  modelsDirInfo?: ModelsDirInfo | null
+  modelStatus?: ModelStatusSummary | null
+  modelProgressMap?: Record<string, ModelProgressEvent>
+  sidecarAvailable?: boolean
+  modelsMessage?: string | null
+  modelsLoading?: boolean
+  downloadingAll?: boolean
   isTauri?: boolean
   appInfo?: AppInfo | null
   sidecarStatus?: SidecarStatusInfo | null
   sidecarHealth?: SidecarHealth | null
   sidecarLogs?: SidecarLogEvent[]
   onUpdateSettings: (patch: Partial<AppSettings>) => void
-  onToggleLocalModel: (modelId: string) => void
+  onRefreshModels?: () => void
+  onDownloadModel?: (modelId: string) => void
+  onDownloadAllMissing?: () => void
+  onCancelModelDownload?: (modelId: string) => void
+  onVerifyModel?: (modelId: string) => void
+  onDeleteModel?: (modelId: string) => void
+  onOpenModelsDir?: () => void
+  onChangeModelsDir?: (path: string) => Promise<boolean>
   onClearCache: () => void
   onClearModelCache: () => void
   onStartSidecar?: () => void
@@ -38,13 +56,28 @@ interface SettingsPageProps {
 export function SettingsPage({
   settings,
   voicePresets,
+  models,
+  modelsDirInfo,
+  modelStatus,
+  modelProgressMap,
+  sidecarAvailable,
+  modelsMessage,
+  modelsLoading,
+  downloadingAll,
   isTauri,
   appInfo,
   sidecarStatus,
   sidecarHealth,
   sidecarLogs,
   onUpdateSettings,
-  onToggleLocalModel,
+  onRefreshModels,
+  onDownloadModel,
+  onDownloadAllMissing,
+  onCancelModelDownload,
+  onVerifyModel,
+  onDeleteModel,
+  onOpenModelsDir,
+  onChangeModelsDir,
   onClearCache,
   onClearModelCache,
   onStartSidecar,
@@ -53,27 +86,47 @@ export function SettingsPage({
   onRefreshSidecarStatus,
   onNotify,
 }: SettingsPageProps) {
+  const installedCount = models.filter(
+    (m) => m.status === 'installed' || m.status === 'ready'
+  ).length
+
   return (
     <div className="mx-auto max-w-[1440px] space-y-5">
       <div className="flex flex-wrap items-baseline gap-3">
         <h1 className="text-[30px] font-bold tracking-tight text-[#173342]">设置</h1>
-        <p className="text-sm text-[#5a7280]">管理本机 macOS 开源模型推理、预设声线与导出偏好</p>
+        <p className="text-sm text-[#5a7280]">管理本机统一模型目录、开源模型下载、预设声线与导出偏好</p>
       </div>
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         <LocalModelCard
           settings={settings}
           onUpdate={onUpdateSettings}
-          onToggleModel={onToggleLocalModel}
+          models={models}
+          modelsDirInfo={modelsDirInfo}
+          modelStatus={modelStatus}
+          modelProgressMap={modelProgressMap}
+          sidecarAvailable={sidecarAvailable}
+          modelsMessage={modelsMessage}
+          modelsLoading={modelsLoading}
+          downloadingAll={downloadingAll}
           isTauri={isTauri}
           appInfo={appInfo}
           sidecarStatus={sidecarStatus}
           sidecarHealth={sidecarHealth}
           sidecarLogs={sidecarLogs}
+          onRefreshModels={onRefreshModels}
+          onDownloadModel={onDownloadModel}
+          onDownloadAllMissing={onDownloadAllMissing}
+          onCancelModelDownload={onCancelModelDownload}
+          onVerifyModel={onVerifyModel}
+          onDeleteModel={onDeleteModel}
+          onOpenModelsDir={onOpenModelsDir}
+          onChangeModelsDir={onChangeModelsDir}
           onStartSidecar={onStartSidecar}
           onStopSidecar={onStopSidecar}
           onCheckSidecarHealth={onCheckSidecarHealth}
           onRefreshSidecarStatus={onRefreshSidecarStatus}
+          onNotify={onNotify}
         />
         <VoiceSettingsCard
           settings={settings}
@@ -93,6 +146,10 @@ export function SettingsPage({
           onUpdate={onUpdateSettings}
           onClearCache={onClearCache}
           onClearModelCache={onClearModelCache}
+          onOpenModelsDir={onOpenModelsDir}
+          modelsRoot={modelsDirInfo?.modelsRoot}
+          installedModelCount={installedCount}
+          isTauri={isTauri}
         />
       </div>
     </div>

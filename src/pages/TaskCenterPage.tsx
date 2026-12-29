@@ -2,6 +2,7 @@ import { Badge } from '@/components/ui'
 import { TaskBudgetBanner } from '@/components/features/tasks/TaskBudgetBanner'
 import { BatchQueueTable } from '@/components/features/tasks/BatchQueueTable'
 import { ConcurrencySidebar } from '@/components/features/tasks/ConcurrencySidebar'
+import type { ModelStatusSummary } from '@/lib/tauriBindings'
 import type { BatchTaskItem } from '@/types/app'
 
 interface TaskCenterPageProps {
@@ -9,6 +10,9 @@ interface TaskCenterPageProps {
   budgetUsed: number
   budgetLimit: number
   cloudApiEnabled: boolean
+  modelStatus?: ModelStatusSummary | null
+  sidecarHealthy?: boolean | null
+  onGoSettings?: () => void
   onTogglePauseTask: (id: string) => void
   onCancelTask: (id: string) => void
   onRetryTask: (id: string) => void
@@ -20,6 +24,9 @@ export function TaskCenterPage({
   budgetUsed,
   budgetLimit,
   cloudApiEnabled,
+  modelStatus,
+  sidecarHealthy,
+  onGoSettings,
   onTogglePauseTask,
   onCancelTask,
   onRetryTask,
@@ -71,6 +78,9 @@ export function TaskCenterPage({
           queuedCount={queuedCount}
           memoryUsedGb={memoryUsedGb}
           memoryTotalGb={memoryTotalGb}
+          modelStatus={modelStatus}
+          sidecarHealthy={sidecarHealthy}
+          onGoSettings={onGoSettings}
         />
       </div>
     </div>

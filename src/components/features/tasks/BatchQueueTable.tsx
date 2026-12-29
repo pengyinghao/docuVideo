@@ -151,13 +151,13 @@ export function BatchQueueTable({
       <div className="overflow-x-auto">
         <table className="w-full border-collapse text-left">
           <thead>
-            <tr className="border-b border-[#edf5f1] bg-[#f8fcfb] text-xs font-semibold text-[#617981]">
-              <th className="py-3 pl-5 pr-3">任务信息</th>
-              <th className="w-48 px-3 py-3">阶段 / 本地模型</th>
-              <th className="w-32 px-3 py-3">状态</th>
-              <th className="w-40 px-3 py-3">进度</th>
-              <th className="w-24 px-3 py-3">开销</th>
-              <th className="w-40 py-3 pl-3 pr-5 text-right">操作</th>
+            <tr className="border-b border-[#edf5f1] bg-[#f8fcfb] text-xs font-semibold text-[var(--ink-subtle)]">
+              <th className="min-w-[230px] py-3 pl-5 pr-3">任务信息</th>
+              <th className="w-48 px-3 py-3 whitespace-nowrap">阶段 / 本地模型</th>
+              <th className="w-28 px-3 py-3 whitespace-nowrap">状态</th>
+              <th className="w-36 px-3 py-3 whitespace-nowrap">进度</th>
+              <th className="w-20 px-3 py-3 whitespace-nowrap">开销</th>
+              <th className="w-36 py-3 pl-3 pr-5 text-right whitespace-nowrap">操作</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-[#edf5f1]">
@@ -180,9 +180,9 @@ export function BatchQueueTable({
                       />
                       <div className="min-w-0">
                         <div className="text-sm font-bold text-[#173342]">{task.episodeLabel}</div>
-                        <div className="text-xs text-[#7a929e]">{task.projectLabel}</div>
+                        <div className="text-xs text-[var(--ink-subtle)]">{task.projectLabel}</div>
                         {task.failureReason && (
-                          <div className="mt-1 max-w-[260px] text-[11px] leading-snug text-[#cc3d3d]">
+                          <div className="mt-1 max-w-[240px] break-words text-[11px] leading-snug text-[#b33838]">
                             {task.failureReason}
                           </div>
                         )}

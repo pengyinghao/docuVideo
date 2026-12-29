@@ -43,7 +43,7 @@ export function AppShell({
     const [newProjectOpen, setNewProjectOpen] = React.useState(false)
 
     return (
-        <div className="flex h-screen w-full overflow-hidden bg-[var(--background)] text-[var(--foreground)]">
+        <div className="flex h-full min-h-screen w-full overflow-hidden bg-[var(--background)] text-[var(--foreground)]">
             <SidebarNav
                 activePage={activePage}
                 onNavigate={onNavigate}

@@ -3,6 +3,8 @@ import hmac
 import json
 import logging
 import signal
+from functools import partial
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from urllib.parse import parse_qs, quote, urlsplit
@@ -10,16 +12,20 @@ from urllib.parse import parse_qs, quote, urlsplit
 from . import __version__
 from .callback import RustCallback
 from .config import Config
+from .contracts import bind_request
 from .errors import SidecarError, require
 from .media.edl import from_request, output_to_source, source_to_output
 from .media.ffmpeg import Media
+from .models import delete_model, download_model, list_models, verify_model
 from .pipeline.export import export_package
 from .pipeline.ingest import Ingest
 from .pipeline.providers import LocalHTTPProvider
 from .pipeline.script import generate_script_candidates
 from .pipeline.segment import segment_video
+from .pipeline.style import analyze_style
 from .pipeline.subtitle import FasterWhisperProvider, align_segment, force_align, srt
-from .pipeline.voice import VOICES, LocalTTSProvider, PiperProvider, naturalness_check, synthesize
+from .pipeline.voice import (DEFAULT_VOICE, KokoroProvider, LocalTTSProvider, PiperProvider, naturalness_check,
+                             synthesize, voice_catalog)
 from .tasks import TaskManager
 
 LOG = logging.getLogger(__name__)
@@ -30,8 +36,19 @@ def operations(media):
     ingest = Ingest(media)
     vlm = LocalHTTPProvider(config.inference_url, config.vlm_model, work_dir=config.work_dir)
     llm = LocalHTTPProvider(config.inference_url, config.llm_model, work_dir=config.work_dir)
-    tts = PiperProvider(config, media) if config.piper_model else LocalTTSProvider(config.tts_url)
+    piper = PiperProvider(config, media)
+    tts = LocalTTSProvider(config.tts_url)
+    kokoro = KokoroProvider(config, media)
     asr = FasterWhisperProvider(config.whisper_path, config.asr_model, config.asr_python)
+
+    def voice_provider(voice_id, rights_approved):
+        if voice_id == DEFAULT_VOICE:
+            return piper
+        if isinstance(voice_id, str) and voice_id in kokoro.voices:
+            if config.tts_url and rights_approved is True and not kokoro.ready():
+                return tts
+            return kokoro
+        return tts
 
     def preview(payload, _progress, _cancel):
         edl = from_request(payload)
@@ -45,6 +62,11 @@ def operations(media):
     def parse(payload, progress, cancel):
         progress("parse", 5, "Resolving YouTube metadata")
         return ingest.parse_url(payload["url"], cancel)
+
+    def search(payload, progress, cancel):
+        progress("search", 5, "Searching YouTube metadata")
+        return ingest.search(payload.get("query"), payload.get("limit", 10),
+                             project_id=payload.get("projectId"), cancel_event=cancel)
 
     def segment(payload, progress, cancel):
         use_model = payload.get("useModel", bool(config.inference_url and config.vlm_model))
@@ -64,8 +86,12 @@ def operations(media):
         )
 
     def voice(payload, _progress, cancel):
+        rights_approved = payload.get("voiceRightsApproved")
         return synthesize(media, payload["segment"], payload["voiceId"], payload.get("params", {}),
-                          payload["outPath"], tts, fallback_voice_id=payload.get("fallbackVoiceId"),
+                          payload["outPath"], voice_provider(payload["voiceId"], rights_approved),
+                          fallback_voice_id=payload.get("fallbackVoiceId"),
+                          fallback_provider=voice_provider(payload.get("fallbackVoiceId"), rights_approved),
+                          voice_rights_approved=rights_approved,
                           cancel_event=cancel)
 
     def subtitle(payload, _progress, cancel):
@@ -74,7 +100,21 @@ def operations(media):
         result = align_segment(media, payload, provider=asr, cancel_event=cancel)
         return result | {"srt": srt(result["cues"])}
 
+    def model_operation(operation):
+        def execute(payload, progress, cancel):
+            require(isinstance(payload.get("modelId"), str) and payload["modelId"],
+                    "modelId is required")
+            result = operation(payload["modelId"], config.models_dir, progress, cancel)
+            if operation is verify_model and not result["sha256Verified"]:
+                code = "CHECKSUM_MISMATCH" if result["invalidFiles"] else "MODEL_MISSING"
+                raise SidecarError(code, "Model verification failed", result)
+            return result
+        return execute
+
     return {
+        "models.download": model_operation(download_model),
+        "models.verify": model_operation(verify_model),
+        "models.delete": model_operation(delete_model),
         "media.probe": lambda p, _, c: media.probe(p["path"], c),
         "media.thumbnails": lambda p, progress, c: media.thumbnails(
             p["path"], p["times"], p["outputDir"], width=p.get("width", 320),
@@ -83,16 +123,21 @@ def operations(media):
         "media.peaks": lambda p, _, c: {"peaks": media.peaks(p["path"], p["buckets"], c)},
         "edl.preview": preview,
         "ingest.parse": parse,
+        "ingest.search": search,
         "ingest.download": lambda p, progress, c: ingest.download(
             p["url"], p["dest"], progress, c, rights=p["rights"],
             known_fingerprints=p.get("knownFingerprints", ()),
             known_source_ids=p.get("knownSourceIds", ()), resume_identity=p.get("resumeIdentity"),
+            known_raw_fingerprints=p.get("knownRawFingerprints", ()),
         ),
         "ingest.importLocal": lambda p, _, c: ingest.import_local(
             p["path"], p["dest"], rights=p["rights"],
             known_fingerprints=p.get("knownFingerprints", ()), cancel_event=c,
         ),
         "pipeline.segment": segment,
+        "pipeline.style": lambda p, progress, c: analyze_style(
+            media, p, provider=asr, progress=progress, cancel_event=c,
+        ),
         "pipeline.script": script,
         "pipeline.voice": voice,
         "pipeline.voiceRegenerate": voice,
@@ -106,42 +151,51 @@ class SidecarServer(ThreadingHTTPServer):
     def __init__(self, config, *, media=None):
         self.config = config
         self.media = media or Media(config)
-        self.callback = RustCallback(config.callback_url, config.callback_token)
+        roots = [Path(root) for root in config.allowed_roots.split(":") if root]
+        require((not config.allowed_roots or roots) and all(root.is_absolute() for root in roots),
+                "Allowed roots must be absolute")
+        self.bind_payload = partial(bind_request, roots=tuple(
+            root.resolve() for root in (roots or [Path.cwd(), config.work_dir])
+        ))
         super().__init__(("127.0.0.1", config.port), Handler)
+        self.callback = RustCallback(config.callback_url, config.callback_token or config.token)
         self.tasks = TaskManager(
-            operations(self.media), self.report_event if config.callback_url else None,
+            operations(self.media), self.callback.task_event if config.callback_url else None,
+            self.publish_result if config.callback_url else None, bind_payload=self.bind_payload,
+            max_pending=config.max_pending,
+            max_completed=config.max_completed, max_events=config.max_events,
         )
 
-    def report_event(self, event, kind, payload):
-        status = event["status"]
-        result = event.get("result", {})
-        material_id, export_id = payload.get("materialId"), payload.get("exportId")
-        ok = True
-        if isinstance(material_id, str) and kind in ("ingest.download", "ingest.importLocal"):
-            path = f"materials/{quote(material_id, safe='')}/result"
-            if status == "completed":
-                ok = self.callback.send(path, {
-                    "status": result["materialStatus"], "filePath": result["filePath"],
-                    "durationSec": result["durationSec"], "fingerprint": result["fingerprint"],
-                    "metadata": result["metadata"],
-                })
-            if status == "failed":
-                error = event["error"]
-                next_status = error.get("detail", {}).get("materialStatus", "failed")
-                if error["code"] == "RIGHTS_BLOCKED":
-                    next_status = "waiting_upload"
-                ok = self.callback.send(path, {"status": next_status, "errorMessage": error["message"]})
-        if isinstance(export_id, str) and kind == "export" and status in ("completed", "failed"):
-            path = f"exports/{quote(export_id, safe='')}/result"
-            ok = self.callback.send(path, {"status": status, "packagePath": result.get("packagePath"),
-                                           "metadata": result.get("metadata")})
-        if not self.callback.task_event(event) or not ok:
-            LOG.warning("Callback delivery failed for task %s seq %s", event["taskId"], event["seq"])
+    @staticmethod
+    def result_path(kind, payload):
+        if kind in ("ingest.download", "ingest.importLocal") and payload.get("materialId"):
+            return f"materials/{quote(payload['materialId'], safe='')}/result"
+        if kind == "export" and payload.get("exportId"):
+            return f"exports/{quote(payload['exportId'], safe='')}/result"
+        return None
+
+    def publish_result(self, task, payload, result=None, *, error=None):
+        path = self.result_path(task.kind, payload)
+        if path is None:
+            return
+        material = task.kind.startswith("ingest.")
+        if error:
+            status = error.get("detail", {}).get("materialStatus", "failed") if material else "failed"
+            if material and error["code"] == "RIGHTS_BLOCKED":
+                status = "waiting_upload"
+            body = {"status": status, "errorCode": error["code"], "errorMessage": error["message"]}
+        else:
+            body = result | {"status": result["materialStatus"]} if material else result
+        delivered = self.callback.send(path, body, task.id, task.next_seq(), required=True)
+        if not error:
+            require(delivered, "Rust did not acknowledge the published artifact", "CALLBACK_FAILED")
 
     def server_close(self):
         super().server_close()
         if hasattr(self, "tasks"):
             self.tasks.close()
+        if hasattr(self, "callback"):
+            self.callback.close()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -187,26 +241,26 @@ class Handler(BaseHTTPRequestHandler):
         require(self.headers.get("Host", "").split(":")[0] in ("127.0.0.1", "localhost")
                 and not self.headers.get("Origin"), "Native loopback requests only", "UNAUTHORIZED")
         if self.command == "GET" and parts == ["health"]:
-            self._json(200, {"status": "ok", "version": __version__,
+            self._json(200, {"status": "ok", "service": "docuvideo-engine", "version": __version__,
                              "ffmpegOk": self.server.media.available(),
-                             "modelsReady": self.server.config.models_ready()})
+                             "models": self.server.config.models()})
             return
         token = self.server.config.token or self.server.config.callback_token
-        require(not token or hmac.compare_digest(
+        require(token, "No sidecar token is configured", "UNAUTHORIZED")
+        require(hmac.compare_digest(
             self.headers.get("X-Internal-Token", "").encode(), token.encode()
         ), "Missing or invalid sidecar token", "UNAUTHORIZED")
         tasks = self.server.tasks
         if self.command == "GET" and parts == ["voices"]:
             piper = PiperProvider(self.server.config)
-            self._json(200, {"voices": [
-                voice | {"available": piper.ready() and voice["id"] == piper.voice_id,
-                         **({"modelHint": "Piper zh_CN-huayan-medium", "licenseStatus": "unverified"}
-                            if piper.model and voice["id"] == piper.voice_id else {})}
-                for voice in VOICES
-            ]})
+            self._json(200, {"voices": voice_catalog(piper, KokoroProvider(self.server.config))})
+        elif self.command == "GET" and parts == ["models"]:
+            verify = parse_qs(path.query).get("verify") == ["1"]
+            self._json(200, list_models(self.server.config.models_dir, verify=verify))
         elif self.command == "POST" and parts == ["tasks"]:
             body = self._body()
-            task = tasks.submit(body["kind"], body.get("payload", {}), body.get("taskId"))
+            payload = self.server.bind_payload(body.get("payload", {}))
+            task = tasks.submit(body["kind"], payload, body.get("taskId"))
             self._json(202, task.snapshot())
         elif len(parts) in (2, 3) and parts[0] == "tasks":
             task = tasks.get(parts[1])
@@ -217,9 +271,8 @@ class Handler(BaseHTTPRequestHandler):
                 require(0 <= after <= task.snapshot()["seq"], "Invalid replay cursor")
                 self._events(task, after)
             elif self.command == "POST" and parts[2:] == ["cancel"]:
-                # Reject simple browser POSTs even when running without a token.
                 require(self.headers.get_content_type() == "application/json", "JSON request required")
-                self._json(202, task.cancel())
+                self._json(202, tasks.cancel(parts[1]))
             else:
                 raise SidecarError("NOT_FOUND", "Route not found")
         else:
@@ -232,7 +285,8 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         except SidecarError as err:
             status = {"NOT_FOUND": 404, "INVALID_TRANSITION": 409,
-                      "NOT_IMPLEMENTED": 501, "UNAUTHORIZED": 401}.get(err.code, 400)
+                      "NOT_IMPLEMENTED": 501, "UNAUTHORIZED": 401,
+                      "QUEUE_FULL": 429, "PATH_FORBIDDEN": 403, "MODEL_IN_USE": 409}.get(err.code, 400)
             self._json(status, err.as_dict())
         except (KeyError, TypeError, ValueError, OverflowError):
             self._json(400, SidecarError("BAD_REQUEST", "Invalid JSON request").as_dict())

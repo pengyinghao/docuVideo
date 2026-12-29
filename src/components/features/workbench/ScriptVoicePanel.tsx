@@ -40,7 +40,8 @@ import {
   estimateSpeechSeconds,
   getDurationMatchStatus,
 } from '@/lib/workbench'
-import type { VoicePresetItem, WorkbenchChapter } from '@/types/app'
+import type { ModelStatusSummary } from '@/lib/tauriBindings'
+import type { ToastNotice, VoicePresetItem, WorkbenchChapter } from '@/types/app'
 
 interface ScriptVoicePanelProps {
   chapters: WorkbenchChapter[]
@@ -49,12 +50,19 @@ interface ScriptVoicePanelProps {
   selectedVoiceId: string
   voicePresets?: VoicePresetItem[]
   auditioningChapterId: string | null
+  isTauri?: boolean
+  modelStatus?: ModelStatusSummary | null
+  onGoSettings?: () => void
   onSelectVoiceId: (voiceId: string) => void
   onSelectChapter: (id: string) => void
   onUpdateChapterScript: (id: string, text: string) => void
   onToggleChapter: (id: string) => void
   onAuditionChapter: (ch: WorkbenchChapter) => void
-  onNotify: (msg: string) => void
+  onNotify: (
+    msg: string,
+    tone?: ToastNotice['tone'],
+    action?: { label: string; onAction: () => void }
+  ) => void
 }
 
 const REGEN_POOL = [
@@ -106,6 +114,9 @@ export function ScriptVoicePanel({
   selectedVoiceId,
   voicePresets = VOICE_PRESETS,
   auditioningChapterId,
+  isTauri = false,
+  modelStatus = null,
+  onGoSettings,
   onSelectVoiceId,
   onSelectChapter,
   onUpdateChapterScript,
@@ -171,7 +182,24 @@ export function ScriptVoicePanel({
     })
   }
 
+  const ensureModelReady = (keywords: string[], actionLabel: string): boolean => {
+    if (!isTauri || !modelStatus || modelStatus.allRequiredReady) return true
+    const missing = modelStatus.missingRequiredNames.filter((name) =>
+      keywords.some((k) => name.toLowerCase().includes(k.toLowerCase()))
+    )
+    if (missing.length > 0) {
+      onNotify(
+        `无法执行「${actionLabel}」：缺少必需模型 ${missing.join('、')}，请先下载模型`,
+        'warning',
+        onGoSettings ? { label: '前往下载', onAction: onGoSettings } : undefined
+      )
+      return false
+    }
+    return true
+  }
+
   const handleRegenSegmentScript = (id: string) => {
+    if (!ensureModelReady(['qwen3 1.7b', 'qwen3-1.7b', 'llm'], '重新生成文案')) return
     const nextText = REGEN_POOL[Math.floor(Math.random() * REGEN_POOL.length)]
     onUpdateChapterScript(id, nextText)
     setPolishDrafts((prev) => {
@@ -183,6 +211,7 @@ export function ScriptVoicePanel({
   }
 
   const handleRegenSegmentVoice = (id: string) => {
+    if (!ensureModelReady(['piper', 'huayan', 'g2pw', 'tts'], '重配本段')) return
     setRegenVoiceStatus((prev) => ({ ...prev, [id]: 'generating' }))
     window.setTimeout(() => {
       setRegenVoiceStatus((prev) => ({ ...prev, [id]: 'done' }))
@@ -191,6 +220,7 @@ export function ScriptVoicePanel({
   }
 
   const handleRegenAllVoices = () => {
+    if (!ensureModelReady(['piper', 'huayan', 'g2pw', 'tts'], '生成本集配音')) return
     const kept = chapters.filter((c) => c.status === 'keep')
     setIsRegenAll(true)
     const generatingMap: Record<string, 'generating'> = {}
@@ -224,7 +254,7 @@ export function ScriptVoicePanel({
         </TabsList>
 
         <TabsContent value="script" className="mt-3 flex flex-1 flex-col gap-2.5">
-          <div className="max-h-[385px] space-y-2.5 overflow-y-auto pr-0.5">
+          <div className="max-h-[210px] space-y-2 overflow-y-auto pr-0.5">
             {chapters.map((ch, idx) => {
               const selected = ch.id === activeChapterId
               const isDeleted = ch.status === 'delete'
@@ -291,7 +321,7 @@ export function ScriptVoicePanel({
                         />
                       ) : (
                         <p className="text-xs leading-relaxed text-[#173342]">
-                          {text ? renderHighlightedText(text) : <span className="text-[#99aeb7]">点击编辑按钮撰写本段解说文案</span>}
+                          {text ? renderHighlightedText(text) : <span className="text-[var(--ink-subtle)]">点击编辑按钮撰写本段解说文案</span>}
                         </p>
                       )}
 

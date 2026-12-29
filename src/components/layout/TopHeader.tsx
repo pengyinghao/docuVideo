@@ -54,8 +54,11 @@ export function TopHeader({
   const budgetPct = Math.min(100, Math.round((budgetUsed / Math.max(budgetLimit, 0.01)) * 100))
 
   return (
-    <header className="flex h-[64px] shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] bg-white/80 px-4 backdrop-blur-md xl:h-[68px] xl:gap-4 xl:px-7">
-      <div className="flex min-w-0 items-center gap-2.5">
+    <header
+      data-tauri-drag-region
+      className="flex h-[64px] shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] bg-white/80 px-4 select-none backdrop-blur-md xl:h-[68px] xl:gap-4 xl:px-7"
+    >
+      <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-2.5">
         <ProjectSwitcher
           projects={projects}
           activeProject={activeProject}
@@ -127,7 +130,7 @@ export function TopHeader({
         )}
       </div>
 
-      <div className="flex shrink-0 items-center gap-3">
+      <div data-tauri-drag-region className="flex shrink-0 items-center gap-3">
         <div className="hidden items-center gap-3 rounded-full border border-[#ddebe4] bg-[#f7fcfa] px-4 py-1.5 lg:flex">
           <Crown className="h-4 w-4 fill-[#e7b84b] text-[#e7b84b]" />
           <div className="flex flex-col">

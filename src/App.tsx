@@ -1,4 +1,5 @@
-import { TooltipProvider } from '@/components/ui'
+import { AlertTriangle, Download, X } from 'lucide-react'
+import { Button, TooltipProvider } from '@/components/ui'
 import { AppShell } from '@/components/layout/AppShell'
 import { useAppStore } from '@/hooks/useAppStore'
 import { CategoriesOverviewPage } from '@/pages/CategoriesOverviewPage'
@@ -7,7 +8,6 @@ import { StyleTrainingPage } from '@/pages/StyleTrainingPage'
 import { TrainingResultPage } from '@/pages/TrainingResultPage'
 import { AssetsCenterPage } from '@/pages/AssetsCenterPage'
 import { WorkbenchPage } from '@/pages/WorkbenchPage'
-import { ScriptVoicePage } from '@/pages/ScriptVoicePage'
 import { ExportGatePage } from '@/pages/ExportGatePage'
 import { TaskCenterPage } from '@/pages/TaskCenterPage'
 import { SettingsPage } from '@/pages/SettingsPage'
@@ -44,6 +44,44 @@ export function App() {
             {store.bootstrapError}（当前已保留回退展示数据，未中断界面渲染）
           </div>
         )}
+        {store.isTauri &&
+          store.modelStatus &&
+          !store.modelStatus.allRequiredReady &&
+          !store.modelBannerDismissed &&
+          store.activePage !== 'settings' && (
+            <div
+              role="alert"
+              className="mx-auto mb-3 flex max-w-[1440px] flex-wrap items-center justify-between gap-3 rounded-xl border border-[#f2d69f] bg-[#fffaf0] px-4 py-2.5 text-xs text-[#7c4d03]"
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-[#c97e0a]" />
+                <span className="font-semibold">
+                  本地模型未就绪（{store.modelStatus.requiredInstalled}/{store.modelStatus.requiredTotal} 已安装）：
+                </span>
+                <span className="truncate">
+                  缺少 {store.modelStatus.missingRequiredNames.join('、')}，无法运行画面分析、文案与配音等 AI 功能
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <Button
+                  size="sm"
+                  className="h-7 px-2.5 text-[11px]"
+                  onClick={() => store.setActivePage('settings')}
+                >
+                  <Download className="h-3 w-3" />
+                  前往下载
+                </Button>
+                <button
+                  type="button"
+                  onClick={() => store.setModelBannerDismissed(true)}
+                  className="cursor-pointer rounded-md p-1 text-[#8f6015] hover:bg-[#f7e7c5]"
+                  aria-label="暂时关闭模型提醒"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
         {store.activePage === 'categories' && (
           <CategoriesOverviewPage
             categories={store.categories}
@@ -77,26 +115,48 @@ export function App() {
 
         {store.activePage === 'style-training' && (
           <StyleTrainingPage
-            videos={store.referenceVideos}
+            projectName={store.activeProject.name}
+            isTauri={store.isTauri}
+            selectedVideoPaths={store.selectedRefVideoPaths}
+            referenceVideos={store.referenceVideos}
+            latestProfile={store.selectedStyleProfile}
+            styleProfiles={store.styleProfiles}
+            isTraining={store.isStyleTraining}
+            trainingProgress={store.styleProgress}
+            trainingError={store.styleError}
+            trainingErrorCode={store.styleErrorCode}
+            onPickReferenceVideos={store.pickReferenceVideos}
+            onRemoveVideoPath={store.removeReferenceVideoPath}
             onToggleVideo={store.toggleReferenceVideo}
-            onStartTraining={() => {
-              store.notify('风格档案 v3 训练完成，置信度 92%')
+            onStartTraining={async (sampleText) => {
+              const ok = await store.runStyleTraining(sampleText)
+              if (ok) store.setActivePage('training-result')
+            }}
+            onViewLatestResult={() => store.setActivePage('training-result')}
+            onSelectHistoryProfile={(prof) => {
+              store.setSelectedStyleProfile(prof)
               store.setActivePage('training-result')
             }}
-            onApplyToProject={() => store.notify('已将风格档案 v3 应用至当前项目')}
-            onRollbackVersion={(version) => store.notify(`已回滚风格档案至 ${version}`)}
+            onGoSettings={() => store.setActivePage('settings')}
+            onApplyToProject={() => {
+              if (store.selectedStyleProfile) {
+                store.notify(`已将风格档案 v${store.selectedStyleProfile.version} 应用至当前项目`)
+              }
+            }}
           />
         )}
 
         {store.activePage === 'training-result' && (
           <TrainingResultPage
+            profile={store.selectedStyleProfile}
+            styleProfiles={store.styleProfiles}
+            onSelectProfile={store.setSelectedStyleProfile}
+            onBackToTraining={() => store.setActivePage('style-training')}
             onApplyToProject={() => {
-              store.notify('已将风格档案 v3 应用到项目，后续创作将自动生效')
+              if (store.selectedStyleProfile) {
+                store.notify(`已将风格档案 v${store.selectedStyleProfile.version} 应用到项目`)
+              }
               store.setActivePage('categories')
-            }}
-            onRollbackV2={() => {
-              store.notify('已回滚至风格档案 v2')
-              store.setActivePage('style-training')
             }}
           />
         )}
@@ -106,6 +166,11 @@ export function App() {
             candidates={store.candidateVideos}
             crawlTasks={store.crawlTasks}
             categories={store.categories}
+            isSearchingCandidates={store.isSearchingCandidates}
+            isParsingUrl={store.isParsingUrl}
+            candidateError={store.candidateError}
+            isDemoMode={!store.isTauri}
+            onRetrySearch={store.retryLastSearch}
             onSearchKeyword={store.searchCandidates}
             onParseUrl={store.parseCandidateUrl}
             onAddCandidateToPool={store.addCandidateToPool}
@@ -135,6 +200,9 @@ export function App() {
             canRedo={store.canRedoEdl}
             undoCount={store.edlUndoCount}
             redoCount={store.edlRedoCount}
+            isTauri={store.isTauri}
+            modelStatus={store.modelStatus}
+            onGoSettings={() => store.setActivePage('settings')}
             onUndo={store.undoEdl}
             onRedo={store.redoEdl}
             onToggleChapter={store.toggleChapter}
@@ -154,35 +222,32 @@ export function App() {
           />
         )}
 
-        {store.activePage === 'script-voice' && (
-          <ScriptVoicePage
-            segments={store.voiceSegments}
-            onUpdateSegmentText={store.updateVoiceSegmentText}
-            onRewriteSegment={store.rewriteVoiceSegment}
-            onChangeTone={store.changeVoiceSegmentTone}
-            onAddSegment={store.addVoiceSegment}
-            onGenerateVoiceover={() => {
-              store.notify('已开始一键生成高质量配音，可在任务中心追踪进度')
-              store.setActivePage('tasks')
-            }}
-          />
-        )}
-
         {store.activePage === 'export' && (
           <ExportGatePage
-            projectName={store.activeCategory.name}
+            projectName={store.activeProject.name}
+            collectionName={store.activeCategory.name}
+            materialRightsStatus={store.activeMaterialRightsStatus}
             chapters={store.chapters}
             scripts={store.workbenchScripts}
             rightsGateEnabled={store.settings.rightsGateEnabled}
             exportResolution={store.settings.exportResolution}
+            exportSpeed={store.settings.exportSpeed ?? 1.0}
+            exportVertical={store.settings.exportVertical ?? false}
+            bgmPath={store.settings.bgmPath ?? ''}
+            bgmVolume={store.settings.bgmVolume ?? 0.15}
+            bgmFadeSec={store.settings.bgmFadeSec ?? 0}
+            bgmApproved={store.settings.bgmApproved ?? false}
             exportsList={store.exportsList}
             isTauri={store.isTauri}
+            onPickFile={store.pickNativeFile}
+            onUpdateExportOptions={(patch) => store.updateSettings(patch, true)}
             onConfirmExport={store.exportPlaceholder}
             onUpdateExportMetadata={store.updateExportMetadata}
             onChangeResolution={(exportResolution) =>
               store.updateSettings({ exportResolution }, true)
             }
             onGoTasks={() => store.setActivePage('tasks')}
+            onGoAssets={() => store.setActivePage('assets')}
             onNotify={store.notify}
           />
         )}
@@ -193,6 +258,9 @@ export function App() {
             budgetUsed={store.activeProject.budgetUsed}
             budgetLimit={store.settings.episodeBudgetLimit}
             cloudApiEnabled={store.settings.cloudApiEnabled}
+            modelStatus={store.isTauri ? store.modelStatus : null}
+            sidecarHealthy={store.sidecarHealth?.healthy ?? null}
+            onGoSettings={() => store.setActivePage('settings')}
             onTogglePauseTask={store.togglePauseTask}
             onCancelTask={store.cancelTask}
             onRetryTask={store.retryTask}
@@ -207,13 +275,28 @@ export function App() {
           <SettingsPage
             settings={store.settings}
             voicePresets={store.voicePresets}
+            models={store.models}
+            modelsDirInfo={store.modelsDirInfo}
+            modelStatus={store.modelStatus}
+            modelProgressMap={store.modelProgressMap}
+            sidecarAvailable={store.sidecarAvailable}
+            modelsMessage={store.modelsMessage}
+            modelsLoading={store.modelsLoading}
+            downloadingAll={store.downloadingAll}
             isTauri={store.isTauri}
             appInfo={store.appInfo}
             sidecarStatus={store.sidecarStatus}
             sidecarHealth={store.sidecarHealth}
             sidecarLogs={store.sidecarLogs}
             onUpdateSettings={store.updateSettings}
-            onToggleLocalModel={store.toggleLocalModel}
+            onRefreshModels={() => void store.refreshModels()}
+            onDownloadModel={(id) => void store.downloadModel(id)}
+            onDownloadAllMissing={() => void store.downloadAllMissingModels()}
+            onCancelModelDownload={(id) => void store.cancelModelDownload(id)}
+            onVerifyModel={(id) => void store.verifyModel(id)}
+            onDeleteModel={(id) => void store.deleteModel(id)}
+            onOpenModelsDir={() => void store.openModelsDir()}
+            onChangeModelsDir={store.changeModelsDir}
             onClearCache={store.clearCache}
             onClearModelCache={store.clearModelCache}
             onStartSidecar={store.startSidecar}

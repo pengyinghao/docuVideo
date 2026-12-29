@@ -6,7 +6,8 @@ import { ScriptVoicePanel } from '@/components/features/workbench/ScriptVoicePan
 import { MultiTrackTimeline } from '@/components/features/workbench/MultiTrackTimeline'
 import { useTimelinePlayer } from '@/hooks/useTimelinePlayer'
 import { getEdlTotals } from '@/lib/edl'
-import type { VoicePresetItem, WorkbenchChapter } from '@/types/app'
+import type { ModelStatusSummary } from '@/lib/tauriBindings'
+import type { ToastNotice, VoicePresetItem, WorkbenchChapter } from '@/types/app'
 
 interface WorkbenchPageProps {
   projectName: string
@@ -19,6 +20,9 @@ interface WorkbenchPageProps {
   canRedo: boolean
   undoCount: number
   redoCount: number
+  isTauri?: boolean
+  modelStatus?: ModelStatusSummary | null
+  onGoSettings?: () => void
   onUndo: () => void
   onRedo: () => void
   onToggleChapter: (id: string) => void
@@ -47,7 +51,11 @@ interface WorkbenchPageProps {
   onUpdateChapterScript: (id: string, text: string) => void
   onChangeDefaultVoice: (voiceId: string) => void
   onGoExport: () => void
-  onNotify: (msg: string) => void
+  onNotify: (
+    msg: string,
+    tone?: ToastNotice['tone'],
+    action?: { label: string; onAction: () => void }
+  ) => void
 }
 
 export function WorkbenchPage({
@@ -61,6 +69,9 @@ export function WorkbenchPage({
   canRedo,
   undoCount,
   redoCount,
+  isTauri = false,
+  modelStatus = null,
+  onGoSettings,
   onUndo,
   onRedo,
   onToggleChapter,
@@ -81,8 +92,9 @@ export function WorkbenchPage({
     chapters.find((c) => c.status === 'keep')?.id ?? chapters[0]?.id ?? ''
   )
   const [narrationVolume, setNarrationVolume] = React.useState(82)
-  const [originalVolume, setOriginalVolume] = React.useState(28)
-  const [originalMuted, setOriginalMuted] = React.useState(false)
+  const [originalVolume, setOriginalVolume] = React.useState(0)
+  // RV-06 / docs/10: original audio MUST be muted by default (enabled only with explicit localSourceAudioApproved).
+  const [originalMuted, setOriginalMuted] = React.useState(true)
   const [showSubtitles, setShowSubtitles] = React.useState(true)
   const [aspectRatio, setAspectRatio] = React.useState('source')
   const trimSnapshotRef = React.useRef<WorkbenchChapter[] | null>(null)
@@ -221,6 +233,9 @@ export function WorkbenchPage({
           selectedVoiceId={defaultVoiceId}
           voicePresets={voicePresets}
           auditioningChapterId={player.auditioningChapterId}
+          isTauri={isTauri}
+          modelStatus={modelStatus}
+          onGoSettings={onGoSettings}
           onSelectVoiceId={onChangeDefaultVoice}
           onSelectChapter={handleSelectChapter}
           onUpdateChapterScript={onUpdateChapterScript}

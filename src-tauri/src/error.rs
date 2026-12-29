@@ -13,11 +13,25 @@ pub enum ErrorCode {
     MigrationError,
     ModelMissing,
     MemoryInsufficient,
+    InferenceUnavailable,
     SidecarNotFound,
     SidecarUnavailable,
     Unauthorized,
     RightsBlocked,
+    VoiceUnverified,
+    QualityBlocked,
     BudgetBlocked,
+    DuplicateAsset,
+    BadRequest,
+    PathForbidden,
+    YtdlpNotFound,
+    InvalidMedia,
+    ProcessFailed,
+    ProcessTimeout,
+    IngestNetwork,
+    IngestRateLimited,
+    IngestUnavailable,
+    IngestFailed,
     NotImplemented,
     IoError,
     InternalError,
@@ -97,12 +111,32 @@ impl AppError {
         Self::new(ErrorCode::RightsBlocked, message)
     }
 
+    pub fn voice_unverified(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::VoiceUnverified, message)
+    }
+
+    pub fn quality_blocked(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::QualityBlocked, message)
+    }
+
+    pub fn inference_unavailable(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InferenceUnavailable, message)
+    }
+
+    pub fn duplicate_asset(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::DuplicateAsset, message)
+    }
+
     pub fn budget_blocked(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::BudgetBlocked, message)
     }
 
     pub fn not_implemented(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::NotImplemented, message)
+    }
+
+    pub fn model_missing(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::ModelMissing, message)
     }
 
     pub fn io(message: impl Into<String>) -> Self {

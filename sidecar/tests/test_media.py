@@ -89,6 +89,7 @@ def test_export_real_video(media, source, segments, rights, tmp_path):
     assert "00:00:01,120 --> 00:00:02,900" in (package / "zh-Hans.srt").read_text()
     meta = json.loads((package / "meta.json").read_text())
     assert (meta["sourceDuration"], meta["outputDuration"], meta["removedSegmentCount"]) == (4, 3, 1)
+    assert len(meta["rightsSnapshotSha256"]) == 64 and result["metadata"] == meta
     assert events and all(e[0] == "render" for e in events)
 
 
@@ -151,3 +152,43 @@ def test_cancel_render_cleans_staging(media, source, segments, tmp_path):
         media.render(source, build_edl(4, segments), dest, progress=progress, cancel_event=cancel)
     assert err.value.code == "CANCELLED"
     assert sorted(item.name for item in tmp_path.iterdir()) == ["source.mp4"]
+
+
+def test_preview_reordered_clips_and_fidelity():
+    clips = [
+        {"segmentId": "early", "order": 9, "srcInSec": 0, "srcOutSec": 4},
+        {"segmentId": "late", "order": 3, "srcInSec": 4, "srcOutSec": 8},
+    ]
+    edl = from_request({"originalDurationSec": 8, "clips": clips})
+    assert [clip["id"] for clip in edl["clips"]] == ["late", "early"]
+    assert [(c["timelineIn"], c["timelineOut"]) for c in edl["clips"]] == [(0, 4), (4, 8)]
+    assert [source_to_output(edl, time) for time in (0, 3, 4, 7, 8)] == [4, 7, 0, 3, None]
+    assert [output_to_source(edl, time) for time in (0, 3, 4, 7, 8)] == [4, 7, 0, 3, None]
+    full = from_request({"originalDurationSec": 8, "clips": clips, "fullFidelity": True})
+    assert source_to_output(full, 5) == output_to_source(full, 5) == 5
+    with pytest.raises(SidecarError, match="overlap"):
+        from_request({"originalDurationSec": 8, "clips": [clips[0], clips[1] | {"srcInSec": 3}]})
+
+
+def test_render_reordered_clips_real_pixels(media, tmp_path):
+    source = tmp_path / "colors.mp4"
+    media.ffmpeg([
+        "-f", "lavfi", "-i", "color=red:s=64x64:r=10:d=4",
+        "-f", "lavfi", "-i", "color=blue:s=64x64:r=10:d=4",
+        "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0", "-c:v", "libx264", str(source),
+    ])
+    edl = from_request({"sourceDuration": 8, "clips": [
+        {"srcIn": 4, "srcOut": 8}, {"srcIn": 0, "srcOut": 4},
+    ]})
+    output = tmp_path / "reordered.mp4"
+    assert media.render(source, edl, output)["duration"] == pytest.approx(8, abs=0.05)
+
+    def center_rgb(time):
+        data = media.ffmpeg(["-ss", str(time), *media.local_input(output), "-frames:v", "1",
+                             "-vf", "scale=1:1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+        return tuple(data)
+
+    r, _, b = center_rgb(1)
+    assert b > 220 and r < 30
+    r, _, b = center_rgb(5)
+    assert r > 220 and b < 30

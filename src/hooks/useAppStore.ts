@@ -12,6 +12,7 @@ import {
   INITIAL_USER_PROFILE,
   INITIAL_VOICEOVER_SEGMENTS,
   INITIAL_WORKBENCH_SCRIPTS,
+  DEMO_LOCAL_MODELS,
   VOICE_PRESETS,
 } from '@/data/mockData'
 import { formatHashRoute, parseHashRoute } from '@/lib/hashRoute'
@@ -28,14 +29,21 @@ import { isTauriRuntime, tauriApi } from '@/lib/tauriBridge'
 import type {
   AppInfo,
   DeviceInfo,
+  ExportOptionsInput,
   ExportRecord,
   Material,
+  ModelProgressEvent,
+  ModelsDirInfo,
+  ModelsListResponse,
+  ModelStatusSummary,
   PublishMetadataInput,
   RustAppSettings,
   ScriptLine,
   SidecarHealth,
   SidecarLogEvent,
   SidecarStatusInfo,
+  StyleProfile,
+  StyleProgressEvent,
   TaskRecord,
   UpdateEpisodeInput,
   UpdateExportMetadataInput,
@@ -43,17 +51,22 @@ import type {
 } from '@/lib/tauriBindings'
 import {
   formatAppError,
+  isAppError,
+  isModelMissingError,
   mapCategoryFromRust,
   mapChaptersToSnapshotInputs,
   mapEpisodeFromRust,
   mapMaterialFromRust,
+  mapModelItemFromRust,
   mapProjectFromRust,
   mapScriptFromRust,
   mapSegmentsFromRust,
   mapSettingsFromRust,
   mapSettingsToRust,
+  mapStyleProfileToRadar,
   mapTaskFromRust,
   mapVoicePresetFromRust,
+  mapYoutubeCandidateToItem,
   parseClockDurationSec,
 } from '@/lib/tauriMappers'
 import type {
@@ -63,6 +76,7 @@ import type {
   CategoryItem,
   CrawlTaskItem,
   EpisodeItem,
+  LocalModelItem,
   PageId,
   ProjectAccount,
   ReferenceVideo,
@@ -103,6 +117,20 @@ export function useAppStore() {
   const [sidecarHealth, setSidecarHealth] = React.useState<SidecarHealth | null>(null)
   const [sidecarLogs, setSidecarLogs] = React.useState<SidecarLogEvent[]>([])
 
+  // Real model lifecycle state (browser mode uses DEMO_LOCAL_MODELS fallback)
+  const [models, setModels] = React.useState<LocalModelItem[]>(DEMO_LOCAL_MODELS)
+  const [modelsDirInfo, setModelsDirInfo] = React.useState<ModelsDirInfo | null>(null)
+  const [modelStatus, setModelStatus] = React.useState<ModelStatusSummary | null>(null)
+  const [modelProgressMap, setModelProgressMap] = React.useState<Record<string, ModelProgressEvent>>({})
+  const [sidecarAvailable, setSidecarAvailable] = React.useState<boolean>(!isTauri)
+  const [modelsMessage, setModelsMessage] = React.useState<string | null>(null)
+  const [modelsLoading, setModelsLoading] = React.useState<boolean>(false)
+  const [downloadingAll, setDownloadingAll] = React.useState<boolean>(false)
+  const [modelBannerDismissed, setModelBannerDismissed] = React.useState<boolean>(false)
+  const demoDownloadTimersRef = React.useRef<Map<string, number>>(new Map())
+  const modelsRef = React.useRef<LocalModelItem[]>(models)
+  modelsRef.current = models
+
   const [activePage, setActivePageState] = React.useState<PageId>(initialRoute.page)
   const [projects, setProjects] = React.useState<ProjectAccount[]>(INITIAL_PROJECTS)
   const [activeProjectId, setActiveProjectId] = React.useState<string>(
@@ -118,8 +146,22 @@ export function useAppStore() {
   )
   const [referenceVideos, setReferenceVideos] =
     React.useState<ReferenceVideo[]>(INITIAL_REFERENCE_VIDEOS)
-  const [candidateVideos, setCandidateVideos] =
-    React.useState<CandidateVideoItem[]>(INITIAL_CANDIDATE_VIDEOS)
+  const [candidateVideos, setCandidateVideos] = React.useState<CandidateVideoItem[]>(
+    isTauri ? [] : INITIAL_CANDIDATE_VIDEOS.map((c) => ({ ...c, isDemo: true }))
+  )
+  const [isSearchingCandidates, setIsSearchingCandidates] = React.useState(false)
+  const [isParsingUrl, setIsParsingUrl] = React.useState(false)
+  const [candidateError, setCandidateError] = React.useState<string | null>(null)
+  const lastSearchQueryRef = React.useRef<string>('')
+
+  // NEW-03 Style Training state
+  const [selectedRefVideoPaths, setSelectedRefVideoPaths] = React.useState<string[]>([])
+  const [styleProfiles, setStyleProfiles] = React.useState<StyleProfile[]>([])
+  const [selectedStyleProfile, setSelectedStyleProfile] = React.useState<StyleProfile | null>(null)
+  const [isStyleTraining, setIsStyleTraining] = React.useState(false)
+  const [styleProgress, setStyleProgress] = React.useState<StyleProgressEvent | null>(null)
+  const [styleError, setStyleError] = React.useState<string | null>(null)
+  const [styleErrorCode, setStyleErrorCode] = React.useState<string | null>(null)
   const [crawlTasks, setCrawlTasks] = React.useState<CrawlTaskItem[]>(INITIAL_CRAWL_TASKS)
   const [chapters, setChapters] = React.useState<WorkbenchChapter[]>(() =>
     recomputeEdl(INITIAL_CHAPTERS)
@@ -155,14 +197,75 @@ export function useAppStore() {
   voicePresetsRef.current = voicePresets
 
   const toastTimerRef = React.useRef<number | null>(null)
-  const notify = React.useCallback((message: string, tone: ToastNotice['tone'] = 'success') => {
-    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current)
-    setToast({ id: Date.now(), message, tone })
-    toastTimerRef.current = window.setTimeout(
-      () => setToast(null),
-      tone === 'error' ? 4500 : 2800
-    )
+  const notify = React.useCallback(
+    (
+      message: string,
+      tone: ToastNotice['tone'] = 'success',
+      action?: { label: string; onAction: () => void }
+    ) => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current)
+      setToast({
+        id: Date.now(),
+        message,
+        tone,
+        actionLabel: action?.label,
+        onAction: action?.onAction,
+      })
+      toastTimerRef.current = window.setTimeout(
+        () => setToast(null),
+        action ? 6500 : tone === 'error' ? 4500 : 2800
+      )
+    },
+    []
+  )
+
+  const notifyError = React.useCallback(
+    (err: unknown, context?: string) => {
+      const msg = formatAppError(err, context)
+      if (isModelMissingError(err)) {
+        notify(msg, 'error', {
+          label: '前往下载',
+          onAction: () => setActivePageState('settings'),
+        })
+        return
+      }
+      notify(msg, 'error')
+    },
+    [notify]
+  )
+
+  const applyModelsResponse = React.useCallback((list: ModelsListResponse) => {
+    const mapped = list.models.map(mapModelItemFromRust)
+    modelsRef.current = mapped
+    setModels(mapped)
+    setSidecarAvailable(Boolean(list.sidecarAvailable))
+    setModelsMessage(list.message ?? null)
+    const installedGb =
+      Math.round((list.totalInstalledBytes / 1_000_000_000) * 10) / 10
+    setSettings((prev) => ({
+      ...prev,
+      modelsRoot: list.modelsRoot || prev.modelsRoot,
+      localModels: mapped,
+      modelCacheGb: installedGb,
+    }))
   }, [])
+
+  const refreshModels = React.useCallback(async () => {
+    if (!isTauri) return
+    setModelsLoading(true)
+    try {
+      const [dirRes, listRes, statusRes] = await Promise.allSettled([
+        tauriApi.getModelsDir(),
+        tauriApi.listModels(),
+        tauriApi.getModelStatus(),
+      ])
+      if (dirRes.status === 'fulfilled') setModelsDirInfo(dirRes.value)
+      if (listRes.status === 'fulfilled') applyModelsResponse(listRes.value)
+      if (statusRes.status === 'fulfilled') setModelStatus(statusRes.value)
+    } finally {
+      setModelsLoading(false)
+    }
+  }, [applyModelsResponse, isTauri])
 
   const applyWorkbenchFromRust = React.useCallback(
     (summary: WorkbenchSummary, scripts?: ScriptLine[]) => {
@@ -263,12 +366,13 @@ export function useAppStore() {
       setIsProjectLoading(true)
       setProjectError(null)
       const errors: string[] = []
-      const [catsRes, epsRes, matsRes, tasksRes, exportsRes] = await Promise.allSettled([
+      const [catsRes, epsRes, matsRes, tasksRes, exportsRes, stylesRes] = await Promise.allSettled([
         tauriApi.listCategories(projectId),
         tauriApi.listEpisodes(undefined, projectId),
         tauriApi.listMaterials(projectId),
         tauriApi.listTasks(projectId),
         tauriApi.listExports(projectId),
+        tauriApi.listStyleProfiles(projectId),
       ])
 
       if (catsRes.status === 'fulfilled') {
@@ -325,6 +429,11 @@ export function useAppStore() {
         } else {
           setActiveMaterialId(null)
           activeMaterialIdRef.current = null
+          chaptersRef.current = []
+          setChapters([])
+          setWorkbenchScripts([])
+          setEdlPast([])
+          setEdlFuture([])
         }
       } else {
         const msg = formatAppError(matsRes.reason, '加载素材池失败')
@@ -349,6 +458,14 @@ export function useAppStore() {
         const msg = formatAppError(exportsRes.reason, '加载导出记录失败')
         errors.push(msg)
         notify(msg, 'error')
+      }
+
+      if (stylesRes.status === 'fulfilled') {
+        setStyleProfiles(stylesRes.value)
+        setSelectedStyleProfile(stylesRes.value[0] ?? null)
+      } else {
+        setStyleProfiles([])
+        setSelectedStyleProfile(null)
       }
 
       if (errors.length > 0) {
@@ -377,6 +494,9 @@ export function useAppStore() {
           voicesRes,
           settingsRes,
           sidecarRes,
+          modelsDirRes,
+          modelsListRes,
+          modelStatusRes,
         ] = await Promise.allSettled([
           tauriApi.getAppInfo(),
           tauriApi.detectDevice(),
@@ -384,12 +504,25 @@ export function useAppStore() {
           tauriApi.listVoicePresets(),
           tauriApi.getSettings(),
           tauriApi.getSidecarStatus(),
+          tauriApi.getModelsDir(),
+          tauriApi.listModels(),
+          tauriApi.getModelStatus(),
         ])
 
         if (cancelled) return
 
         if (infoRes.status === 'fulfilled') {
           setAppInfo(infoRes.value)
+        }
+
+        if (modelsDirRes.status === 'fulfilled') {
+          setModelsDirInfo(modelsDirRes.value)
+        }
+        if (modelsListRes.status === 'fulfilled') {
+          applyModelsResponse(modelsListRes.value)
+        }
+        if (modelStatusRes.status === 'fulfilled') {
+          setModelStatus(modelStatusRes.value)
         }
 
         let deviceLabel: string | undefined
@@ -494,6 +627,52 @@ export function useAppStore() {
       } catch {
         // Non-fatal in environments without sidecar emitter
       }
+
+      try {
+        const unlistenModel = await tauriApi.onModelProgress((evt) => {
+          setModelProgressMap((prev) => ({ ...prev, [evt.modelId]: evt }))
+          setModels((prev) =>
+            prev.map((m) =>
+              m.id === evt.modelId
+                ? {
+                    ...m,
+                    status: evt.status as LocalModelItem['status'],
+                    progress: evt.progress,
+                    stage: evt.message,
+                    errorMessage: evt.error ?? undefined,
+                    taskId: evt.taskId,
+                  }
+                : m
+            )
+          )
+          if (
+            evt.status === 'installed' ||
+            evt.status === 'missing' ||
+            evt.status === 'invalid' ||
+            evt.status === 'failed' ||
+            evt.status === 'cancelled'
+          ) {
+            if (evt.status === 'installed') {
+              notify(evt.message || '模型已安装并校验通过')
+            } else if (evt.status === 'failed' || evt.status === 'invalid') {
+              notify(evt.error || evt.message || '模型操作失败', 'error')
+            }
+            void refreshModels()
+          }
+        })
+        unlisteners.push(unlistenModel)
+      } catch {
+        // Non-fatal if emitter unavailable
+      }
+
+      try {
+        const unlistenStyle = await tauriApi.onStyleProgress((evt) => {
+          setStyleProgress(evt)
+        })
+        unlisteners.push(unlistenStyle)
+      } catch {
+        // Non-fatal if emitter unavailable
+      }
     }
 
     void bootstrap()
@@ -504,8 +683,10 @@ export function useAppStore() {
       for (const un of unlisteners) un()
       for (const timer of scriptTimersRef.current.values()) window.clearTimeout(timer)
       scriptTimersRef.current.clear()
+      for (const timer of demoDownloadTimersRef.current.values()) window.clearInterval(timer)
+      demoDownloadTimersRef.current.clear()
     }
-  }, [isTauri, loadProjectScopedData, notify])
+  }, [applyModelsResponse, isTauri, loadProjectScopedData, notify, refreshModels])
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? INITIAL_PROJECTS[0]
   const activeCategory = categories.find((c) => c.id === activeCategoryId) ?? categories[0] ?? INITIAL_CATEGORIES[0]
@@ -897,47 +1078,257 @@ export function useAppStore() {
     setReferenceVideos((prev) => prev.map((v) => (v.id === id ? { ...v, included } : v)))
   }
 
-  const searchCandidates = (keyword: string) => {
-    const trimmed = keyword.trim()
-    if (!trimmed) return
-    const created: CandidateVideoItem = {
-      id: `cand-kw-${Date.now()}`,
-      title: `${trimmed}：全流程高清实拍素材（无字幕纯画面）`,
-      channel: 'Global Field Docs',
-      duration: '19:30',
-      viewsLabel: '26.4万 播放',
-      resolution: '1080p',
-      rightsStatus: 'unknown',
-      dedupHint: '去重检测通过，可放心加入素材池',
-      summary: `根据关键词「${trimmed}」检索到的长视频候选，仅下载视频画面流供本地 VLM 识别与原创解说。`,
-      sourceUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(trimmed)}`,
-      thumbnail: '/images/yt-truck.webp',
-      addedToPool: false,
+  const addReferenceVideo = (sample: { title: string; duration: string }) => {
+    const score = 88
+    const created: ReferenceVideo = {
+      id: `ref-${Date.now()}`,
+      title: sample.title,
+      duration: sample.duration,
+      score,
+      tier: 'high',
+      tierLabel: `${score}分 · 待分析纳入`,
+      included: true,
+      thumbnail: '/images/train-banner.webp',
+      reason: '用户本地上传参考样本，待本地模型完成镜头节奏与构图评分。',
     }
-    setCandidateVideos((prev) => [created, ...prev])
-    notify(`已检索关键词「${trimmed}」，新增 1 条候选长视频（本地模拟搜索）`)
+    setReferenceVideos((prev) => [created, ...prev])
+    notify(`已添加本地参考样本「${sample.title}」（预览已入列）`)
   }
 
-  const parseCandidateUrl = (url: string) => {
-    const trimmed = url.trim()
-    if (!trimmed) return
-    const created: CandidateVideoItem = {
-      id: `cand-url-${Date.now()}`,
-      title: 'YouTube 链接解析素材：纯画面长视频原片',
-      channel: 'YouTube 直链解析',
-      duration: '21:08',
-      viewsLabel: '14.2万 播放',
-      resolution: '1080p',
-      rightsStatus: 'unknown',
-      dedupHint: '已识别为新链接，仅拉取视频画面（不抓取源字幕/文案）',
-      summary: `来源链接：${trimmed}`,
-      sourceUrl: trimmed,
-      thumbnail: '/images/train-banner.webp',
-      addedToPool: false,
+  const pickNativeFile = React.useCallback(
+    async (kind: 'video' | 'audio' | 'image'): Promise<string | null> => {
+      if (!isTauri) {
+        notify('浏览器预览模式不支持系统原生文件选择器，请在桌面端使用', 'info')
+        return null
+      }
+      try {
+        return await tauriApi.pickFile(kind)
+      } catch (err) {
+        notifyError(err, '打开文件选择器失败')
+        return null
+      }
+    },
+    [isTauri, notify, notifyError]
+  )
+
+  const pickReferenceVideos = React.useCallback(async () => {
+    if (!isTauri) {
+      notify('浏览器预览模式使用演示样本，桌面端将弹出原生视频选择对话框', 'info')
+      return
     }
-    setCandidateVideos((prev) => [created, ...prev])
-    notify('链接解析成功，已加入候选区（可选择加入素材池）')
-  }
+    try {
+      const paths = await tauriApi.pickFiles('video', true)
+      if (!paths.length) return
+      setSelectedRefVideoPaths((prev) => {
+        const merged = Array.from(new Set([...prev, ...paths]))
+        return merged.slice(0, 10)
+      })
+      setStyleError(null)
+      setStyleErrorCode(null)
+    } catch (err) {
+      notifyError(err, '选择参考视频失败')
+    }
+  }, [isTauri, notify, notifyError])
+
+  const removeReferenceVideoPath = React.useCallback((path: string) => {
+    setSelectedRefVideoPaths((prev) => prev.filter((p) => p !== path))
+  }, [])
+
+  const runStyleTraining = React.useCallback(
+    async (sampleText: string): Promise<boolean> => {
+      setStyleError(null)
+      setStyleErrorCode(null)
+      setStyleProgress(null)
+
+      if (!isTauri) {
+        setIsStyleTraining(true)
+        await new Promise((r) => window.setTimeout(r, 450))
+        const demoProfile: StyleProfile = {
+          id: `style-demo-${Date.now()}`,
+          projectId: activeProjectIdRef.current,
+          version: (styleProfiles[0]?.version ?? 0) + 1,
+          scores: { pacing: 74, shotPacing: 68, speechPacing: 80, audioStyle: 72 },
+          features: {
+            durationSec: 120,
+            cutCount: 24,
+            shotCount: 25,
+            avgShotDurationSec: 4.8,
+            activeAudioRatio: 0.72,
+            silenceRatio: 0.28,
+            speechCharsPerSec: 6.4,
+            speechCoverageRatio: 0.85,
+            sampleTextStats: sampleText.trim()
+              ? {
+                  charCount: sampleText.trim().length,
+                  sentenceCount: 3,
+                  avgSentenceChars: Math.round(sampleText.trim().length / 3),
+                }
+              : null,
+            videos: [],
+          },
+          confidence: 0.71,
+          engine: 'ffmpeg-heuristic+faster-whisper',
+          notes: ['浏览器预览演示结果；桌面端将真实调用 sidecar pipeline.style 并写入 SQLite。'],
+          fallbackCodes: [],
+          sourceVideos: referenceVideos.filter((v) => v.included).map((v) => v.title),
+          createdAt: new Date().toISOString(),
+        }
+        void mapStyleProfileToRadar(demoProfile)
+        setStyleProfiles((prev) => [demoProfile, ...prev])
+        setSelectedStyleProfile(demoProfile)
+        setIsStyleTraining(false)
+        notify(`演示模式：已生成风格档案 v${demoProfile.version}`)
+        return true
+      }
+
+      if (selectedRefVideoPaths.length === 0) {
+        setStyleError('请先选择至少 1 条本地参考视频')
+        return false
+      }
+
+      setIsStyleTraining(true)
+      try {
+        const saved = await tauriApi.runStyleTraining({
+          projectId: activeProjectIdRef.current,
+          videoPaths: selectedRefVideoPaths,
+          sampleText: sampleText.trim() || undefined,
+          useModel: true,
+          allowFallback: true,
+        })
+        const all = await tauriApi.listStyleProfiles(activeProjectIdRef.current)
+        setStyleProfiles(all.length > 0 ? all : [saved])
+        setSelectedStyleProfile(saved)
+        notify(`风格分析完成，已保存档案 v${saved.version}`)
+        return true
+      } catch (err) {
+        const code = isAppError(err) ? err.code : null
+        const msg = formatAppError(err, '风格训练分析失败')
+        setStyleError(msg)
+        setStyleErrorCode(code)
+        notifyError(err, '风格训练分析失败')
+        return false
+      } finally {
+        setIsStyleTraining(false)
+      }
+    },
+    [isTauri, notify, notifyError, referenceVideos, selectedRefVideoPaths, styleProfiles]
+  )
+
+  const searchCandidates = React.useCallback(
+    async (keyword: string) => {
+      const trimmed = keyword.trim()
+      if (!trimmed) return
+      lastSearchQueryRef.current = trimmed
+      setCandidateError(null)
+
+      if (!isTauri) {
+        const created: CandidateVideoItem = {
+          id: `cand-kw-${Date.now()}`,
+          title: `${trimmed}：全流程高清实拍素材（无字幕纯画面）`,
+          channel: 'Global Field Docs',
+          duration: '19:30',
+          viewsLabel: '26.4万 播放',
+          resolution: '1080p',
+          rightsStatus: 'unknown',
+          dedupHint: '去重检测通过（演示数据）',
+          summary: `根据关键词「${trimmed}」检索到的演示候选。`,
+          sourceUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(trimmed)}`,
+          thumbnail: '/images/yt-truck.webp',
+          addedToPool: false,
+          isDemo: true,
+        }
+        setCandidateVideos((prev) => [created, ...prev])
+        notify(`演示模式：已新增 1 条关键词「${trimmed}」候选`, 'info')
+        return
+      }
+
+      setIsSearchingCandidates(true)
+      try {
+        const existingUrls = new Set(
+          Array.from(rustMaterialsRef.current.values())
+            .map((m) => m.sourceUrl)
+            .filter(Boolean)
+        )
+        const results = await tauriApi.searchYoutubeCandidates(
+          trimmed,
+          10,
+          activeProjectIdRef.current
+        )
+        const mapped = results.map((c) => mapYoutubeCandidateToItem(c, existingUrls))
+        setCandidateVideos(mapped)
+        if (mapped.length === 0) {
+          notify(`关键词「${trimmed}」未找到匹配的 YouTube 视频`, 'info')
+        } else {
+          notify(`已检索关键词「${trimmed}」，返回 ${mapped.length} 条候选`)
+        }
+      } catch (err) {
+        const msg = formatAppError(err, 'YouTube 关键词搜索失败')
+        setCandidateError(msg)
+        notifyError(err, 'YouTube 关键词搜索失败')
+      } finally {
+        setIsSearchingCandidates(false)
+      }
+    },
+    [isTauri, notify, notifyError]
+  )
+
+  const retryLastSearch = React.useCallback(() => {
+    if (lastSearchQueryRef.current) {
+      void searchCandidates(lastSearchQueryRef.current)
+    }
+  }, [searchCandidates])
+
+  const parseCandidateUrl = React.useCallback(
+    async (url: string) => {
+      const trimmed = url.trim()
+      if (!trimmed) return
+      setCandidateError(null)
+
+      if (!isTauri) {
+        const created: CandidateVideoItem = {
+          id: `cand-url-${Date.now()}`,
+          title: 'YouTube 链接解析素材：纯画面长视频原片',
+          channel: 'YouTube 直链解析',
+          duration: '21:08',
+          viewsLabel: '14.2万 播放',
+          resolution: '1080p',
+          rightsStatus: 'unknown',
+          dedupHint: '演示数据 · 仅拉取视频画面',
+          summary: `来源链接：${trimmed}`,
+          sourceUrl: trimmed,
+          thumbnail: '/images/train-banner.webp',
+          addedToPool: false,
+          isDemo: true,
+        }
+        setCandidateVideos((prev) => [created, ...prev])
+        notify('演示模式：链接解析成功', 'info')
+        return
+      }
+
+      setIsParsingUrl(true)
+      try {
+        const existingUrls = new Set(
+          Array.from(rustMaterialsRef.current.values())
+            .map((m) => m.sourceUrl)
+            .filter(Boolean)
+        )
+        const cand = await tauriApi.parseYoutubeUrl(trimmed)
+        const mapped = mapYoutubeCandidateToItem(cand, existingUrls)
+        setCandidateVideos((prev) => [
+          mapped,
+          ...prev.filter((item) => item.sourceUrl !== mapped.sourceUrl),
+        ])
+        notify(`已解析「${mapped.title}」，可加入素材池`)
+      } catch (err) {
+        const msg = formatAppError(err, 'YouTube 链接解析失败')
+        setCandidateError(msg)
+        notifyError(err, 'YouTube 链接解析失败')
+      } finally {
+        setIsParsingUrl(false)
+      }
+    },
+    [isTauri, notify, notifyError]
+  )
 
   const addCandidateToPool = (candidateId: string, collection?: string) => {
     const target = candidateVideos.find((c) => c.id === candidateId)
@@ -997,47 +1388,6 @@ export function useAppStore() {
       .catch((err) => notify(formatAppError(err, '加入素材池失败'), 'error'))
   }
 
-  const startCrawl = (title: string) => {
-    const id = `crawl-${Date.now()}`
-    const created: CrawlTaskItem = {
-      id,
-      title,
-      subtitle: '仅抓取视频画面流中（不获取源站字幕/文案）',
-      status: 'crawling',
-      progress: 24,
-      stepIndex: 1,
-      duration: '20:00',
-      collection: activeCategory.name,
-      videoOnly: true,
-      thumbnail: '/images/yt-truck.webp',
-    }
-    setCrawlTasks((prev) => [created, ...prev])
-    notify(`已创建画面抓取任务：${title}`)
-    window.setTimeout(() => {
-      setCrawlTasks((prev) =>
-        prev.map((t) =>
-          t.id === id ? { ...t, progress: 68, subtitle: '正在获取 1080p 纯视频画面流...' } : t
-        )
-      )
-    }, 900)
-    window.setTimeout(() => {
-      setCrawlTasks((prev) =>
-        prev.map((t) =>
-          t.id === id
-            ? {
-                ...t,
-                status: 'ready',
-                progress: 100,
-                stepIndex: 3,
-                subtitle: '画面抓取完成，可创建解说工作台',
-              }
-            : t
-        )
-      )
-      notify(`「${title}」画面抓取完成，可创建解说工作台`)
-    }, 2000)
-  }
-
   const startPoolCrawl = (id: string) => {
     if (!isTauri) {
       setCrawlTasks((prev) =>
@@ -1076,19 +1426,21 @@ export function useAppStore() {
 
     const current = rustMaterialsRef.current.get(id)
     const run = async () => {
+      const task = await tauriApi.triggerMaterialCrawl(id)
+      rustTasksRef.current.set(task.id, task)
+      setBatchTasks((prev) => [mapTaskFromRust(task), ...prev])
       if (current?.status === 'candidate') {
-        await tauriApi.updateMaterialStatus({ materialId: id, status: 'queued', progress: 0 })
+        const updated = await tauriApi.updateMaterialStatus({
+          materialId: id,
+          status: 'queued',
+          progress: 0,
+        })
+        rustMaterialsRef.current.set(updated.id, updated)
+        setCrawlTasks((prev) =>
+          prev.map((t) => (t.id === id ? mapMaterialFromRust(updated) : t))
+        )
       }
-      const updated = await tauriApi.updateMaterialStatus({
-        materialId: id,
-        status: 'crawling',
-        progress: 25,
-      })
-      rustMaterialsRef.current.set(updated.id, updated)
-      setCrawlTasks((prev) =>
-        prev.map((t) => (t.id === id ? mapMaterialFromRust(updated) : t))
-      )
-      notify('已更新为抓取中状态（实际下载待 Python sidecar 执行）', 'info')
+      notify('已提交抓取任务至单槽调度队列（由 Python sidecar 执行）', 'info')
     }
     void run().catch((err) => notify(formatAppError(err, '启动抓取失败'), 'error'))
   }
@@ -1302,13 +1654,25 @@ export function useAppStore() {
 
   const commitChaptersLocal = React.useCallback((next: WorkbenchChapter[]) => {
     const prev = chaptersRef.current
+    const prevPast = edlPast
+    const prevFuture = edlFuture
     const computed = recomputeEdl(next)
     setEdlPast((p) => [...p.slice(-29), prev])
     setEdlFuture([])
     chaptersRef.current = computed
     setChapters(computed)
-    return prev
-  }, [])
+    return { prev, prevPast, prevFuture }
+  }, [edlPast, edlFuture])
+
+  const rollbackChapters = React.useCallback(
+    (snap: { prev: WorkbenchChapter[]; prevPast: WorkbenchChapter[][]; prevFuture: WorkbenchChapter[][] }) => {
+      chaptersRef.current = snap.prev
+      setChapters(snap.prev)
+      setEdlPast(snap.prevPast)
+      setEdlFuture(snap.prevFuture)
+    },
+    []
+  )
 
   const undoEdl = React.useCallback(() => {
     if (edlPast.length === 0) return
@@ -1407,8 +1771,7 @@ export function useAppStore() {
         )
       })
       .catch((err) => {
-        chaptersRef.current = prevSnapshot
-        setChapters(prevSnapshot)
+        rollbackChapters(prevSnapshot)
         notify(formatAppError(err, '更新片段状态失败'), 'error')
       })
   }
@@ -1431,8 +1794,7 @@ export function useAppStore() {
         notify('已全部采纳 AI 删减建议（已落库）')
       })
       .catch((err) => {
-        chaptersRef.current = prevSnapshot
-        setChapters(prevSnapshot)
+        rollbackChapters(prevSnapshot)
         notify(formatAppError(err, '批量采纳建议失败'), 'error')
       })
   }
@@ -1453,8 +1815,7 @@ export function useAppStore() {
         notify('已恢复全部段落为保留状态（已落库）')
       })
       .catch((err) => {
-        chaptersRef.current = prevSnapshot
-        setChapters(prevSnapshot)
+        rollbackChapters(prevSnapshot)
         notify(formatAppError(err, '全部恢复失败'), 'error')
       })
   }
@@ -1492,8 +1853,7 @@ export function useAppStore() {
         applyWorkbenchFromRust(res.summary)
       })
       .catch((err) => {
-        chaptersRef.current = prevSnapshot
-        setChapters(prevSnapshot)
+        rollbackChapters(prevSnapshot)
         notify(formatAppError(err, '分割片段失败'), 'error')
       })
 
@@ -1566,8 +1926,7 @@ export function useAppStore() {
         notify('已重排片段顺序并同步 SQLite')
       })
       .catch((err) => {
-        chaptersRef.current = prevSnapshot
-        setChapters(prevSnapshot)
+        rollbackChapters(prevSnapshot)
         notify(formatAppError(err, '重排片段失败'), 'error')
       })
   }
@@ -1590,8 +1949,7 @@ export function useAppStore() {
         notify(direction < 0 ? '已将片段前移一位（已落库）' : '已将片段后移一位（已落库）')
       })
       .catch((err) => {
-        chaptersRef.current = prevSnapshot
-        setChapters(prevSnapshot)
+        rollbackChapters(prevSnapshot)
         notify(formatAppError(err, '调整片段顺序失败'), 'error')
       })
   }
@@ -1633,38 +1991,6 @@ export function useAppStore() {
         .catch((err) => notify(formatAppError(err, '保存文案失败'), 'error'))
     }, 350)
     scriptTimersRef.current.set(id, timer)
-  }
-
-  const addChapter = () => {
-    const res = splitChapterAtPlayhead(4)
-    if (!res.ok) notify(res.message, 'warning')
-  }
-
-  const updateWorkbenchScript = (id: string, text: string) => {
-    setWorkbenchScripts((prev) => prev.map((line) => (line.id === id ? { ...line, text } : line)))
-    if (!isTauri) return
-    const existingTimer = scriptTimersRef.current.get(`script:${id}`)
-    if (existingTimer) window.clearTimeout(existingTimer)
-    const timer = window.setTimeout(() => {
-      scriptTimersRef.current.delete(`script:${id}`)
-      tauriApi
-        .updateScript(id, text)
-        .then((saved) => {
-          setWorkbenchScripts((prev) =>
-            prev.map((l) => (l.id === saved.id ? mapScriptFromRust(saved) : l))
-          )
-        })
-        .catch((err) => notify(formatAppError(err, '保存文案失败'), 'error'))
-    }, 350)
-    scriptTimersRef.current.set(`script:${id}`, timer)
-  }
-
-  const deleteWorkbenchScript = (id: string) => {
-    if (workbenchScripts.length <= 1) return
-    setWorkbenchScripts((prev) =>
-      prev.filter((line) => line.id !== id).map((line, i) => ({ ...line, index: i + 1 }))
-    )
-    notify('已删除解说分段')
   }
 
   const updateVoiceSegmentText = (id: string, text: string) => {
@@ -1787,7 +2113,8 @@ export function useAppStore() {
   }
 
   const updateSettings = (patch: Partial<AppSettings>, silent = false) => {
-    const nextUi: AppSettings = { ...settingsRef.current, ...patch }
+    const prevUi = settingsRef.current
+    const nextUi: AppSettings = { ...prevUi, ...patch }
     settingsRef.current = nextUi
     setSettings(nextUi)
 
@@ -1803,19 +2130,249 @@ export function useAppStore() {
         rustSettingsRef.current = saved
         if (!silent) notify('系统设置已写入 SQLite')
       })
-      .catch((err) => notify(formatAppError(err, '保存设置失败'), 'error'))
+      .catch((err) => {
+        // Full optimistic rollback on failure (RV-06).
+        settingsRef.current = prevUi
+        setSettings(prevUi)
+        notify(formatAppError(err, '保存设置失败，已回滚'), 'error')
+      })
   }
 
-  const toggleLocalModel = (modelId: string) => {
-    const nextModels = settingsRef.current.localModels.map((m) => {
-      if (m.id !== modelId) return m
-      return { ...m, status: (m.status === 'ready' ? 'missing' : 'ready') as typeof m.status }
-    })
-    const modelCacheGb = Math.round(
-      nextModels.filter((m) => m.status === 'ready').reduce((a, m) => a + m.sizeGb, 0) * 10
-    ) / 10
-    updateSettings({ localModels: nextModels, modelCacheGb })
-  }
+  const startDemoDownload = React.useCallback(
+    (modelId: string) => {
+      if (demoDownloadTimersRef.current.has(modelId)) return
+      let pct = 5
+      setModels((prev) =>
+        prev.map((m) =>
+          m.id === modelId
+            ? { ...m, status: 'downloading', progress: pct, stage: '演示模式模拟下载中…', errorMessage: undefined }
+            : m
+        )
+      )
+      setModelProgressMap((prev) => ({
+        ...prev,
+        [modelId]: {
+          modelId,
+          taskId: `demo-${modelId}`,
+          stage: 'downloading',
+          progress: pct,
+          status: 'downloading',
+          message: '演示模式模拟下载中…',
+        },
+      }))
+      const timer = window.setInterval(() => {
+        pct = Math.min(100, pct + 20)
+        if (pct >= 100) {
+          window.clearInterval(timer)
+          demoDownloadTimersRef.current.delete(modelId)
+          setModels((prev) => {
+            const next = prev.map((m) =>
+              m.id === modelId
+                ? {
+                    ...m,
+                    status: 'installed' as const,
+                    progress: 100,
+                    installedBytes: m.totalBytes ?? Math.round(m.sizeGb * 1_000_000_000),
+                    stage: '演示安装完成',
+                    errorMessage: undefined,
+                  }
+                : m
+            )
+            const gb = Math.round(
+              next
+                .filter((m) => m.status === 'installed' || m.status === 'ready')
+                .reduce((a, m) => a + m.sizeGb, 0) * 10
+            ) / 10
+            setSettings((s) => ({ ...s, localModels: next, modelCacheGb: gb }))
+            return next
+          })
+          setModelProgressMap((prev) => {
+            const copy = { ...prev }
+            delete copy[modelId]
+            return copy
+          })
+          notify('演示模式：模拟下载完成（桌面端将从官方源真实下载并校验）', 'info')
+          return
+        }
+        setModelProgressMap((prev) => ({
+          ...prev,
+          [modelId]: {
+            modelId,
+            taskId: `demo-${modelId}`,
+            stage: 'downloading',
+            progress: pct,
+            status: 'downloading',
+            message: `演示模式模拟下载 ${pct}%…`,
+          },
+        }))
+        setModels((prev) =>
+          prev.map((m) =>
+            m.id === modelId ? { ...m, status: 'downloading', progress: pct, stage: `演示下载 ${pct}%` } : m
+          )
+        )
+      }, 280)
+      demoDownloadTimersRef.current.set(modelId, timer)
+    },
+    [notify]
+  )
+
+  const downloadModel = React.useCallback(
+    async (modelId: string) => {
+      if (!isTauri) {
+        startDemoDownload(modelId)
+        return
+      }
+      try {
+        await tauriApi.downloadModel(modelId)
+        notify('已提交模型下载任务，请在下方查看实时进度')
+      } catch (err) {
+        notifyError(err, '启动模型下载失败')
+      }
+    },
+    [isTauri, notify, notifyError, startDemoDownload]
+  )
+
+  const cancelModelDownload = React.useCallback(
+    async (modelId: string) => {
+      if (!isTauri) {
+        const timer = demoDownloadTimersRef.current.get(modelId)
+        if (timer) {
+          window.clearInterval(timer)
+          demoDownloadTimersRef.current.delete(modelId)
+        }
+        setModels((prev) =>
+          prev.map((m) =>
+            m.id === modelId ? { ...m, status: 'cancelled', progress: 0, stage: '已取消演示下载' } : m
+          )
+        )
+        setModelProgressMap((prev) => {
+          const copy = { ...prev }
+          delete copy[modelId]
+          return copy
+        })
+        notify('已取消演示下载', 'info')
+        return
+      }
+      try {
+        await tauriApi.cancelModelDownload(modelId)
+        notify('已请求取消模型下载', 'info')
+      } catch (err) {
+        notifyError(err, '取消模型下载失败')
+      }
+    },
+    [isTauri, notify, notifyError]
+  )
+
+  const verifyModel = React.useCallback(
+    async (modelId: string) => {
+      if (!isTauri) {
+        notify('演示模式：模型完整性校验通过', 'info')
+        return
+      }
+      try {
+        await tauriApi.verifyModel(modelId)
+        notify('已开始校验模型文件完整性…', 'info')
+      } catch (err) {
+        notifyError(err, '校验模型失败')
+      }
+    },
+    [isTauri, notify, notifyError]
+  )
+
+  const deleteModel = React.useCallback(
+    async (modelId: string) => {
+      if (!isTauri) {
+        setModels((prev) => {
+          const next = prev.map((m) =>
+            m.id === modelId
+              ? { ...m, status: 'missing' as const, progress: 0, installedBytes: 0, stage: undefined }
+              : m
+          )
+          const gb = Math.round(
+            next
+              .filter((m) => m.status === 'installed' || m.status === 'ready')
+              .reduce((a, m) => a + m.sizeGb, 0) * 10
+          ) / 10
+          setSettings((s) => ({ ...s, localModels: next, modelCacheGb: gb }))
+          return next
+        })
+        notify('演示模式：已移除模型权重状态', 'info')
+        return
+      }
+      try {
+        await tauriApi.deleteModel(modelId)
+        notify('已提交模型删除请求', 'info')
+      } catch (err) {
+        notifyError(err, '删除模型失败')
+      }
+    },
+    [isTauri, notify, notifyError]
+  )
+
+  const downloadAllMissingModels = React.useCallback(async () => {
+    const missing = modelsRef.current.filter(
+      (m) => m.required !== false && m.status !== 'installed' && m.status !== 'ready'
+    )
+    if (missing.length === 0) {
+      notify('全部必需模型均已安装')
+      return
+    }
+    setDownloadingAll(true)
+    try {
+      if (!isTauri) {
+        for (const m of missing) {
+          startDemoDownload(m.id)
+        }
+        notify(`演示模式：已排队模拟下载 ${missing.length} 个必需模型`, 'info')
+        return
+      }
+      for (const m of missing) {
+        try {
+          await tauriApi.downloadModel(m.id)
+        } catch (err) {
+          notifyError(err, `下载 ${m.name} 失败`)
+          break
+        }
+      }
+      notify(`已提交 ${missing.length} 个必需模型的下载任务`)
+    } finally {
+      setDownloadingAll(false)
+    }
+  }, [isTauri, notify, notifyError, startDemoDownload])
+
+  const openModelsDir = React.useCallback(async () => {
+    if (!isTauri) {
+      notify('浏览器预览模式无法打开本地文件夹', 'info')
+      return
+    }
+    try {
+      const opened = await tauriApi.openModelsDir()
+      notify(`已在访达中打开：${opened}`)
+    } catch (err) {
+      notifyError(err, '打开模型目录失败')
+    }
+  }, [isTauri, notify, notifyError])
+
+  const changeModelsDir = React.useCallback(
+    async (newPath: string): Promise<boolean> => {
+      if (!isTauri) {
+        notify('浏览器预览模式无法更改本地模型目录', 'info')
+        return false
+      }
+      try {
+        const info = await tauriApi.setModelsDir(newPath)
+        setModelsDirInfo(info)
+        setSettings((prev) => ({ ...prev, modelsRoot: info.modelsRoot }))
+        notify(`模型目录已切换至：${info.modelsRoot}`)
+        await refreshModels()
+        return true
+      } catch (err) {
+        notifyError(err, '更改模型目录失败')
+        return false
+      }
+    },
+    [isTauri, notify, notifyError, refreshModels]
+  )
 
   const clearCache = () => {
     const freed = settings.cacheGb
@@ -1824,13 +2381,20 @@ export function useAppStore() {
   }
 
   const clearModelCache = () => {
+    if (isTauri) {
+      notify('为防止误删已安装权重，请在「模型与推理」列表中逐项确认删除', 'warning')
+      return
+    }
     const freed = settings.modelCacheGb
-    const nextModels = settingsRef.current.localModels.map((m) => ({
+    const nextModels = modelsRef.current.map((m) => ({
       ...m,
       status: 'missing' as const,
+      installedBytes: 0,
+      progress: 0,
     }))
+    setModels(nextModels)
     updateSettings({ modelCacheGb: 0, localModels: nextModels }, true)
-    notify(`已释放 ${freed.toFixed(1)} GB 本地模型缓存（需要时可重新下载）`, 'warning')
+    notify(`已清空演示模式 ${freed.toFixed(1)} GB 模型状态`, 'warning')
   }
 
   // Sidecar supervision actions (Settings page)
@@ -1855,11 +2419,12 @@ export function useAppStore() {
       setSidecarStatus(st)
       setSettings((prev) => ({ ...prev, localServiceRunning: st.state === 'running' }))
       notify(`Python sidecar 已启动（PID ${st.pid ?? '-'}）`)
+      window.setTimeout(() => void refreshModels(), 1500)
     } catch (err) {
       notify(formatAppError(err, '启动 sidecar 失败'), 'error')
       await refreshSidecarStatus()
     }
-  }, [isTauri, notify, refreshSidecarStatus])
+  }, [isTauri, notify, refreshModels, refreshSidecarStatus])
 
   const stopSidecar = React.useCallback(async () => {
     if (!isTauri) {
@@ -1893,7 +2458,10 @@ export function useAppStore() {
   }, [isTauri, notify])
 
   const exportPlaceholder = React.useCallback(
-    async (publishMeta?: PublishMetadataInput): Promise<boolean> => {
+    async (
+      publishMeta?: PublishMetadataInput,
+      exportOptions?: ExportOptionsInput
+    ): Promise<boolean> => {
       if (!isTauri) return true
       const matId = activeMaterialIdRef.current
       if (!matId) {
@@ -1901,21 +2469,23 @@ export function useAppStore() {
         return false
       }
       try {
-        const res = await tauriApi.exportPackagePlaceholder(
-          activeProjectIdRef.current,
-          matId,
-          undefined,
-          publishMeta
-        )
+        const res = await tauriApi.startExportTask({
+          projectId: activeProjectIdRef.current,
+          materialId: matId,
+          publishMeta,
+          exportOptions,
+        })
+        rustTasksRef.current.set(res.task.id, res.task)
         setExportsList((prev) => [res.export, ...prev])
-        notify('已写入导出记录与发布元数据（真实 FFmpeg 渲染待 Python sidecar 完成）')
+        setBatchTasks((prev) => [mapTaskFromRust(res.task), ...prev])
+        notify('已提交真实导出任务至单槽调度队列（可在任务中心查看进度）')
         return true
       } catch (err) {
-        notify(formatAppError(err, '创建导出任务失败'), 'error')
+        notifyError(err, '发起导出任务失败')
         return false
       }
     },
-    [isTauri, notify]
+    [isTauri, notify, notifyError]
   )
 
   const updateExportMetadata = React.useCallback(
@@ -1957,6 +2527,19 @@ export function useAppStore() {
     void loadProjectScopedData(activeProjectIdRef.current)
   }, [isTauri, loadProjectScopedData])
 
+  const activeMaterial = activeMaterialId
+    ? rustMaterialsRef.current.get(activeMaterialId) ??
+      null
+    : null
+  const activeMaterialRightsStatus: 'unknown' | 'cc' | 'authorized' | 'restricted' =
+    activeMaterial?.rightsStatus ??
+    (crawlTasks.find((m) => m.id === activeMaterialId)?.rightsStatus as
+      | 'unknown'
+      | 'cc'
+      | 'restricted'
+      | undefined) ??
+    'cc'
+
   return {
     isTauri,
     isBootstrapping,
@@ -1967,6 +2550,7 @@ export function useAppStore() {
     appInfo,
     deviceInfo,
     activeMaterialId,
+    activeMaterialRightsStatus,
     activeEpisodeId,
     setActiveEpisodeId,
     voicePresets,
@@ -1974,6 +2558,16 @@ export function useAppStore() {
     sidecarStatus,
     sidecarHealth,
     sidecarLogs,
+    models,
+    modelsDirInfo,
+    modelStatus,
+    modelProgressMap,
+    sidecarAvailable,
+    modelsMessage,
+    modelsLoading,
+    downloadingAll,
+    modelBannerDismissed,
+    setModelBannerDismissed,
     activePage,
     setActivePage,
     projects,
@@ -1984,6 +2578,22 @@ export function useAppStore() {
     categoryEpisodes,
     referenceVideos,
     candidateVideos,
+    isSearchingCandidates,
+    isParsingUrl,
+    candidateError,
+    retryLastSearch,
+    selectedRefVideoPaths,
+    styleProfiles,
+    selectedStyleProfile,
+    setSelectedStyleProfile,
+    isStyleTraining,
+    styleProgress,
+    styleError,
+    styleErrorCode,
+    pickNativeFile,
+    pickReferenceVideos,
+    removeReferenceVideoPath,
+    runStyleTraining,
     crawlTasks,
     chapters,
     workbenchScripts,
@@ -2007,10 +2617,10 @@ export function useAppStore() {
     moveEpisodes,
     batchQueueEpisodes,
     toggleReferenceVideo,
+    addReferenceVideo,
     searchCandidates,
     parseCandidateUrl,
     addCandidateToPool,
-    startCrawl,
     startPoolCrawl,
     retryCrawl,
     manualUploadCrawl,
@@ -2033,9 +2643,6 @@ export function useAppStore() {
     canRedoEdl: edlFuture.length > 0,
     edlUndoCount: edlPast.length,
     edlRedoCount: edlFuture.length,
-    addChapter,
-    updateWorkbenchScript,
-    deleteWorkbenchScript,
     updateVoiceSegmentText,
     rewriteVoiceSegment,
     changeVoiceSegmentTone,
@@ -2044,7 +2651,14 @@ export function useAppStore() {
     cancelTask,
     retryTask,
     updateSettings,
-    toggleLocalModel,
+    refreshModels,
+    downloadModel,
+    downloadAllMissingModels,
+    cancelModelDownload,
+    verifyModel,
+    deleteModel,
+    openModelsDir,
+    changeModelsDir,
     clearCache,
     clearModelCache,
     refreshSidecarStatus,

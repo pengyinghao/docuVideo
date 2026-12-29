@@ -11,6 +11,7 @@ import {
   Wand2,
 } from 'lucide-react'
 import { Progress } from '@/components/ui'
+import { isMacTauriWindow } from '@/lib/platform'
 import { cn } from '@/lib/utils'
 import type { PageId } from '@/types/app'
 
@@ -34,7 +35,7 @@ const NAV_ITEMS: NavItemConfig[] = [
     id: 'workbench',
     label: '解说配音工作台',
     icon: Clapperboard,
-    matchPages: ['workbench', 'script-voice'],
+    matchPages: ['workbench'],
   },
   { id: 'export', label: '导出', icon: Download, matchPages: ['export'] },
   { id: 'tasks', label: '任务中心', icon: ListChecks, matchPages: ['tasks'] },
@@ -58,6 +59,7 @@ export function SidebarNav({
   taskCount,
 }: SidebarNavProps) {
   const budgetPct = Math.min(100, Math.round((budgetUsed / Math.max(budgetLimit, 0.01)) * 100))
+  const isMacOverlay = React.useMemo(() => isMacTauriWindow(), [])
 
   return (
     <aside className="relative flex w-[216px] shrink-0 flex-col justify-between border-r border-[var(--border)] bg-[var(--card)] xl:w-[256px]">
@@ -71,20 +73,31 @@ export function SidebarNav({
       </svg>
 
       <div className="relative z-10 flex flex-col">
-        <div className="flex h-[72px] items-center gap-3 px-5">
+        {isMacOverlay && (
+          <div
+            data-tauri-drag-region="deep"
+            className="h-[38px] w-full shrink-0 select-none"
+            aria-hidden="true"
+          />
+        )}
+        <div
+          data-tauri-drag-region
+          className="flex h-[68px] items-center gap-3 px-5 select-none"
+        >
           <button
             type="button"
             onClick={() => onNavigate('categories')}
-            className="flex cursor-pointer items-center gap-3 text-left outline-none"
+            aria-label="返回项目总览"
+            className="flex cursor-pointer items-center gap-3 rounded-xl text-left outline-none focus-visible:shadow-[var(--control-focus-shadow)]"
           >
-            <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-[#17b89c] to-[#0b8a75] text-white shadow-[0_6px_16px_rgba(14,159,138,0.28)]">
+            <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-[#0e9f8a] to-[#085e51] text-white shadow-[0_6px_16px_rgba(10,124,107,0.28)]">
               <Play className="h-5 w-5 fill-current pl-0.5" />
             </span>
             <span className="flex flex-col">
               <span className="text-[16px] font-bold leading-tight tracking-tight text-[#173342]">
                 AI视频二次创作系统
               </span>
-              <span className="mt-0.5 text-[11px] font-medium text-[#7a929e]">
+              <span className="mt-0.5 text-[11px] font-medium text-[var(--ink-subtle)]">
                 让好内容更有价值
               </span>
             </span>
@@ -128,17 +141,22 @@ export function SidebarNav({
 
       <div className="relative z-10 p-4">
         <div className="rounded-[16px] border border-[#dcece5] bg-[#f4faf7]/95 p-3.5 backdrop-blur-xs">
-          <div className="flex items-center justify-between text-xs font-medium text-[#5a7280]">
+          <div className="flex items-center justify-between text-xs font-medium text-[#46616e]">
             <span>预算用量</span>
-            <span className="text-[11px] text-[#7a929e] tabular-nums">
+            <span className="text-[11px] text-[var(--ink-subtle)] tabular-nums">
               上限 ${budgetLimit.toFixed(2)}
             </span>
           </div>
           <div className="mt-1.5 flex items-baseline gap-1 tabular-nums">
             <span className="text-lg font-bold text-[#173342]">${budgetUsed.toFixed(2)}</span>
-            <span className="text-xs text-[#7a929e]">/ ${budgetLimit.toFixed(2)}</span>
+            <span className="text-xs text-[var(--ink-subtle)]">/ ${budgetLimit.toFixed(2)}</span>
           </div>
-          <Progress value={budgetPct} className="mt-2.5" trackClassName="h-1.5 bg-[#dcece5]" />
+          <Progress
+            value={budgetPct}
+            aria-label={`预算用量 ${budgetPct}%`}
+            className="mt-2.5"
+            trackClassName="h-1.5 bg-[#dcece5]"
+          />
         </div>
       </div>
     </aside>

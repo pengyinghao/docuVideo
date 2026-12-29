@@ -1,12 +1,16 @@
 import * as React from 'react'
-import { Cpu, HardDrive, Minus, Moon, Plus, Zap } from 'lucide-react'
-import { Card, Progress, Switch } from '@/components/ui'
+import { AlertTriangle, CheckCircle2, Cpu, HardDrive, Minus, Moon, Plus, Zap } from 'lucide-react'
+import { Badge, Button, Card, Progress, Switch } from '@/components/ui'
+import type { ModelStatusSummary } from '@/lib/tauriBindings'
 
 interface ConcurrencySidebarProps {
   runningCount: number
   queuedCount: number
   memoryUsedGb: number
   memoryTotalGb: number
+  modelStatus?: ModelStatusSummary | null
+  sidecarHealthy?: boolean | null
+  onGoSettings?: () => void
 }
 
 export function ConcurrencySidebar({
@@ -14,13 +18,55 @@ export function ConcurrencySidebar({
   queuedCount,
   memoryUsedGb,
   memoryTotalGb,
+  modelStatus,
+  sidecarHealthy,
+  onGoSettings,
 }: ConcurrencySidebarProps) {
   const [nightBatch, setNightBatch] = React.useState(true)
-  const [concurrency, setConcurrency] = React.useState(1)
+  // Single-slot scheduler enforced by Rust/Python backend (RV-04 / docs/11).
+  const concurrency = 1
   const memPct = Math.min(100, Math.round((memoryUsedGb / Math.max(memoryTotalGb, 1)) * 100))
+  const allReady = modelStatus?.allRequiredReady ?? false
+  const requiredInstalled = modelStatus?.requiredInstalled ?? 0
+  const requiredTotal = modelStatus?.requiredTotal ?? 0
 
   return (
     <div className="space-y-5 xl:col-span-3">
+      {modelStatus && (
+        <Card className="space-y-3 p-5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              {allReady ? (
+                <CheckCircle2 className="h-4 w-4 text-[#0e9f8a]" />
+              ) : (
+                <AlertTriangle className="h-4 w-4 text-[#c97e0a]" />
+              )}
+              <span className="text-sm font-bold text-[#173342]">本地模型状态</span>
+            </div>
+            <Badge
+              variant={allReady ? 'default' : 'warning'}
+              className="text-[10px] tabular-nums"
+            >
+              {requiredInstalled}/{requiredTotal} 就绪
+            </Badge>
+          </div>
+          <p className="text-xs leading-relaxed text-[#617981]">{modelStatus.message}</p>
+          <div className="flex items-center justify-between text-[11px] text-[#617981]">
+            <span>推理服务：{sidecarHealthy ? '在线' : modelStatus.sidecarAvailable ? '已连接' : '未启动'}</span>
+            {onGoSettings && (
+              <Button
+                size="sm"
+                variant={allReady ? 'ghost' : 'secondary'}
+                className="h-6 px-2 text-[11px]"
+                onClick={onGoSettings}
+              >
+                {allReady ? '管理模型' : '前往下载'}
+              </Button>
+            )}
+          </div>
+        </Card>
+      )}
+
       <Card className="p-5">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -52,22 +98,22 @@ export function ConcurrencySidebar({
         </div>
 
         <div>
-          <div className="text-xs font-medium text-[#5a7280]">同时执行本地推理任务数</div>
+          <div className="text-xs font-medium text-[#5a7280]">同时执行本地推理任务数（单槽锁定）</div>
           <div className="mt-2 flex items-center justify-between rounded-2xl border border-[#dcece5] bg-[#f7fcfa] p-1.5">
             <button
               type="button"
-              onClick={() => setConcurrency((c) => Math.max(1, c - 1))}
-              className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl bg-white text-[#173342] shadow-xs transition-colors hover:bg-[#ddf3ec] hover:text-[#0b6b5c]"
-              aria-label="减少并发数"
+              disabled
+              className="flex h-9 w-9 cursor-not-allowed items-center justify-center rounded-xl bg-white text-[#9cb0b8] shadow-xs"
+              aria-label="减少并发数（单槽调度不可调）"
             >
               <Minus className="h-4 w-4" />
             </button>
             <span className="text-xl font-bold text-[#173342] tabular-nums">{concurrency}</span>
             <button
               type="button"
-              onClick={() => setConcurrency((c) => Math.min(2, c + 1))}
-              className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl bg-white text-[#173342] shadow-xs transition-colors hover:bg-[#ddf3ec] hover:text-[#0b6b5c]"
-              aria-label="增加并发数"
+              disabled
+              className="flex h-9 w-9 cursor-not-allowed items-center justify-center rounded-xl bg-white text-[#9cb0b8] shadow-xs"
+              aria-label="增加并发数（单槽调度已锁定）"
             >
               <Plus className="h-4 w-4" />
             </button>

@@ -356,6 +356,8 @@ pub struct Project {
     pub is_favorite: bool,
     pub budget_used: f64,
     pub budget_limit: f64,
+    #[serde(default)]
+    pub style_version: i64,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -504,6 +506,10 @@ pub struct Material {
     pub error_message: Option<String>,
     pub rights_status: RightsStatus,
     pub fingerprint: Option<String>,
+    #[serde(default)]
+    pub raw_fingerprint: Option<String>,
+    #[serde(default)]
+    pub published_fingerprint: Option<String>,
     pub file_path: Option<String>,
     pub metadata: serde_json::Value,
     pub created_at: String,
@@ -676,6 +682,7 @@ pub struct TaskProgressCallback {
     pub progress: i32,
     pub model_used: Option<String>,
     pub message: Option<String>,
+    pub seq: Option<u64>,
     pub payload: Option<serde_json::Value>,
 }
 
@@ -685,6 +692,7 @@ pub struct TaskCompleteCallback {
     pub stage: Option<String>,
     pub model_used: Option<String>,
     pub message: Option<String>,
+    pub seq: Option<u64>,
     pub result_payload: Option<serde_json::Value>,
     #[serde(default)]
     pub actual_cost: Option<f64>,
@@ -696,6 +704,7 @@ pub struct TaskFailCallback {
     pub error_code: String,
     pub error_message: String,
     pub stage: Option<String>,
+    pub seq: Option<u64>,
     #[serde(default)]
     pub actual_cost: Option<f64>,
 }
@@ -703,10 +712,15 @@ pub struct TaskFailCallback {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MaterialResultCallback {
+    pub task_id: Option<String>,
     pub status: Option<MaterialStatus>,
     pub file_path: Option<String>,
     pub duration_sec: Option<f64>,
     pub fingerprint: Option<String>,
+    pub raw_fingerprint: Option<String>,
+    pub published_fingerprint: Option<String>,
+    pub source_id: Option<String>,
+    pub validator: Option<String>,
     pub error_message: Option<String>,
     pub metadata: Option<serde_json::Value>,
 }
@@ -714,6 +728,7 @@ pub struct MaterialResultCallback {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportResultCallback {
+    pub task_id: Option<String>,
     pub status: String,
     pub package_path: Option<String>,
     pub metadata: Option<serde_json::Value>,
@@ -746,8 +761,18 @@ pub struct VoicePreset {
     pub sample_text: String,
     pub source_model: String,
     pub is_builtin: bool,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub rights_verified: bool,
+    #[serde(default = "default_license_status")]
+    pub license_status: String,
     pub params: serde_json::Value,
     pub created_at: String,
+}
+
+fn default_license_status() -> String {
+    "unverified".to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -819,6 +844,12 @@ pub struct TaskRecord {
     pub interrupted: bool,
     #[serde(default)]
     pub checkpoint: serde_json::Value,
+    #[serde(default)]
+    pub sidecar_task_id: Option<String>,
+    #[serde(default)]
+    pub last_callback_seq: i64,
+    #[serde(default)]
+    pub sidecar_cursor_seq: i64,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -900,6 +931,8 @@ pub struct ExportRecord {
     pub id: String,
     pub project_id: String,
     pub material_id: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
     pub format: String,
     pub package_path: String,
     pub status: String,
@@ -909,8 +942,95 @@ pub struct ExportRecord {
     pub ai_disclosure: bool,
     pub ai_disclosure_text: String,
     pub publish_status: PublishStatus,
+    #[serde(default = "default_export_speed")]
+    pub speed: f64,
+    #[serde(default)]
+    pub vertical: bool,
+    #[serde(default)]
+    pub bgm_path: Option<String>,
+    #[serde(default = "default_bgm_volume")]
+    pub bgm_volume: f64,
+    #[serde(default)]
+    pub bgm_fade_sec: f64,
+    #[serde(default)]
+    pub bgm_approved: bool,
     pub metadata: serde_json::Value,
     pub created_at: String,
+}
+
+fn default_export_speed() -> f64 {
+    1.0
+}
+
+fn default_bgm_volume() -> f64 {
+    0.15
+}
+
+/// Advanced export options passed to `start_export_task` (ED-03).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportOptionsInput {
+    pub speed: Option<f64>,
+    pub vertical: Option<bool>,
+    pub bgm_path: Option<String>,
+    pub bgm_volume: Option<f64>,
+    pub bgm_fade_sec: Option<f64>,
+    pub bgm_approved: Option<bool>,
+    pub timing: Option<String>,
+    pub burn_subtitles: Option<bool>,
+    pub source_volume: Option<f64>,
+    pub narration_volume: Option<f64>,
+    pub fade_sec: Option<f64>,
+}
+
+/// Normalized YouTube candidate returned by `search_youtube_candidates` / `parse_youtube_url` (IN-03).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct YoutubeCandidate {
+    pub id: String,
+    pub title: Option<String>,
+    pub duration_sec: Option<f64>,
+    pub thumbnail: Option<String>,
+    pub uploader: Option<String>,
+    pub webpage_url: String,
+    pub rights_status: String,
+    #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
+/// Persisted style training profile produced by sidecar `pipeline.style` (NEW-03).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StyleProfile {
+    pub id: String,
+    pub project_id: String,
+    pub version: i64,
+    pub scores: serde_json::Value,
+    pub features: serde_json::Value,
+    pub confidence: f64,
+    pub engine: String,
+    pub notes: Vec<String>,
+    #[serde(default)]
+    pub fallback_codes: Vec<String>,
+    #[serde(default)]
+    pub source_videos: Vec<String>,
+    pub created_at: String,
+}
+
+/// Progress event payload emitted on `style://progress` during `run_style_training`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StyleProgressEvent {
+    pub project_id: String,
+    pub task_id: String,
+    pub stage: String,
+    pub progress: i32,
+    pub status: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -962,63 +1082,81 @@ pub struct AppSettings {
     pub default_emotion_level: i32,
     pub output_dir: String,
     pub cache_dir: String,
+    #[serde(default)]
+    pub models_root: Option<String>,
+    #[serde(default)]
+    pub whisper_model_path: Option<String>,
+    #[serde(default)]
+    pub piper_model_path: Option<String>,
     pub sidecar_binary_path: Option<String>,
     pub ffmpeg_binary_path: Option<String>,
     pub max_heavy_concurrency: usize,
     pub rights_gate_enabled: bool,
     pub episode_budget_limit: f64,
     pub monthly_budget_limit: f64,
+    #[serde(default = "default_export_speed")]
+    pub export_speed: f64,
+    #[serde(default)]
+    pub export_vertical: bool,
+    #[serde(default)]
+    pub bgm_path: Option<String>,
+    #[serde(default = "default_bgm_volume")]
+    pub bgm_volume: f64,
+    #[serde(default)]
+    pub bgm_fade_sec: f64,
+    #[serde(default)]
+    pub bgm_approved: bool,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            local_inference_url: "http://127.0.0.1:11435".to_string(),
-            local_service_port: 11435,
+            local_inference_url: "http://127.0.0.1:8766".to_string(),
+            local_service_port: 8765,
             models: vec![
                 LocalModelConfig {
-                    id: "mdl-vlm".to_string(),
-                    name: "Qwen2.5-VL-7B-Instruct".to_string(),
+                    id: "qwen3-vl-2b".to_string(),
+                    name: "Qwen3-VL 2B Instruct".to_string(),
                     role: "VLM".to_string(),
-                    framework: "MLX".to_string(),
-                    quantization: "4-bit (q4_g64)".to_string(),
-                    size_gb: 4.8,
-                    memory_gb: 6.8,
-                    status: "ready".to_string(),
+                    framework: "Ollama".to_string(),
+                    quantization: "Q4_K_M".to_string(),
+                    size_gb: 1.9,
+                    memory_gb: 3.2,
+                    status: "missing".to_string(),
                     purpose: "纯画面关键帧理解、画面简述与无效片段识别".to_string(),
                 },
                 LocalModelConfig {
-                    id: "mdl-llm".to_string(),
-                    name: "Qwen2.5-7B-Instruct".to_string(),
+                    id: "qwen3-1.7b".to_string(),
+                    name: "Qwen3 1.7B".to_string(),
                     role: "LLM".to_string(),
-                    framework: "llama.cpp".to_string(),
-                    quantization: "Q4_K_M".to_string(),
-                    size_gb: 4.4,
-                    memory_gb: 5.4,
-                    status: "ready".to_string(),
+                    framework: "Ollama".to_string(),
+                    quantization: "Q8_0".to_string(),
+                    size_gb: 1.8,
+                    memory_gb: 2.8,
+                    status: "missing".to_string(),
                     purpose: "基于画面简述原创撰写中文解说稿与去 AI 味润色".to_string(),
                 },
                 LocalModelConfig {
-                    id: "mdl-asr".to_string(),
-                    name: "Whisper-large-v3-turbo".to_string(),
+                    id: "faster-whisper-small".to_string(),
+                    name: "Faster-Whisper Small".to_string(),
                     role: "ASR".to_string(),
-                    framework: "CoreML".to_string(),
-                    quantization: "FP16".to_string(),
-                    size_gb: 1.6,
-                    memory_gb: 2.2,
-                    status: "ready".to_string(),
+                    framework: "CTranslate2".to_string(),
+                    quantization: "INT8".to_string(),
+                    size_gb: 0.5,
+                    memory_gb: 1.2,
+                    status: "missing".to_string(),
                     purpose: "生成配音音轨时间轴校准与字幕同步误差检测".to_string(),
                 },
                 LocalModelConfig {
-                    id: "mdl-tts".to_string(),
-                    name: "CosyVoice2-0.5B".to_string(),
+                    id: "piper-huayan".to_string(),
+                    name: "Piper Huayan (zh_CN-medium)".to_string(),
                     role: "TTS".to_string(),
                     framework: "ONNX".to_string(),
-                    quantization: "INT8".to_string(),
-                    size_gb: 1.2,
-                    memory_gb: 2.6,
-                    status: "ready".to_string(),
-                    purpose: "本地现成真人声线合成（支持多声线预设，不做声音克隆）".to_string(),
+                    quantization: "FP32".to_string(),
+                    size_gb: 0.1,
+                    memory_gb: 0.4,
+                    status: "missing".to_string(),
+                    purpose: "本地现成真人声线合成（支持预置槽位，不做声音克隆；授权待核）".to_string(),
                 },
             ],
             cloud_api_enabled: false,
@@ -1028,12 +1166,21 @@ impl Default for AppSettings {
             default_emotion_level: 60,
             output_dir: "~/Movies/docuVideo/exports".to_string(),
             cache_dir: "~/Library/Caches/com.docuvideo.desktop".to_string(),
+            models_root: None,
+            whisper_model_path: None,
+            piper_model_path: None,
             sidecar_binary_path: None,
             ffmpeg_binary_path: None,
             max_heavy_concurrency: 1,
             rights_gate_enabled: true,
             episode_budget_limit: 1.5,
             monthly_budget_limit: 50.0,
+            export_speed: 1.0,
+            export_vertical: false,
+            bgm_path: None,
+            bgm_volume: 0.15,
+            bgm_fade_sec: 0.0,
+            bgm_approved: false,
         }
     }
 }

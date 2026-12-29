@@ -1,7 +1,9 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import {
+  EVENT_MODEL_PROGRESS,
   EVENT_SIDECAR_LOG,
+  EVENT_STYLE_PROGRESS,
   EVENT_TASK_PROGRESS,
   type AddMaterialInput,
   type AppInfo,
@@ -15,14 +17,22 @@ import {
   type EditSummary,
   type EdlDocument,
   type Episode,
+  type ExportOptionsInput,
   type ExportPlaceholderResult,
   type ExportRecord,
+  type ExportTaskStartResult,
   type Material,
   type MaterialStatus,
+  type ModelActionResult,
+  type ModelProgressEvent,
+  type ModelsDirInfo,
+  type ModelsListResponse,
+  type ModelStatusSummary,
   type Project,
   type PublishMetadataInput,
   type QueueEpisodesInput,
   type QueueState,
+  type ReconcileReport,
   type RestoreBackupResult,
   type RetryCrawlResult,
   type RustAppSettings,
@@ -34,6 +44,8 @@ import {
   type SidecarLogEvent,
   type SidecarStatusInfo,
   type SplitSegmentResult,
+  type StyleProfile,
+  type StyleProgressEvent,
   type TaskProgressEvent,
   type TaskRecord,
   type TaskStatus,
@@ -45,6 +57,7 @@ import {
   type UpdateMaterialStatusInput,
   type VoicePreset,
   type WorkbenchSummary,
+  type YoutubeCandidate,
 } from './tauriBindings'
 
 /**
@@ -124,6 +137,41 @@ export const tauriApi = {
   retryCrawl: (materialId: string): Promise<RetryCrawlResult> =>
     tauriInvoke('retry_crawl', { materialId }),
 
+  // IN-03: YouTube discovery & URL parse
+  searchYoutubeCandidates: (
+    query: string,
+    limit?: number,
+    projectId?: string
+  ): Promise<YoutubeCandidate[]> =>
+    tauriInvoke('search_youtube_candidates', {
+      query,
+      ...(limit !== undefined ? { limit } : {}),
+      ...(projectId ? { projectId } : {}),
+    }),
+  parseYoutubeUrl: (url: string): Promise<YoutubeCandidate> =>
+    tauriInvoke('parse_youtube_url', { url }),
+
+  // Native file picker (rfd)
+  pickFiles: (
+    kind: 'video' | 'audio' | 'image',
+    multiple = false
+  ): Promise<string[]> => tauriInvoke('pick_files', { kind, multiple }),
+  pickFile: (kind: 'video' | 'audio' | 'image'): Promise<string | null> =>
+    tauriInvoke('pick_file', { kind }),
+
+  // NEW-03: Style training
+  runStyleTraining: (params: {
+    projectId: string
+    videoPaths: string[]
+    sampleText?: string
+    useModel?: boolean
+    allowFallback?: boolean
+  }): Promise<StyleProfile> => tauriInvoke('run_style_training', params),
+  listStyleProfiles: (projectId: string): Promise<StyleProfile[]> =>
+    tauriInvoke('list_style_profiles', { projectId }),
+  getLatestStyleProfile: (projectId: string): Promise<StyleProfile | null> =>
+    tauriInvoke('get_latest_style_profile', { projectId }),
+
   // Workbench & Dynamic EDL
   listWorkbenchSegments: (materialId: string): Promise<WorkbenchSummary> =>
     tauriInvoke('list_workbench_segments', { materialId }),
@@ -164,6 +212,11 @@ export const tauriApi = {
     tauriInvoke('update_script', { scriptId, text }),
   upsertScriptForSegment: (segmentId: string, text: string): Promise<ScriptLine> =>
     tauriInvoke('upsert_script_for_segment', { segmentId, text }),
+  regenerateScript: (scriptId: string, instruction?: string): Promise<ScriptLine> =>
+    tauriInvoke('regenerate_script', {
+      scriptId,
+      ...(instruction ? { instruction } : {}),
+    }),
   listVoicePresets: (): Promise<VoicePreset[]> => tauriInvoke('list_voice_presets'),
 
   // Settings
@@ -220,24 +273,58 @@ export const tauriApi = {
       ...(outputDir ? { outputDir } : {}),
       ...(publishMeta ? { publishMeta } : {}),
     }),
+  startExportTask: (params: {
+    projectId: string
+    materialId: string
+    outputDir?: string
+    publishMeta?: PublishMetadataInput
+    quality?: Record<string, unknown>
+    render?: Record<string, unknown>
+    cues?: unknown[]
+    exportOptions?: ExportOptionsInput
+  }): Promise<ExportTaskStartResult> => tauriInvoke('start_export_task', params),
+  triggerMaterialCrawl: (materialId: string): Promise<TaskRecord> =>
+    tauriInvoke('trigger_material_crawl', { materialId }),
+  triggerWorkbenchAnalyze: (materialId: string): Promise<TaskRecord> =>
+    tauriInvoke('trigger_workbench_analyze', { materialId }),
+  generateSegmentVoice: (params: {
+    segmentId: string
+    text: string
+    voiceId?: string
+    regenerate?: boolean
+  }): Promise<TaskRecord> => tauriInvoke('generate_segment_voice', params),
+  reconcileTasks: (): Promise<ReconcileReport> => tauriInvoke('reconcile_tasks'),
   updateExportMetadata: (input: UpdateExportMetadataInput): Promise<ExportRecord> =>
     tauriInvoke('update_export_metadata', { input }),
 
-  // Sidecar Supervision
-  getSidecarStatus: (name?: string): Promise<SidecarStatusInfo> =>
-    tauriInvoke('get_sidecar_status', name ? { name } : {}),
-  startSidecar: (name?: string, args?: string[]): Promise<SidecarStatusInfo> =>
-    tauriInvoke('start_sidecar', {
-      ...(name ? { name } : {}),
-      ...(args ? { args } : {}),
-    }),
-  stopSidecar: (name?: string): Promise<SidecarStatusInfo> =>
-    tauriInvoke('stop_sidecar', name ? { name } : {}),
+  // Sidecar Supervision (trusted docuvideo-engine only; no arbitrary name/args)
+  getSidecarStatus: (): Promise<SidecarStatusInfo> => tauriInvoke('get_sidecar_status'),
+  startSidecar: (): Promise<SidecarStatusInfo> => tauriInvoke('start_sidecar'),
+  stopSidecar: (): Promise<SidecarStatusInfo> => tauriInvoke('stop_sidecar'),
   checkSidecarHealth: (): Promise<SidecarHealth> => tauriInvoke('check_sidecar_health'),
+
+  // Unified Model Directory & Model Lifecycle
+  getModelsDir: (): Promise<ModelsDirInfo> => tauriInvoke('get_models_dir'),
+  setModelsDir: (path: string): Promise<ModelsDirInfo> => tauriInvoke('set_models_dir', { path }),
+  listModels: (): Promise<ModelsListResponse> => tauriInvoke('list_models'),
+  getModelStatus: (): Promise<ModelStatusSummary> => tauriInvoke('get_model_status'),
+  downloadModel: (modelId: string): Promise<ModelActionResult> =>
+    tauriInvoke('download_model', { modelId }),
+  cancelModelDownload: (modelId: string): Promise<ModelActionResult> =>
+    tauriInvoke('cancel_model_download', { modelId }),
+  deleteModel: (modelId: string): Promise<ModelActionResult> =>
+    tauriInvoke('delete_model', { modelId }),
+  verifyModel: (modelId: string): Promise<ModelActionResult> =>
+    tauriInvoke('verify_model', { modelId }),
+  openModelsDir: (): Promise<string> => tauriInvoke('open_models_dir'),
 
   // Event Subscriptions
   onTaskProgress: (handler: (event: TaskProgressEvent) => void): Promise<UnlistenFn> =>
     listen<TaskProgressEvent>(EVENT_TASK_PROGRESS, (evt) => handler(evt.payload)),
   onSidecarLog: (handler: (event: SidecarLogEvent) => void): Promise<UnlistenFn> =>
     listen<SidecarLogEvent>(EVENT_SIDECAR_LOG, (evt) => handler(evt.payload)),
+  onModelProgress: (handler: (event: ModelProgressEvent) => void): Promise<UnlistenFn> =>
+    listen<ModelProgressEvent>(EVENT_MODEL_PROGRESS, (evt) => handler(evt.payload)),
+  onStyleProgress: (handler: (event: StyleProgressEvent) => void): Promise<UnlistenFn> =>
+    listen<StyleProgressEvent>(EVENT_STYLE_PROGRESS, (evt) => handler(evt.payload)),
 }

@@ -119,6 +119,32 @@ pub fn validate_and_build_edl(
     })
 }
 
+/// Builds the JSON payload expected by the Python sidecar (`media.edl.from_request`),
+/// explicitly preserving the user's timeline `order` even when clips are reordered out of source order
+/// (e.g., `[4, 8)` with `order: 1` followed by `[0, 4)` with `order: 2`).
+pub fn build_sidecar_edl_payload(edl: &EdlDocument, full_fidelity: bool) -> serde_json::Value {
+    let segments: Vec<serde_json::Value> = edl
+        .clips
+        .iter()
+        .map(|clip| {
+            serde_json::json!({
+                "id": clip.segment_id,
+                "order": clip.order,
+                "srcIn": clip.src_in_sec,
+                "srcOut": clip.src_out_sec,
+                "status": "keep",
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "sourceDuration": edl.original_duration_sec,
+        "originalDurationSec": edl.original_duration_sec,
+        "fullFidelity": full_fidelity,
+        "segments": segments,
+        "clips": edl.clips,
+    })
+}
+
 fn round_ms(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }

@@ -15,11 +15,25 @@ export type ErrorCode =
   | 'MIGRATION_ERROR'
   | 'MODEL_MISSING'
   | 'MEMORY_INSUFFICIENT'
+  | 'INFERENCE_UNAVAILABLE'
   | 'SIDECAR_NOT_FOUND'
   | 'SIDECAR_UNAVAILABLE'
   | 'UNAUTHORIZED'
   | 'RIGHTS_BLOCKED'
+  | 'VOICE_UNVERIFIED'
+  | 'QUALITY_BLOCKED'
   | 'BUDGET_BLOCKED'
+  | 'DUPLICATE_ASSET'
+  | 'BAD_REQUEST'
+  | 'PATH_FORBIDDEN'
+  | 'YTDLP_NOT_FOUND'
+  | 'INVALID_MEDIA'
+  | 'PROCESS_FAILED'
+  | 'PROCESS_TIMEOUT'
+  | 'INGEST_NETWORK'
+  | 'INGEST_RATE_LIMITED'
+  | 'INGEST_UNAVAILABLE'
+  | 'INGEST_FAILED'
   | 'NOT_IMPLEMENTED'
   | 'IO_ERROR'
   | 'INTERNAL_ERROR'
@@ -106,6 +120,7 @@ export interface Project {
   isFavorite: boolean
   budgetUsed: number
   budgetLimit: number
+  styleVersion?: number
   createdAt: string
   updatedAt: string
 }
@@ -568,11 +583,88 @@ export interface SidecarStatusInfo {
   lastExitCode: number | null
 }
 
+export interface RuntimeServiceStatus {
+  name: string
+  endpoint: string
+  state: SidecarState
+  pid: number | null
+  reachable: boolean
+  healthy: boolean
+  latencyMs: number
+  models: string[]
+  message: string
+}
+
 export interface SidecarHealth {
   endpoint: string
   healthy: boolean
+  version?: string | null
+  ffmpegOk?: boolean
+  modelsReady?: boolean
+  vlmReady?: boolean | null
+  llmReady?: boolean | null
+  ttsReady?: boolean | null
+  asrReady?: boolean | null
+  ollama?: RuntimeServiceStatus | null
+  bridge?: RuntimeServiceStatus | null
   latencyMs: number
   payload: Record<string, unknown>
+  message: string
+}
+
+export interface YoutubeCandidate {
+  id: string
+  title: string | null
+  durationSec: number | null
+  thumbnail: string | null
+  uploader: string | null
+  webpageUrl: string
+  rightsStatus: string
+  license?: string | null
+  width?: number | null
+  height?: number | null
+}
+
+export interface ExportOptionsInput {
+  speed?: number
+  vertical?: boolean
+  bgmPath?: string
+  bgmVolume?: number
+  bgmFadeSec?: number
+  bgmApproved?: boolean
+  timing?: 'output' | 'beforeSpeed'
+  burnSubtitles?: boolean
+  sourceVolume?: number
+  narrationVolume?: number
+  fadeSec?: number
+}
+
+export interface StyleProfile {
+  id: string
+  projectId: string
+  version: number
+  scores: {
+    pacing?: number | null
+    speechPacing?: number | null
+    shotPacing?: number | null
+    audioStyle?: number | null
+    [key: string]: number | null | undefined
+  }
+  features: Record<string, unknown>
+  confidence: number
+  engine: string
+  notes: string[]
+  fallbackCodes: string[]
+  sourceVideos: string[]
+  createdAt: string
+}
+
+export interface StyleProgressEvent {
+  projectId: string
+  taskId: string
+  stage: string
+  progress: number
+  status: string
   message: string
 }
 
@@ -588,6 +680,7 @@ export interface CallbackEndpointInfo {
 
 export const EVENT_TASK_PROGRESS = 'task://progress'
 export const EVENT_SIDECAR_LOG = 'sidecar://log'
+export const EVENT_STYLE_PROGRESS = 'style://progress'
 
 export interface TaskProgressEvent {
   taskId: string
@@ -631,6 +724,28 @@ export interface TauriCommands {
   update_material_status: { args: { input: UpdateMaterialStatusInput }; result: Material }
   update_material_metadata: { args: { input: UpdateMaterialMetadataInput }; result: Material }
   retry_crawl: { args: { materialId: string }; result: RetryCrawlResult }
+  search_youtube_candidates: {
+    args: { query: string; limit?: number; projectId?: string }
+    result: YoutubeCandidate[]
+  }
+  parse_youtube_url: { args: { url: string }; result: YoutubeCandidate }
+  pick_files: {
+    args: { kind: 'video' | 'audio' | 'image'; multiple?: boolean }
+    result: string[]
+  }
+  pick_file: { args: { kind: 'video' | 'audio' | 'image' }; result: string | null }
+  run_style_training: {
+    args: {
+      projectId: string
+      videoPaths: string[]
+      sampleText?: string
+      useModel?: boolean
+      allowFallback?: boolean
+    }
+    result: StyleProfile
+  }
+  list_style_profiles: { args: { projectId: string }; result: StyleProfile[] }
+  get_latest_style_profile: { args: { projectId: string }; result: StyleProfile | null }
   list_workbench_segments: { args: { materialId: string }; result: WorkbenchSummary }
   set_segment_status: {
     args: { segmentId: string; status: SegmentStatus }
@@ -692,9 +807,103 @@ export interface TauriCommands {
     result: ExportPlaceholderResult
   }
   update_export_metadata: { args: { input: UpdateExportMetadataInput }; result: ExportRecord }
-  get_sidecar_status: { args: { name?: string }; result: SidecarStatusInfo }
-  start_sidecar: { args: { name?: string; args?: string[] }; result: SidecarStatusInfo }
-  stop_sidecar: { args: { name?: string }; result: SidecarStatusInfo }
+  get_sidecar_status: { args: Record<string, never>; result: SidecarStatusInfo }
+  start_sidecar: { args: Record<string, never>; result: SidecarStatusInfo }
+  stop_sidecar: { args: Record<string, never>; result: SidecarStatusInfo }
   check_sidecar_health: { args: Record<string, never>; result: SidecarHealth }
   get_callback_endpoint: { args: Record<string, never>; result: CallbackEndpointInfo | null }
+  get_models_dir: { args: Record<string, never>; result: ModelsDirInfo }
+  set_models_dir: { args: { path: string }; result: ModelsDirInfo }
+  list_models: { args: Record<string, never>; result: ModelsListResponse }
+  get_model_status: { args: Record<string, never>; result: ModelStatusSummary }
+  download_model: { args: { modelId: string }; result: ModelActionResult }
+  cancel_model_download: { args: { modelId: string }; result: ModelActionResult }
+  delete_model: { args: { modelId: string }; result: ModelActionResult }
+  verify_model: { args: { modelId: string }; result: ModelActionResult }
+  open_models_dir: { args: Record<string, never>; result: string }
+}
+
+export const EVENT_MODEL_PROGRESS = 'model://progress'
+
+export interface ModelFileInfo {
+  name?: string
+  path?: string | null
+  sizeBytes: number
+  sha256?: string | null
+  exists?: boolean | null
+  downloaded?: boolean | null
+}
+
+export interface ModelItem {
+  id: string
+  role: 'vlm' | 'llm' | 'asr' | 'tts' | string
+  name: string
+  description: string
+  required: boolean
+  license: string
+  source: string
+  version: string
+  totalBytes: number
+  installed: boolean
+  status: string
+  installedBytes: number
+  files: ModelFileInfo[]
+  ollamaModel?: string | null
+  ollamaImported?: boolean | null
+  missingFiles?: string[]
+  invalidFiles?: string[]
+  sha256Verified?: boolean | null
+  errorMessage?: string | null
+  progress?: number | null
+  stage?: string | null
+  taskId?: string | null
+}
+
+export interface ModelsListResponse {
+  modelsRoot: string
+  diskFreeBytes: number
+  totalInstalledBytes: number
+  sidecarAvailable: boolean
+  subdirs: string[]
+  message?: string | null
+  models: ModelItem[]
+}
+
+export interface ModelsDirInfo {
+  modelsRoot: string
+  defaultModelsRoot: string
+  isDefault: boolean
+  subdirs: string[]
+  diskFreeBytes: number
+  totalInstalledBytes: number
+}
+
+export interface ModelStatusSummary {
+  modelsRoot: string
+  sidecarAvailable: boolean
+  requiredTotal: number
+  requiredInstalled: number
+  missingRequiredIds: string[]
+  missingRequiredNames: string[]
+  allRequiredReady: boolean
+  totalInstalledBytes: number
+  diskFreeBytes: number
+  message: string
+}
+
+export interface ModelProgressEvent {
+  modelId: string
+  taskId: string
+  stage: string
+  progress: number
+  status: string
+  message: string
+  error?: string | null
+}
+
+export interface ModelActionResult {
+  modelId: string
+  taskId: string
+  status: string
+  message: string
 }

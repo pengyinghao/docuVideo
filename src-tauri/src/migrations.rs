@@ -36,10 +36,20 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0005_task_queue_and_budget",
         sql: include_str!("migrations/0005_task_queue_and_budget.sql"),
     },
+    Migration {
+        version: 6,
+        name: "0006_acceptance_fixes",
+        sql: include_str!("migrations/0006_acceptance_fixes.sql"),
+    },
+    Migration {
+        version: 7,
+        name: "0007_style_and_export_options",
+        sql: include_str!("migrations/0007_style_and_export_options.sql"),
+    },
 ];
 
 /// Latest schema version defined by embedded migrations.
-pub const LATEST_SCHEMA_VERSION: i64 = 5;
+pub const LATEST_SCHEMA_VERSION: i64 = 7;
 
 /// Runs all unapplied migrations inside transactions and returns the latest schema version.
 pub fn run_migrations(conn: &mut Connection) -> AppResult<i64> {

@@ -307,6 +307,7 @@ export function ProfilePage({
                 </Badge>
                 <button
                   type="button"
+                  aria-label="复制创作者 ID"
                   onClick={() => void handleCopy(profile.uid, '创作者 ID')}
                   className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[var(--muted)] px-2.5 py-0.5 text-xs font-medium text-[var(--ink-secondary)] tabular-nums transition-colors hover:bg-[var(--secondary)] hover:text-[var(--secondary-foreground)]"
                 >
@@ -364,7 +365,7 @@ export function ProfilePage({
                 {settings.modelCacheGb.toFixed(1)} GB
               </span>
               <span className="text-xs text-[var(--ink-subtle)]">
-                {settings.localModels.filter((m) => m.status === 'ready').length} 个就绪
+                {settings.localModels.filter((m) => m.status === 'ready' || m.status === 'installed').length} / {settings.localModels.length} 就绪
               </span>
             </div>
           </div>
@@ -634,6 +635,7 @@ export function ProfilePage({
                   <Button
                     variant="ghost"
                     size="sm"
+                    aria-label="复制数据目录路径"
                     onClick={() =>
                       void handleCopy(
                         appInfo?.dataDir ?? '~/Library/Application Support/com.docuvideo.desktop',

@@ -2,6 +2,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .models import default_model, models_root, model_status, ollama_directory
+
 
 @dataclass(frozen=True)
 class Config:
@@ -21,6 +23,11 @@ class Config:
     asr_python: str = ""
     piper_model: str = ""
     piper_bin: str = "piper"
+    allowed_roots: str = ""
+    max_pending: int = 64
+    max_completed: int = 200
+    max_events: int = 2000
+    models_dir: Path = field(default_factory=models_root)
     work_dir: Path = field(default_factory=lambda: Path.cwd() / ".tmp")
 
     @classmethod
@@ -32,48 +39,73 @@ class Config:
         }
         if "DOCUVIDEO_PORT" not in os.environ and "DOCUVIDEO_SERVICE_PORT" in os.environ:
             values["port"] = int(os.environ["DOCUVIDEO_SERVICE_PORT"])
+        root = models_root(values["models_dir"])
+        values["models_dir"] = root
+        values["piper_model"] = os.environ.get("DOCUVIDEO_PIPER_MODEL") or str(
+            root / default_model("tts")["files"][0]["path"])
+        values["whisper_path"] = os.environ.get("DOCUVIDEO_WHISPER_PATH") or str(
+            (root / default_model("asr")["files"][0]["path"]).parent)
+        for role in ("vlm", "llm"):
+            key = role + "_model"
+            if f"DOCUVIDEO_{key.upper()}" not in os.environ:
+                values[key] = default_model(role)["ollamaModel"]
         return cls(**values)
 
-    def models_ready(self):
+    @property
+    def ollama_models(self):
+        return ollama_directory(self.models_dir)
+
+    def models(self):
         from urllib.parse import urlencode, urlsplit, urlunsplit
 
         from .errors import SidecarError
         from .pipeline.providers import local_request
-        from .pipeline.subtitle import FasterWhisperProvider, whisper_files_present
+        from .pipeline.subtitle import FasterWhisperProvider
         from .pipeline.voice import PiperProvider
 
         asr = FasterWhisperProvider(self.whisper_path, self.asr_model, self.asr_python)
         bridge = {}
         if self.inference_url:
-            endpoint = urlsplit(self.inference_url)
             try:
+                endpoint = urlsplit(self.inference_url)
                 query = urlencode({"model": [self.vlm_model, self.llm_model]}, doseq=True)
                 health_url = urlunsplit((endpoint.scheme, endpoint.netloc, "/health", query, ""))
-                bridge = local_request(health_url,
-                                       None, timeout=3, work_dir=self.work_dir)
+                bridge = local_request(health_url, None, timeout=3, work_dir=self.work_dir)
             except (SidecarError, ValueError, OSError):
                 pass
-        installed = bridge.get("installedModels", [])
-        fallbacks = bridge.get("fallbacks", {})
-        capabilities = bridge.get("modelCapabilities", {})
+        installed = bridge.get("installedModels")
+        fallbacks = bridge.get("fallbacks")
+        capabilities = bridge.get("modelCapabilities")
+        if not (isinstance(installed, list) and isinstance(fallbacks, dict)
+                and isinstance(capabilities, dict)):
+            installed, fallbacks, capabilities = [], {}, {}
 
         def available(model, operation):
             for name in (model, fallbacks.get(operation)):
-                if not name:
+                if not isinstance(name, str) or not name:
                     continue
                 tag = name if ":" in name.rsplit("/", 1)[-1] else name + ":latest"
                 capability = "vision" if operation == "segment" else "completion"
-                if tag in installed and capability in capabilities.get(tag, []):
-                    return True
-            return False
+                supported = capabilities.get(tag)
+                if tag in installed and isinstance(supported, list) and capability in supported:
+                    return name
+            return None
 
+        def state(role, configured, model, available):
+            entry = default_model(role)
+            status = model_status(self.models_dir, entry)
+            return {"configured": bool(configured), "available": bool(available), "model": model or None,
+                    "modelId": entry["id"], "installed": status["installed"], "status": status["status"],
+                    "downloadRequired": not available and not status["installed"]}
+
+        vlm = available(self.vlm_model, "segment") if self.vlm_model else None
+        llm = available(self.llm_model, "script") if self.llm_model else None
         return {
-            "vlmConfigured": bool(self.inference_url and self.vlm_model),
-            "llmConfigured": bool(self.inference_url and self.llm_model),
-            "ttsConfigured": bool(self.tts_url or self.piper_model),
-            "whisperFilesPresent": whisper_files_present(asr.model_path),
-            "vlmReady": bool(self.vlm_model and available(self.vlm_model, "segment")),
-            "llmReady": bool(self.llm_model and available(self.llm_model, "script")),
-            "ttsReady": PiperProvider(self).ready(),
-            "asrReady": asr.ready(),
+            "vlm": state("vlm", self.inference_url and self.vlm_model, vlm or self.vlm_model, vlm),
+            "llm": state("llm", self.inference_url and self.llm_model, llm or self.llm_model, llm),
+            "asr": state("asr", self.whisper_path or self.asr_model, self.whisper_path or self.asr_model,
+                         asr.ready()),
+            "tts": state("tts", self.piper_model or self.tts_url,
+                         "piper:zh_CN-huayan-medium" if self.piper_model else None,
+                         PiperProvider(self).ready()),
         }

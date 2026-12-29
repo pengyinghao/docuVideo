@@ -12,6 +12,7 @@ from threading import Event, Lock, Thread
 from urllib.parse import parse_qs, urlsplit
 
 from .errors import SidecarError, require
+from .models import default_model, models_root, ollama_directory, ollama_imported, ollama_manifest
 from .pipeline.providers import local_request, provider_error
 from .runner import check_cancel
 
@@ -61,9 +62,10 @@ class OllamaBridge:
         self.base = os.environ.get("DOCUVIDEO_OLLAMA_URL", "http://127.0.0.1:11435").rstrip("/")
         self.work = Path(os.environ.get("DOCUVIDEO_WORK_DIR", ".tmp")).resolve()
         self.work.mkdir(parents=True, exist_ok=True)
+        self.models_root = models_root()
         self.fallbacks = {
-            "segment": os.environ.get("DOCUVIDEO_VLM_FALLBACK", "qwen3-vl:2b"),
-            "script": os.environ.get("DOCUVIDEO_LLM_FALLBACK", "qwen3:1.7b"),
+            "segment": os.environ.get("DOCUVIDEO_VLM_FALLBACK", default_model("vlm")["ollamaModel"]),
+            "script": os.environ.get("DOCUVIDEO_LLM_FALLBACK", default_model("llm")["ollamaModel"]),
         }
         self.lock = Lock()
 
@@ -82,8 +84,12 @@ class OllamaBridge:
 
     def installed(self):
         response = local_request(self.base + "/api/tags", None, timeout=2, work_dir=self.work)
-        return sorted(item["name"] for item in response.get("models", [])
-                      if item["name"].rsplit(":", 1)[-1] != "cloud")
+        managed = {model["ollamaModel"]: model for model in map(default_model, ("vlm", "llm"))}
+        tags = (item["name"] for item in response.get("models", []))
+        return sorted(tag for tag in tags
+                      if ":" in tag and tag.rsplit(":", 1)[-1] != "cloud"
+                      and (ollama_imported(self.models_root, managed[tag]) if tag in managed
+                           else ollama_manifest(self.models_root, tag).is_file()))
 
     def infer(self, operation, model, payload, cancel):
         require(operation in ("segment", "script") and isinstance(model, str) and model
@@ -123,7 +129,7 @@ class OllamaBridge:
         check_cancel(cancel)
         installed = self.installed()
         names = list(dict.fromkeys(name for name in (model, self.fallbacks[operation]) if name))
-        failure = SidecarError("MODEL_MISSING", "Requested local Ollama models are not installed")
+        failure = SidecarError("MODEL_MISSING", "Download and import the requested local Ollama model")
         for name in names:
             check_cancel(cancel)
             tag = name if ":" in name.rsplit("/", 1)[-1] else name + ":latest"
@@ -168,6 +174,7 @@ def serve(port):
                 try:
                     models = bridge.installed()
                     self._json(200, {"ollamaReachable": True, "installedModels": models,
+                                     "ollamaModelsDir": str(ollama_directory(bridge.models_root)),
                                      "fallbacks": bridge.fallbacks,
                                      "modelCapabilities": bridge.capabilities(
                                          models, parse_qs(route.query).get("model", [])[:2]

@@ -5,7 +5,6 @@ export type PageId =
   | 'training-result'
   | 'assets'
   | 'workbench'
-  | 'script-voice'
   | 'export'
   | 'tasks'
   | 'settings'
@@ -93,6 +92,7 @@ export interface ProjectAccount {
   avatar: string
   budgetUsed: number
   budgetLimit: number
+  styleVersion?: number
 }
 
 export interface CategoryItem {
@@ -161,6 +161,7 @@ export interface CandidateVideoItem {
   title: string
   channel: string
   duration: string
+  durationSec?: number
   viewsLabel: string
   resolution: string
   rightsStatus: 'unknown' | 'cc' | 'restricted'
@@ -169,6 +170,7 @@ export interface CandidateVideoItem {
   sourceUrl: string
   thumbnail: string
   addedToPool?: boolean
+  isDemo?: boolean
 }
 
 export interface CrawlTaskItem {
@@ -232,6 +234,9 @@ export interface VoicePresetItem {
   description: string
   sampleText: string
   engineLabel: string
+  available?: boolean
+  rightsVerified?: boolean
+  licenseStatus?: string
 }
 
 export interface VoiceoverSegment {
@@ -282,12 +287,23 @@ export interface LocalModelItem {
   id: string
   name: string
   role: 'VLM' | 'LLM' | 'ASR' | 'TTS'
-  framework: 'MLX' | 'llama.cpp' | 'CoreML' | 'ONNX'
+  framework: 'Ollama' | 'CTranslate2' | 'ONNX' | 'MLX' | 'llama.cpp' | 'CoreML'
   quantization: string
   sizeGb: number
   memoryGb: number
-  status: 'ready' | 'downloading' | 'missing'
+  status: 'ready' | 'installed' | 'downloading' | 'verifying' | 'deleting' | 'partial' | 'invalid' | 'missing' | 'failed' | 'cancelled'
   purpose: string
+  required?: boolean
+  license?: string
+  source?: string
+  version?: string
+  totalBytes?: number
+  installedBytes?: number
+  ollamaModel?: string | null
+  progress?: number
+  stage?: string
+  errorMessage?: string
+  taskId?: string | null
 }
 
 export interface AppSettings {
@@ -304,12 +320,19 @@ export interface AppSettings {
   deviceProfile: string
   localServiceRunning: boolean
   localServicePort: number
+  modelsRoot?: string
   localModels: LocalModelItem[]
   ytQuality: string
   ytConcurrency: string
   ytManualFallback: boolean
   exportResolution: string
   rightsGateEnabled: boolean
+  exportSpeed?: number
+  exportVertical?: boolean
+  bgmPath?: string
+  bgmVolume?: number
+  bgmFadeSec?: number
+  bgmApproved?: boolean
   cacheGb: number
   cachePercent: number
   modelCacheGb: number
@@ -319,4 +342,6 @@ export interface ToastNotice {
   id: number
   message: string
   tone?: 'success' | 'info' | 'warning' | 'error'
+  actionLabel?: string
+  onAction?: () => void
 }

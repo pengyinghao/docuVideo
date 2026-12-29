@@ -10,8 +10,13 @@ interface AssetsCenterPageProps {
   candidates: CandidateVideoItem[]
   crawlTasks: CrawlTaskItem[]
   categories?: CategoryItem[]
-  onSearchKeyword: (keyword: string) => void
-  onParseUrl: (url: string) => void
+  isSearchingCandidates?: boolean
+  isParsingUrl?: boolean
+  candidateError?: string | null
+  isDemoMode?: boolean
+  onRetrySearch?: () => void
+  onSearchKeyword: (keyword: string) => void | Promise<void>
+  onParseUrl: (url: string) => void | Promise<void>
   onAddCandidateToPool: (candidateId: string) => void
   onStartPoolCrawl: (id: string) => void
   onRetryCrawl: (id: string) => void
@@ -27,6 +32,11 @@ export function AssetsCenterPage({
   candidates,
   crawlTasks,
   categories = [],
+  isSearchingCandidates = false,
+  isParsingUrl = false,
+  candidateError = null,
+  isDemoMode = false,
+  onRetrySearch,
   onSearchKeyword,
   onParseUrl,
   onAddCandidateToPool,
@@ -69,9 +79,18 @@ export function AssetsCenterPage({
         </TabsList>
 
         <TabsContent value="discover" className="space-y-4">
-          <SourceInputCards onSearchKeyword={onSearchKeyword} onParseUrl={onParseUrl} />
+          <SourceInputCards
+            onSearchKeyword={onSearchKeyword}
+            onParseUrl={onParseUrl}
+            searching={isSearchingCandidates}
+            parsing={isParsingUrl}
+            isDemoMode={isDemoMode}
+          />
           <CandidateVideoCard
             candidates={candidates}
+            loading={isSearchingCandidates}
+            errorMessage={candidateError}
+            onRetry={onRetrySearch}
             onRefresh={() => onNotify('已刷新候选视频列表与去重状态')}
             onAddToPool={onAddCandidateToPool}
             onSwitchToPool={() => setActiveTab('pool')}

@@ -15,7 +15,6 @@ const VALID_PAGES = new Set<PageId>([
   'training-result',
   'assets',
   'workbench',
-  'script-voice',
   'export',
   'tasks',
   'settings',
@@ -27,8 +26,12 @@ export function parseHashRoute(rawHash: string): RouteState {
   if (!cleaned) return { page: 'categories' }
 
   const [pathPart, queryPart] = cleaned.split('?')
-  const candidate = pathPart.replace(/\/+$/, '') as PageId
-  const page: PageId = VALID_PAGES.has(candidate) ? candidate : 'categories'
+  const rawPage = pathPart.replace(/\/+$/, '')
+  // Legacy `#/script-voice` route has been merged into the workbench (RV-06).
+  const normalized = rawPage === 'script-voice' ? 'workbench' : rawPage
+  const page: PageId = VALID_PAGES.has(normalized as PageId)
+    ? (normalized as PageId)
+    : 'categories'
 
   const params = new URLSearchParams(queryPart ?? '')
   return {

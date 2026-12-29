@@ -2,10 +2,19 @@
 name = "docuvideo-sidecar"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["requests>=2.34.2,<3", "urllib3>=2.2,<3"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10"]
+freeze = ["pyinstaller==6.22.3"]
+runtime = [
+    "faster-whisper==1.2.1",
+    "av==16.1.0",
+    "piper-tts[zh]==1.9.3",
+    "transformers>=4,<5",
+    "sherpa-onnx==2.0.4",
+    "numpy>=2,<3",
+]
 
 [project.scripts]
 docuvideo-engine = "docuvideo_sidecar.server:main"
@@ -21,3 +30,6 @@ include = ["docuvideo_sidecar*"]
 addopts = "--basetemp=.tmp/pytest"
 pythonpath = ["."]
 testpaths = ["tests"]
+
+[tool.setuptools.package-data]
+docuvideo_sidecar = ["models_manifest.json"]

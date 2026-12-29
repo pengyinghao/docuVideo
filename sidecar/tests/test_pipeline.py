@@ -70,19 +70,19 @@ def test_script_policy_and_timing(segments):
 def test_voice_revision_and_subtitle(media, tmp_path, segments):
     class TTS:
         def synthesize(self, text, voice_id, params, output):
-            if voice_id == "zh-documentary":
+            if voice_id == "voice-warm-female":
                 raise SidecarError("MODEL_MISSING", "test fallback")
             media.ffmpeg(["-f", "lavfi", "-i", "sine=frequency=700", "-t", "1.4", str(output)])
 
     segment = {"id": "c", "confirmed": True, "text": "画面移动。颜色变换。"}
     out = tmp_path / "c-r02.wav"
-    result = synthesize(media, segment, "zh-documentary", {}, out, TTS(),
-                        fallback_voice_id="zh-gentle")
-    assert result["voiceId"] == "zh-gentle" and out.is_file()
+    result = synthesize(media, segment, "voice-warm-female", {}, out, TTS(),
+                        fallback_voice_id="voice-docu-male", voice_rights_approved=True)
+    assert result["voiceId"] == "voice-docu-male" and out.is_file()
     quality = naturalness_check(media, out, segment["text"])
     assert quality["requiresListening"] and quality["duration"] == pytest.approx(1.4)
     with pytest.raises(SidecarError):
-        synthesize(media, segment | {"locked": True}, "zh-gentle", {}, tmp_path / "new.wav", TTS())
+        synthesize(media, segment | {"locked": True}, "voice-docu-male", {}, tmp_path / "new.wav", TTS())
     aligned = align_segment(media, {"text": segment["text"], "confirmed": True,
                                     "audioPath": str(out), "sourceStart": 2,
                                     "edl": {"sourceDuration": 4, "segments": segments}})
@@ -131,7 +131,10 @@ def test_ingest_mock_subprocess_and_dedup(media, source, rights, tmp_path):
     events = []
     dest = tmp_path / "fetched.mkv"
     result = ingest.download(url, dest, lambda *args: events.append(args), rights=rights)
-    assert result["fingerprint"] == fingerprint(silent) and events[0][1] == 55
+    assert result["rawFingerprint"] == fingerprint(silent) and events[0][1] == 55
+    assert result["fingerprint"] == result["publishedFingerprint"] == fingerprint(dest)
+    assert result["metadata"]["rawFingerprint"] == fingerprint(silent)
+    assert result["metadata"]["validatorVerified"] is False
     with pytest.raises(SidecarError) as err:
         ingest.download(url, tmp_path / "duplicate.mkv", rights=rights,
                         known_fingerprints=[result["fingerprint"]])
@@ -167,8 +170,14 @@ def test_subtitle_asr_sync_flags_large_error(media, tmp_path):
     assert result["syncReview"]["hardThresholdExceeded"]
 
 
-@pytest.mark.parametrize("validator_changes", [False, True])
-def test_ingest_checkpoint_identity(media, source, rights, tmp_path, validator_changes):
+@pytest.mark.parametrize(("local_change", "actual", "reuses", "verified"), [
+    (False, None, True, False),
+    (False, "etag-1", True, True),
+    (False, "etag-2", False, False),
+    (True, None, False, False),
+])
+def test_ingest_checkpoint_identity(media, source, rights, tmp_path, monkeypatch,
+                                    local_change, actual, reuses, verified):
     import shutil
     from threading import Event
 
@@ -206,8 +215,64 @@ def test_ingest_checkpoint_identity(media, source, rights, tmp_path, validator_c
         ingest.download(canonical, dest, cancel_event=cancel, rights=rights, resume_identity=resume)
     assert err.value.code == "CANCELLED" and not dest.exists()
     cancel.clear()
-    if validator_changes:
+    if local_change:
         resume["validator"] = "etag-2"
-    ingest.download(canonical, dest, cancel_event=cancel, rights=rights, resume_identity=resume)
-    assert resumed == [False, not validator_changes]
+    monkeypatch.setattr("docuvideo_sidecar.pipeline.ingest.resource_validator", lambda url: actual)
+    result = ingest.download(canonical, dest, cancel_event=cancel, rights=rights, resume_identity=resume)
+    assert resumed == [False, reuses]
+    assert result["metadata"]["validatorVerified"] is verified
     assert not media.probe(dest)["hasAudio"]
+
+
+@pytest.mark.parametrize(("voice", "params", "code"), [
+    ("voice-news-anchor", {}, "VOICE_UNVERIFIED"),
+    ("zh-gentle", {}, "BAD_REQUEST"),
+    ("voice-docu-male", {"pauseLevel": 1}, "BAD_REQUEST"),
+    ("voice-docu-male", {"speed": True}, "BAD_REQUEST"),
+    ("voice-docu-male", {"pitch": 25}, "BAD_REQUEST"),
+    ("voice-docu-male", {"pauseMs": -1}, "BAD_REQUEST"),
+    ("voice-docu-male", {"pronunciations": {"字": 1}}, "BAD_REQUEST"),
+])
+def test_voice_gate_and_parameters(media, tmp_path, voice, params, code):
+    segment = {"id": "c", "confirmed": True, "text": "合成测试。"}
+    with pytest.raises(SidecarError) as exc:
+        synthesize(media, segment, voice, params, tmp_path / "voice.wav", None)
+    assert exc.value.code == code
+    assert not (tmp_path / "voice.wav").exists()
+
+
+def test_voice_canonical_params_passthrough(media, tmp_path):
+    params = {"speed": 1.5, "pitch": 2, "pauseMs": 100, "pronunciations": {"甲": "假"}}
+
+    class TTS:
+        def synthesize(self, text, voice_id, actual_params, output):
+            assert voice_id == "voice-docu-male"
+            assert actual_params == params
+            media.ffmpeg(["-f", "lavfi", "-i", "sine=frequency=700", "-t", "0.25", str(output)])
+
+    output = tmp_path / "voice.wav"
+    result = synthesize(media, {"id": "test", "confirmed": True, "text": "甲乙。"},
+                        "voice-docu-male", params, output, TTS())
+    assert result["voiceId"] == "voice-docu-male" and output.is_file()
+
+
+@pytest.mark.parametrize("opt_out", [False, True])
+def test_default_subtitle_word_anchor(media, tmp_path, opt_out):
+    audio = tmp_path / "narration.wav"
+    media.ffmpeg(["-f", "lavfi", "-i", "sine=frequency=700", "-t", "2", str(audio)])
+
+    class ASR:
+        def ready(self):
+            return True
+
+        def transcribe(self, path, cancel_event=None):
+            assert not opt_out
+            words = [{"start": .5, "end": .75, "text": "画"},
+                     {"start": .75, "end": 1, "text": "面"}]
+            return [{"start": .5, "end": 1, "text": "画面", "words": words}]
+
+    payload = {"text": "画面。", "audioPath": str(audio), "confirmed": True}
+    result = align_segment(media, payload | ({"checkAsr": False} if opt_out else {}), provider=ASR())
+    cue = result["cues"][0]
+    assert (cue["start"], cue["end"]) == ((0, 2) if opt_out else (.5, 1))
+    assert result["alignment"] == ("durationWeighted" if opt_out else "asrAnchored")

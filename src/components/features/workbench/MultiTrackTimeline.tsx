@@ -554,7 +554,11 @@ export function MultiTrackTimeline({
                           className="pointer-events-none absolute bottom-0 flex flex-col items-start"
                         >
                           {isMajor && (
-                            <span className="-translate-x-1/2 pb-0.5 text-[10px] font-medium text-[#617981] tabular-nums">
+                            <span
+                              className={`${
+                                s === 0 ? 'translate-x-0.5' : '-translate-x-1/2'
+                              } pb-0.5 text-[10px] font-medium text-[var(--ink-subtle)] tabular-nums`}
+                            >
                               {formatMmSs(s)}
                             </span>
                           )}

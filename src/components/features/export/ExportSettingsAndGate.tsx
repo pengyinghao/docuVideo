@@ -2,12 +2,16 @@ import * as React from 'react'
 import {
   CheckCircle2,
   FileText,
+  Gauge,
   ImagePlus,
   Info,
+  Music2,
   Plus,
   ShieldAlert,
+  Smartphone,
   Sparkles,
   Tag,
+  Trash2,
   Tv,
   X,
 } from 'lucide-react'
@@ -15,6 +19,7 @@ import {
   Badge,
   Button,
   Card,
+  Checkbox,
   Dialog,
   DialogClose,
   DialogContent,
@@ -28,8 +33,10 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Slider,
   Switch,
 } from '@/components/ui'
+import { resolveMediaSrc } from '@/lib/media'
 import type { PublishStatus } from '@/types/app'
 
 const PUBLISH_STATUS_LABELS: Record<PublishStatus, string> = {
@@ -47,12 +54,27 @@ interface ExportSettingsCardProps {
   aiDisclosure: boolean
   aiDisclosureText: string
   publishStatus: PublishStatus
+  exportSpeed: number
+  exportVertical: boolean
+  bgmPath: string
+  bgmVolume: number
+  bgmFadeSec: number
+  bgmApproved: boolean
+  isTauri?: boolean
+  onPickCover?: () => Promise<string | null>
+  onPickBgm?: () => Promise<string | null>
   onChangeResolution: (val: string) => void
   onChangePublishTitle: (val: string) => void
   onChangeCoverPath: (val: string) => void
   onChangeAiDisclosure: (val: boolean) => void
   onChangeAiDisclosureText: (val: string) => void
   onChangePublishStatus: (val: PublishStatus) => void
+  onChangeExportSpeed: (val: number) => void
+  onChangeExportVertical: (val: boolean) => void
+  onChangeBgmPath: (val: string) => void
+  onChangeBgmVolume: (val: number) => void
+  onChangeBgmFadeSec: (val: number) => void
+  onChangeBgmApproved: (val: boolean) => void
   onAddTag: (tag: string) => void
   onRemoveTag: (tag: string) => void
   onSaveMeta?: () => void
@@ -67,12 +89,27 @@ export function ExportSettingsCard({
   aiDisclosure,
   aiDisclosureText,
   publishStatus,
+  exportSpeed,
+  exportVertical,
+  bgmPath,
+  bgmVolume,
+  bgmFadeSec,
+  bgmApproved,
+  isTauri = false,
+  onPickCover,
+  onPickBgm,
   onChangeResolution,
   onChangePublishTitle,
   onChangeCoverPath,
   onChangeAiDisclosure,
   onChangeAiDisclosureText,
   onChangePublishStatus,
+  onChangeExportSpeed,
+  onChangeExportVertical,
+  onChangeBgmPath,
+  onChangeBgmVolume,
+  onChangeBgmFadeSec,
+  onChangeBgmApproved,
   onAddTag,
   onRemoveTag,
   onSaveMeta,
@@ -80,7 +117,14 @@ export function ExportSettingsCard({
 }: ExportSettingsCardProps) {
   const [addingTag, setAddingTag] = React.useState(false)
   const [newTag, setNewTag] = React.useState('')
+  const [coverPreviewUrl, setCoverPreviewUrl] = React.useState<string | null>(null)
   const coverInputRef = React.useRef<HTMLInputElement | null>(null)
+
+  React.useEffect(() => {
+    return () => {
+      if (coverPreviewUrl) URL.revokeObjectURL(coverPreviewUrl)
+    }
+  }, [coverPreviewUrl])
 
   const handleAdd = (e: React.FormEvent) => {
     e.preventDefault()
@@ -89,14 +133,46 @@ export function ExportSettingsCard({
     setAddingTag(false)
   }
 
+  const handlePickCoverClick = () => {
+    if (isTauri && onPickCover) {
+      void onPickCover().then((picked) => {
+        if (!picked) return
+        if (coverPreviewUrl) {
+          URL.revokeObjectURL(coverPreviewUrl)
+          setCoverPreviewUrl(null)
+        }
+        onChangeCoverPath(picked)
+      })
+      return
+    }
+    coverInputRef.current?.click()
+  }
+
   const handlePickCoverFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (!file) return
+    if (coverPreviewUrl) URL.revokeObjectURL(coverPreviewUrl)
+    const previewUrl = URL.createObjectURL(file)
+    setCoverPreviewUrl(previewUrl)
     const anyFile = file as File & { path?: string }
-    const resolvedPath = anyFile.path || `/covers/${file.name}`
-    onChangeCoverPath(resolvedPath)
+    if (anyFile.path) {
+      onChangeCoverPath(anyFile.path)
+    }
     e.target.value = ''
   }
+
+  const handlePickBgmClick = () => {
+    if (onPickBgm) {
+      void onPickBgm().then((picked) => {
+        if (!picked) return
+        onChangeBgmPath(picked)
+        onChangeBgmApproved(false)
+      })
+    }
+  }
+
+  const bgmBlocked = Boolean(bgmPath.trim()) && !bgmApproved
+  const bgmFileName = bgmPath ? bgmPath.split(/[\\/]/).pop() || bgmPath : ''
 
   return (
     <Card className="p-5">
@@ -199,21 +275,25 @@ export function ExportSettingsCard({
               type="button"
               variant="outline"
               size="sm"
-              onClick={() => coverInputRef.current?.click()}
+              onClick={handlePickCoverClick}
             >
               选择封面
             </Button>
           </div>
-          {coverPath && (
+          {(coverPreviewUrl || coverPath) && (
             <div className="flex items-center gap-2 rounded-lg bg-[#f5fbf8] p-2">
               <img
-                src={coverPath.startsWith('/') && !coverPath.startsWith('/Users') ? coverPath : '/demo/frames/ch-1.jpg'}
+                src={coverPreviewUrl ?? resolveMediaSrc(coverPath)}
                 alt="封面预览"
                 loading="lazy"
                 decoding="async"
                 className="h-10 w-16 rounded object-cover ring-1 ring-[#ddebe4]"
               />
-              <span className="truncate font-mono text-[11px] text-[#617981]">{coverPath}</span>
+              <span className="truncate font-mono text-[11px] text-[#617981]">
+                {coverPreviewUrl && !coverPath.startsWith('/Users') && !coverPath.startsWith('/Volumes')
+                  ? '仅浏览器预览（桌面端使用原生文件选择持久化）'
+                  : coverPath}
+              </span>
             </div>
           )}
         </div>
@@ -289,6 +369,184 @@ export function ExportSettingsCard({
             />
           )}
         </div>
+
+        {/* ED-03 Advanced Export Options */}
+        <div className="space-y-3 rounded-xl border border-[#dcece5] bg-[#fbfefd] p-3.5">
+          <div className="flex items-center justify-between">
+            <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#173342]">
+              <Gauge className="h-3.5 w-3.5 text-[#0e9f8a]" />
+              进阶选项（变速 / 竖屏 / 背景音乐）
+            </span>
+            <Badge variant="neutral" className="text-[10px]">
+              ED-03
+            </Badge>
+          </div>
+
+          {/* Speed control */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-medium text-[#46616e]">成片倍速（0.5× – 2.0×）</span>
+              <span className="font-mono font-semibold text-[#0b6b5c] tabular-nums">
+                {exportSpeed.toFixed(2)}×
+              </span>
+            </div>
+            <Slider
+              min={0.5}
+              max={2.0}
+              step={0.05}
+              value={exportSpeed}
+              onValueChange={(v) => {
+                const num = Array.isArray(v) ? v[0] : v
+                if (typeof num === 'number' && Number.isFinite(num)) {
+                  onChangeExportSpeed(Math.round(Math.max(0.5, Math.min(2.0, num)) * 100) / 100)
+                }
+              }}
+              aria-label="成片倍速"
+            />
+            <div className="flex flex-wrap gap-1.5">
+              {[0.75, 1.0, 1.25, 1.5, 2.0].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => onChangeExportSpeed(preset)}
+                  className={`cursor-pointer rounded-md px-2 py-0.5 text-[10px] font-medium tabular-nums transition-colors ${
+                    Math.abs(exportSpeed - preset) < 0.01
+                      ? 'bg-[#0e9f8a] text-white'
+                      : 'bg-[#eef6f2] text-[#46616e] hover:bg-[#ddf0e8]'
+                  }`}
+                >
+                  {preset}×
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Vertical 9:16 toggle */}
+          <div className="flex items-center justify-between gap-2 border-t border-[#ebf3ef] pt-2.5">
+            <label
+              htmlFor="export-vertical-switch"
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#46616e]"
+            >
+              <Smartphone className="h-3.5 w-3.5 text-[#7a929e]" />
+              竖屏 9:16 居中裁切（1080×1920）
+            </label>
+            <Switch
+              id="export-vertical-switch"
+              checked={exportVertical}
+              onCheckedChange={(checked) => {
+                onChangeExportVertical(checked)
+                if (checked) {
+                  onChangeResolution('1080 × 1920（竖屏裁切 9:16）')
+                } else {
+                  onChangeResolution('1920 × 1080（跟随源视频 16:9）')
+                }
+              }}
+              aria-label="开启竖屏 9:16 裁切导出"
+            />
+          </div>
+
+          {/* BGM selection & rights gate */}
+          <div className="space-y-2 border-t border-[#ebf3ef] pt-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#46616e]">
+                <Music2 className="h-3.5 w-3.5 text-[#7a929e]" />
+                背景音乐（BGM，可选）
+              </span>
+              <div className="flex items-center gap-1.5">
+                {bgmPath && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 px-1.5 text-[11px] text-[#b33838]"
+                    onClick={() => {
+                      onChangeBgmPath('')
+                      onChangeBgmApproved(false)
+                    }}
+                    aria-label="清除背景音乐"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    清除
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2.5 text-[11px]"
+                  onClick={handlePickBgmClick}
+                  disabled={!isTauri && !onPickBgm}
+                >
+                  选择音频
+                </Button>
+              </div>
+            </div>
+
+            {!isTauri && !bgmPath && (
+              <p className="text-[10px] text-[#7a929e]">
+                桌面端点击「选择音频」可弹出系统文件选择器并复制到应用受控目录；当前为浏览器预览模式。
+              </p>
+            )}
+
+            {bgmPath && (
+              <div className="space-y-2.5 rounded-lg border border-[#e3efe9] bg-[#f4fbf8] p-2.5 text-[11px]">
+                <div className="truncate font-mono text-[#173342]" title={bgmPath}>
+                  {bgmFileName}
+                </div>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[#46616e]">
+                    <span>BGM 音量</span>
+                    <span className="tabular-nums font-medium">{Math.round(bgmVolume * 100)}%</span>
+                  </div>
+                  <Slider
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    value={bgmVolume}
+                    onValueChange={(v) => {
+                      const num = Array.isArray(v) ? v[0] : v
+                      if (typeof num === 'number' && Number.isFinite(num)) {
+                        onChangeBgmVolume(Math.max(0, Math.min(1, num)))
+                      }
+                    }}
+                    aria-label="BGM 音量"
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="export-bgm-fade" className="text-[#46616e]">
+                    首尾淡变（秒）
+                  </label>
+                  <Input
+                    id="export-bgm-fade"
+                    type="number"
+                    min={0}
+                    max={30}
+                    step={0.5}
+                    value={bgmFadeSec}
+                    onChange={(e) => {
+                      const val = Number(e.target.value)
+                      onChangeBgmFadeSec(Number.isFinite(val) && val >= 0 ? val : 0)
+                    }}
+                    className="h-7 w-24 text-right font-mono text-xs"
+                  />
+                </div>
+                <label className="flex cursor-pointer items-start gap-2 rounded-md border border-[#d4ebe2] bg-white px-2.5 py-2 text-[11px] text-[#173342]">
+                  <Checkbox
+                    checked={bgmApproved}
+                    onCheckedChange={(checked) => onChangeBgmApproved(Boolean(checked))}
+                    aria-label="确认背景音乐使用授权"
+                  />
+                  <span>我已确认该背景音乐拥有合法使用/分发授权</span>
+                </label>
+                {bgmBlocked && (
+                  <div className="rounded-md bg-[#fff2f2] px-2.5 py-1.5 text-[11px] font-medium text-[#b33838]">
+                    未勾选音乐授权确认，已阻止导出（RIGHTS_BLOCKED）。
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
       </div>
     </Card>
   )
@@ -296,54 +554,107 @@ export function ExportSettingsCard({
 
 interface RightsGatePanelProps {
   confirmed: boolean
+  hardBlocked?: boolean
+  blockReason?: string
+  rightsStatusLabel?: string
   dialogOpen: boolean
   onDialogOpenChange: (open: boolean) => void
   onConfirm: () => void
+  onGoFixRights?: () => void
 }
 
 export function RightsGatePanel({
   confirmed,
+  hardBlocked = false,
+  blockReason,
+  rightsStatusLabel,
   dialogOpen,
   onDialogOpenChange,
   onConfirm,
+  onGoFixRights,
 }: RightsGatePanelProps) {
   return (
     <>
-      <Card className="border-[#b7e2d4] bg-white p-5 shadow-[0_14px_34px_rgba(14,159,138,0.1)]">
+      <Card
+        className={`bg-white p-5 ${
+          hardBlocked
+            ? 'border-[#f0c2c2] shadow-[0_14px_34px_rgba(204,61,61,0.1)]'
+            : 'border-[#b7e2d4] shadow-[0_14px_34px_rgba(14,159,138,0.1)]'
+        }`}
+      >
         <div className="flex items-center gap-2.5">
-          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#ddf3ec] text-[#0e9f8a]">
+          <span
+            className={`flex h-9 w-9 items-center justify-center rounded-xl ${
+              hardBlocked ? 'bg-[#ffeaea] text-[#b33838]' : 'bg-[#ddf3ec] text-[#0e9f8a]'
+            }`}
+          >
             <ShieldAlert className="h-5 w-5" />
           </span>
           <div>
-            <h3 className="text-base font-bold text-[#173342]">权利风险确认</h3>
+            <h3 className="text-base font-bold text-[#173342]">权利硬门禁</h3>
             <p className="text-xs text-[#617981]">
-              {confirmed ? '已完成版权与第三方片段授权确认' : '导出门禁拦截 · 需人工复核'}
+              {hardBlocked
+                ? `已阻断导出 · 权利状态：${rightsStatusLabel ?? 'UNKNOWN'}`
+                : confirmed
+                  ? '已完成版权与第三方片段授权核验'
+                  : '导出门禁待确认 · 需人工复核'}
             </p>
           </div>
         </div>
 
         <p className="mt-3.5 text-sm leading-relaxed text-[#46616e]">
-          当前视频包含未知素材（如第三方片段），请确认已获得相关授权后再导出。
+          {blockReason
+            ? blockReason
+            : hardBlocked
+              ? '当前素材权利状态为「未知 (UNKNOWN)」或「受限 (RESTRICTED)」，不能通过勾选跳过导出。请先前往素材中心补充授权证明或 CC 许可并留存 evidenceRef。'
+              : '当前视频包含可核验授权素材，确认参数与署名要求后即可发起真实导出。'}
         </p>
 
-        <div className="mt-3.5 flex items-center gap-2 rounded-xl bg-[#edf9f4] px-3.5 py-2.5 text-xs font-medium text-[#0b6b5c]">
-          <Info className="h-4 w-4 shrink-0 text-[#0e9f8a]" />
-          <span>{confirmed ? '权利风险已确认，可安全继续导出成片包' : '已确认后，方可继续导出'}</span>
+        <div
+          className={`mt-3.5 flex items-center gap-2 rounded-xl px-3.5 py-2.5 text-xs font-medium ${
+            hardBlocked
+              ? 'bg-[#fff2f2] text-[#9e2b2b]'
+              : 'bg-[#edf9f4] text-[#0b6b5c]'
+          }`}
+        >
+          <Info className={`h-4 w-4 shrink-0 ${hardBlocked ? 'text-[#cc3d3d]' : 'text-[#0e9f8a]'}`} />
+          <span>
+            {hardBlocked
+              ? '硬门禁拦截中：授权核验通过前不可导出'
+              : confirmed
+                ? '权利门禁已放行，可安全导出成片包'
+                : '确认后将提交真实 FFmpeg 导出任务'}
+          </span>
         </div>
 
         <div className="mt-4 flex items-center gap-2.5">
-          {!confirmed ? (
+          {hardBlocked ? (
+            <>
+              <Button variant="outline" className="flex-1" onClick={() => onDialogOpenChange(true)}>
+                查看阻断详情
+              </Button>
+              {onGoFixRights ? (
+                <Button variant="destructiveSolid" className="flex-1" onClick={onGoFixRights}>
+                  前往素材中心修复
+                </Button>
+              ) : (
+                <Button className="flex-1" disabled>
+                  已阻断导出
+                </Button>
+              )}
+            </>
+          ) : !confirmed ? (
             <>
               <Button variant="outline" className="flex-1" onClick={() => onDialogOpenChange(true)}>
                 弹窗复核
               </Button>
               <Button className="flex-1" onClick={onConfirm}>
-                我已确认
+                确认并导出
               </Button>
             </>
           ) : (
             <Button variant="secondary" className="w-full" onClick={() => onDialogOpenChange(true)}>
-              查看权利风险确认详情
+              查看权利核验详情
             </Button>
           )}
         </div>
@@ -353,22 +664,48 @@ export function RightsGatePanel({
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2.5 text-lg">
-              <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#ddf3ec] text-[#0e9f8a]">
+              <span
+                className={`flex h-8 w-8 items-center justify-center rounded-xl ${
+                  hardBlocked ? 'bg-[#ffeaea] text-[#b33838]' : 'bg-[#ddf3ec] text-[#0e9f8a]'
+                }`}
+              >
                 <ShieldAlert className="h-5 w-5" />
               </span>
-              权利风险确认
+              {hardBlocked ? '权利硬门禁拦截' : '权利风险确认'}
             </DialogTitle>
             <DialogDescription className="pt-2">
-              当前视频包含未知素材（如第三方片段），请确认已获得相关授权后再导出。
+              {hardBlocked
+                ? '素材权利状态为 UNKNOWN 或 RESTRICTED，按合规要求禁止绕过门禁直接导出。请补充授权证明或更换 CC/已授权素材。'
+                : '请确认已核验所有画面与配音授权、字幕同步误差 ≤ 300ms、并按要求填写 CC 署名信息。'}
             </DialogDescription>
           </DialogHeader>
-          <div className="mt-4 flex items-center gap-2 rounded-xl bg-[#edf9f4] px-3.5 py-2.5 text-xs font-medium text-[#0b6b5c]">
-            <Info className="h-4 w-4 shrink-0 text-[#0e9f8a]" />
-            <span>已确认后，方可继续导出</span>
+          <div
+            className={`mt-4 flex items-center gap-2 rounded-xl px-3.5 py-2.5 text-xs font-medium ${
+              hardBlocked ? 'bg-[#fff2f2] text-[#9e2b2b]' : 'bg-[#edf9f4] text-[#0b6b5c]'
+            }`}
+          >
+            <Info className={`h-4 w-4 shrink-0 ${hardBlocked ? 'text-[#cc3d3d]' : 'text-[#0e9f8a]'}`} />
+            <span>{hardBlocked ? '请修复素材权利状态后再试' : '确认后将提交导出任务'}</span>
           </div>
           <DialogFooter>
-            <DialogClose render={<Button variant="outline" />}>取消</DialogClose>
-            <Button onClick={onConfirm}>我已确认</Button>
+            <DialogClose render={<Button variant="outline" />}>关闭</DialogClose>
+            {hardBlocked ? (
+              onGoFixRights ? (
+                <Button
+                  variant="destructiveSolid"
+                  onClick={() => {
+                    onDialogOpenChange(false)
+                    onGoFixRights()
+                  }}
+                >
+                  前往素材中心修复
+                </Button>
+              ) : (
+                <Button disabled>已阻断导出</Button>
+              )
+            ) : (
+              <Button onClick={onConfirm}>确认并导出</Button>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>

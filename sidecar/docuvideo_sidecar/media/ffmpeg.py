@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 
 from ..config import Config
 from ..contracts import local_file, number, seconds_to_us
-from ..errors import require
+from ..errors import SidecarError, require
 from ..runner import ProcessRunner, check_cancel
 
 
@@ -21,7 +21,12 @@ class Media:
         self.run = runner or ProcessRunner()
 
     def available(self):
-        return all(shutil.which(tool) for tool in (self.config.ffmpeg, self.config.ffprobe))
+        try:
+            for tool in (self.config.ffmpeg, self.config.ffprobe):
+                self.run([tool, "-version"], timeout=2)
+        except (SidecarError, OSError):
+            return False
+        return True
 
     def probe(self, path, cancel_event=None):
         path = local_file(path)
@@ -140,7 +145,8 @@ class Media:
     def build_render_plan(self, source, edl, output, *, narration_path=None,
                           source_volume=0, narration_volume=1, source_audio_authorized=False,
                           srt_file=None, burn_subtitles=False, fade_sec=0, vertical=False,
-                          cancel_event=None):
+                          retime_narration=False, bgm_path=None, bgm_volume=0.15, bgm_fade_sec=0,
+                          bgm_authorized=False, cancel_event=None):
         info = self.probe(source, cancel_event)
         require(info["hasVideo"] and info["fps"] > 0, "Video stream required", "INVALID_MEDIA")
         duration = edl["outputDuration"]
@@ -150,44 +156,89 @@ class Media:
         number(fade_sec, 0, duration / 2, "fadeSec")
         require(not source_volume or source_audio_authorized is True,
                 "Source audio requires authorization", "RIGHTS_BLOCKED")
+        number(bgm_volume, 0, 1, "bgmVolume")
+        number(bgm_fade_sec, 0, duration / 2, "bgmFadeSec")
+        require(type(vertical) is bool, "vertical must be a boolean")
+        if bgm_path is not None:
+            require(bgm_authorized is True, "BGM requires authorization", "RIGHTS_BLOCKED")
+            bgm = self.probe(bgm_path, cancel_event)
+            require(bgm["hasAudio"] and not bgm["hasVideo"], "BGM must be an audio file", "INVALID_MEDIA")
         require(not burn_subtitles or srt_file, "Burn-in requires an SRT")
         require(all(clip["srcOut"] <= info["duration"] + 0.000001 for clip in edl["clips"]),
                 "EDL exceeds source media duration")
         args = ["-y", "-progress", "pipe:1", "-nostats", *self.local_input(source)]
         if narration_path:
             args += self.local_input(narration_path)
+        bgm_index = 1 + bool(narration_path)
+        if bgm_path is not None:
+            args += ["-stream_loop", "-1", *self.local_input(bgm_path)]
         if srt_file and not burn_subtitles:
             args += self.local_input(srt_file)
 
         graph, videos, audios = [], [], []
         use_source_audio = bool(source_volume and info["hasAudio"])
         rate = Fraction(info["frameRate"])
+        def retimed_audio(input_label, start, end, speed, length, label):
+            tempo = f",atempo={speed}" if speed != 1 else ""
+            graph.append(
+                f"{input_label}atrim=start={start}:end={end},asetpts=PTS-STARTPTS{tempo},"
+                f"apad=whole_dur={length},atrim=duration={length}{label}"
+            )
+
+        if use_source_audio:
+            graph.append(f"[0:a:0]aresample=48000:first_pts=0,apad=whole_dur={info['duration']}[sourceAudio]")
+        split_narration = narration_path and retime_narration and any(
+            clip.get("speed", 1) != 1 for clip in edl["clips"]
+        )
+        if split_narration:
+            baseline_duration = round(sum(c["srcOut"] - c["srcIn"] for c in edl["clips"]), 6)
+            graph.append(f"[1:a:0]asetpts=PTS-STARTPTS,aresample=48000:first_pts=0,"
+                         f"apad=whole_dur={baseline_duration}[narrationInput]")
+        # Each filter output pad has one consumer.
+        clip_count = len(edl["clips"])
+        if use_source_audio:
+            graph.append(f"[sourceAudio]asplit={clip_count}" + "".join(
+                f"[sourceAudio{i}]" for i in range(clip_count)))
+        if split_narration:
+            graph.append(f"[narrationInput]asplit={clip_count}" + "".join(
+                f"[narrationInput{i}]" for i in range(clip_count)))
+
+        narration_cursor = 0
+        narration_clips = []
         for i, clip in enumerate(edl["clips"]):
             start, end = clip["srcIn"], clip["srcOut"]
+            speed = number(clip.get("speed", 1), 0.5, 2, "clip speed")
+            length = round(clip["outputOut"] - clip["outputIn"], 6)
             frames = round(clip["outputOut"] * rate) - round(clip["outputIn"] * rate)
             require(frames > 0, "Kept clip is shorter than one output frame")
             label = f"[v{i}]"
             graph.append(
                 f"[0:{info['videoStreamIndex']}]setpts=PTS-STARTPTS,"
-                f"trim=start={start}:end={end},setpts=PTS-STARTPTS,fps={rate},"
+                f"trim=start={start}:end={end},setpts=(PTS-STARTPTS)/{speed},fps={rate},"
                 f"tpad=stop_mode=clone:stop={frames},trim=end_frame={frames}{label}"
             )
             videos.append(label)
             if use_source_audio:
                 audio_label = f"[a{i}]"
-                length = round(end - start, 6)
-                graph.append(
-                    f"[0:a:0]aresample=48000:first_pts=0,"
-                    f"atrim=start={start}:end={end},asetpts=PTS-STARTPTS,"
-                    f"apad=whole_dur={length},atrim=duration={length}{audio_label}"
-                )
+                retimed_audio(f"[sourceAudio{i}]", start, end, speed, length, audio_label)
                 audios.append(audio_label)
+            if split_narration:
+                narration_end = round(narration_cursor + end - start, 6)
+                narration_label = f"[n{i}]"
+                retimed_audio(f"[narrationInput{i}]", narration_cursor, narration_end,
+                              speed, length, narration_label)
+                narration_clips.append(narration_label)
+                narration_cursor = narration_end
 
         # Compute video timestamps on the cumulative output frame grid.
         graph.append("".join(videos) + f"concat=n={len(videos)}:v=1:a=0[vjoined]")
         filters = [f"setpts=N/({rate}*TB)"]
         if vertical:
-            filters.append("crop=w=trunc(min(iw\\,ih*9/16)/2)*2:h=trunc(min(ih\\,iw*16/9)/2)*2")
+            filters += [
+                "scale=1080:1920:force_original_aspect_ratio=increase:"
+                "force_divisible_by=2:reset_sar=1",
+                "crop=1080:1920", "setsar=1",
+            ]
         filters.append("pad=ceil(iw/2)*2:ceil(ih/2)*2")
         if fade_sec:
             filters += [f"fade=t=in:d={fade_sec}", f"fade=t=out:st={duration - fade_sec}:d={fade_sec}"]
@@ -201,14 +252,27 @@ class Media:
                          f"volume={source_volume}[original]")
             audio_labels.append("[original]")
         if narration_path:
-            graph.append(f"[1:a:0]asetpts=PTS-STARTPTS,volume={narration_volume},"
+            narration_input = "[1:a:0]asetpts=PTS-STARTPTS"
+            if narration_clips:
+                narration_input = "".join(narration_clips) + f"concat=n={clip_count}:v=0:a=1"
+            graph.append(f"{narration_input},volume={narration_volume},"
                          f"apad,atrim=duration={duration}[narration]")
-            audio_labels.append("[narration]")
-        if len(audio_labels) == 2:
-            graph.append("".join(audio_labels) + "amix=inputs=2:duration=longest:normalize=0[mix]")
+            audio_labels.insert(0, "[narration]")
+        if bgm_path is not None:
+            bgm_filter = f"[{bgm_index}:a:0]asetpts=PTS-STARTPTS,volume={bgm_volume},atrim=duration={duration}"
+            if bgm_fade_sec:
+                bgm_filter += (f",afade=t=in:d={bgm_fade_sec},"
+                               f"afade=t=out:st={duration - bgm_fade_sec}:d={bgm_fade_sec}")
+            graph.append(bgm_filter + "[bgm]")
+            audio_labels.append("[bgm]")
+        if len(audio_labels) > 1:
+            graph.append("".join(audio_labels) +
+                         f"amix=inputs={len(audio_labels)}:duration=longest:normalize=0[mix]")
             audio_labels = ["[mix]"]
         if audio_labels:
             audio_filters = [f"atrim=duration={duration}"]
+            if bgm_path is not None:
+                audio_filters.append("alimiter=limit=0.95:level=0:latency=1")
             if fade_sec:
                 audio_filters += [
                     f"afade=t=in:d={fade_sec}", f"afade=t=out:st={duration - fade_sec}:d={fade_sec}"
@@ -221,7 +285,7 @@ class Media:
         if audio_labels:
             args += ["-map", "[audio]", "-c:a", "aac"]
         if srt_file and not burn_subtitles:
-            args += ["-map", f"{1 + bool(narration_path)}:s:0", "-c:s", "mov_text",
+            args += ["-map", f"{bgm_index + (bgm_path is not None)}:s:0", "-c:s", "mov_text",
                      "-metadata:s:s:0", "language=zho"]
         args += ["-map_metadata", "-1", "-map_chapters", "-1", "-movflags", "+faststart",
                  "-t", str(duration), str(Path(output).resolve())]

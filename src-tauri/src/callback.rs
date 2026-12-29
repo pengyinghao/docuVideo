@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -7,25 +9,53 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use crate::backup::canonicalize_best_effort;
 use crate::edl::build_edl_for_material;
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::models::{
-    ExportResultCallback, MaterialResultCallback, TaskCompleteCallback, TaskFailCallback,
-    TaskProgressCallback,
+    ExportResultCallback, MaterialResultCallback, RightsStatus, TaskCompleteCallback,
+    TaskFailCallback, TaskProgressCallback,
 };
 use crate::repo::Repository;
 use crate::tasks::TaskService;
 
 pub const INTERNAL_TOKEN_HEADER: &str = "x-internal-token";
 
-/// Connection info passed to the Python sidecar via environment variables
-/// (`DOCUVIDEO_CALLBACK_URL`, `DOCUVIDEO_CALLBACK_TOKEN`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Connection info passed ONLY to the native Python sidecar via environment variables
+/// (`DOCUVIDEO_CALLBACK_URL`, `DOCUVIDEO_CALLBACK_TOKEN`). Token is redacted in Debug logs.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallbackEndpointInfo {
     pub base_url: String,
     pub port: u16,
     pub token: String,
+}
+
+impl fmt::Debug for CallbackEndpointInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallbackEndpointInfo")
+            .field("base_url", &self.base_url)
+            .field("port", &self.port)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Safe public callback endpoint info exposed via IPC (strictly NO token).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallbackEndpointPublicInfo {
+    pub base_url: String,
+    pub port: u16,
+}
+
+impl From<&CallbackEndpointInfo> for CallbackEndpointPublicInfo {
+    fn from(info: &CallbackEndpointInfo) -> Self {
+        Self {
+            base_url: info.base_url.clone(),
+            port: info.port,
+        }
+    }
 }
 
 /// Optional stdio NDJSON envelope sharing the exact same dispatcher as HTTP callbacks.
@@ -65,20 +95,119 @@ pub enum StdioCallbackMessage {
 }
 
 /// Single-writer dispatcher that handles all Python sidecar read/write callbacks into SQLite.
+/// Enforces constant-time token verification, allowed root path sandboxing, and rights checks.
 #[derive(Clone)]
 pub struct CallbackDispatcher {
     repo: Repository,
     tasks: TaskService,
     token: String,
+    allowed_roots: Vec<PathBuf>,
 }
 
 impl CallbackDispatcher {
     pub fn new(repo: Repository, tasks: TaskService, token: String) -> Self {
-        Self { repo, tasks, token }
+        let data_dir = repo.db().data_dir().to_path_buf();
+        Self {
+            repo,
+            tasks,
+            token,
+            allowed_roots: vec![data_dir],
+        }
+    }
+
+    pub fn with_allowed_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.allowed_roots = roots;
+        self
     }
 
     pub fn token(&self) -> &str {
         &self.token
+    }
+
+    fn effective_allowed_roots(&self) -> Vec<PathBuf> {
+        let mut roots = self.allowed_roots.clone();
+        if let Ok(settings) = self.repo.get_settings() {
+            for raw in [settings.output_dir, settings.cache_dir] {
+                if let Some(p) = expand_home_path(&raw) {
+                    roots.push(p);
+                }
+            }
+        }
+        roots
+    }
+
+    fn validate_callback_path(&self, raw: &str, label: &str) -> AppResult<()> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::validation(format!("{label} cannot be empty")));
+        }
+        let path = Path::new(trimmed);
+        if !path.is_absolute() {
+            return Err(AppError::validation(format!(
+                "{label} must be an absolute path"
+            )));
+        }
+        for comp in path.components() {
+            if matches!(comp, Component::ParentDir) {
+                return Err(AppError::validation(format!(
+                    "{label} must not contain '..' traversal segments"
+                )));
+            }
+        }
+        let canonical = canonicalize_best_effort(path)?;
+        let roots = self.effective_allowed_roots();
+        let allowed = roots.iter().any(|root| {
+            canonicalize_best_effort(root)
+                .map(|cr| canonical.starts_with(&cr))
+                .unwrap_or(false)
+        });
+        if !allowed {
+            return Err(AppError::unauthorized(format!(
+                "{label} '{}' escapes controlled application directories",
+                canonical.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn apply_material_result_checked(
+        &self,
+        material_id: &str,
+        cb: MaterialResultCallback,
+    ) -> AppResult<serde_json::Value> {
+        if let Some(ref fp) = cb.file_path {
+            self.validate_callback_path(fp, "material filePath")?;
+        }
+        let mat = self.repo.apply_material_result(material_id, cb)?;
+        Ok(serde_json::to_value(mat)?)
+    }
+
+    fn apply_export_result_checked(
+        &self,
+        export_id: &str,
+        cb: ExportResultCallback,
+    ) -> AppResult<serde_json::Value> {
+        let existing = self.repo.get_export(export_id)?;
+        if cb.status.trim() == "completed" {
+            let settings = self.repo.get_settings()?;
+            if settings.rights_gate_enabled {
+                let mat = self.repo.get_material(&existing.material_id)?;
+                if matches!(
+                    mat.rights_status,
+                    RightsStatus::Unknown | RightsStatus::Restricted
+                ) {
+                    return Err(AppError::rights_blocked(format!(
+                        "Export '{export_id}' blocked: material rights status is '{}'",
+                        mat.rights_status.as_str()
+                    )));
+                }
+            }
+        }
+        if let Some(ref pkg) = cb.package_path {
+            self.validate_callback_path(pkg, "export packagePath")?;
+        }
+        let exp = self.repo.apply_export_result(export_id, cb)?;
+        Ok(serde_json::to_value(exp)?)
     }
 
     /// Dispatches a single NDJSON line from Python sidecar stdout/stdio into SQLite.
@@ -100,13 +229,9 @@ impl CallbackDispatcher {
             StdioCallbackMessage::MaterialResult {
                 material_id,
                 payload,
-            } => {
-                let mat = self.repo.apply_material_result(&material_id, payload)?;
-                Ok(serde_json::to_value(mat)?)
-            }
+            } => self.apply_material_result_checked(&material_id, payload),
             StdioCallbackMessage::ExportResult { export_id, payload } => {
-                let exp = self.repo.apply_export_result(&export_id, payload)?;
-                Ok(serde_json::to_value(exp)?)
+                self.apply_export_result_checked(&export_id, payload)
             }
         }
     }
@@ -126,7 +251,10 @@ impl CallbackDispatcher {
             );
         }
 
-        if provided_token != Some(self.token.as_str()) {
+        let token_ok = provided_token
+            .map(|t| constant_time_eq(t.as_bytes(), self.token.as_bytes()))
+            .unwrap_or(false);
+        if !token_ok {
             let err = AppError::unauthorized("Missing or invalid X-Internal-Token header");
             return (401, serde_json::to_value(err).unwrap_or_default());
         }
@@ -164,14 +292,12 @@ impl CallbackDispatcher {
             ("POST", ["internal", "v1", "materials", material_id, "result"]) => {
                 serde_json::from_str::<MaterialResultCallback>(body)
                     .map_err(AppError::from)
-                    .and_then(|cb| self.repo.apply_material_result(material_id, cb))
-                    .and_then(|v| Ok(serde_json::to_value(v)?))
+                    .and_then(|cb| self.apply_material_result_checked(material_id, cb))
             }
             ("POST", ["internal", "v1", "exports", export_id, "result"]) => {
                 serde_json::from_str::<ExportResultCallback>(body)
                     .map_err(AppError::from)
-                    .and_then(|cb| self.repo.apply_export_result(export_id, cb))
-                    .and_then(|v| Ok(serde_json::to_value(v)?))
+                    .and_then(|cb| self.apply_export_result_checked(export_id, cb))
             }
             _ => Err(AppError::not_found("internal_route", &format!("{method} {clean_path}"))),
         };
@@ -349,12 +475,43 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn expand_home_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        std::env::var("HOME")
+            .ok()
+            .map(|h| PathBuf::from(h).join(rest))
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
 fn error_code_to_http_status(code: ErrorCode) -> u16 {
     match code {
         ErrorCode::Unauthorized => 401,
         ErrorCode::NotFound => 404,
-        ErrorCode::InvalidTransition | ErrorCode::Conflict | ErrorCode::BudgetBlocked => 409,
-        ErrorCode::ValidationError | ErrorCode::RightsBlocked => 400,
+        ErrorCode::InvalidTransition
+        | ErrorCode::Conflict
+        | ErrorCode::BudgetBlocked
+        | ErrorCode::DuplicateAsset => 409,
+        ErrorCode::ValidationError
+        | ErrorCode::RightsBlocked
+        | ErrorCode::VoiceUnverified
+        | ErrorCode::QualityBlocked => 400,
         _ => 500,
     }
 }

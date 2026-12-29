@@ -196,7 +196,7 @@ impl TaskService {
             &task.stage,
             task.status,
             task.progress,
-            Some("任务已恢复运行".to_string()),
+            Some("任务已重新加入队列，等待单槽调度".to_string()),
         )?;
         Ok(task)
     }
@@ -214,7 +214,9 @@ impl TaskService {
     }
 
     pub fn retry(&self, task_id: &str) -> AppResult<TaskRecord> {
-        let new_task = self.repo.retry_task(task_id)?;
+        let new_task = self
+            .repo
+            .retry_task_with_queue_limit(task_id, Some(self.queue_limit))?;
         self.emit_event(
             &new_task.id,
             &new_task.stage,
@@ -226,20 +228,57 @@ impl TaskService {
     }
 
     /// Applies an incremental progress callback reported by the Python sidecar.
+    /// Deduplicates callbacks with persisted `(task_id, seq)` keys (RV-01 / D05).
     pub fn apply_progress_callback(
         &self,
         task_id: &str,
         cb: TaskProgressCallback,
     ) -> AppResult<TaskRecord> {
-        let next_status = cb.status.unwrap_or(TaskStatus::Running);
-        let updated = self.repo.update_task_progress(
-            task_id,
-            next_status,
-            cb.stage.as_deref(),
-            Some(cb.progress),
-            cb.model_used.as_deref(),
-            cb.payload,
-        )?;
+        let effective_seq = cb.seq.or_else(|| {
+            cb.payload
+                .as_ref()
+                .and_then(|p| p.get("seq"))
+                .and_then(|v| v.as_u64())
+        });
+        if !self
+            .repo
+            .record_callback_event_if_new(task_id, effective_seq, "progress")?
+        {
+            return self.repo.get_task(task_id);
+        }
+
+        let existing = self.repo.get_task(task_id)?;
+        let next_status = cb.status.unwrap_or(existing.status);
+        // Ignore late non-terminal progress callbacks once task is already terminal.
+        if matches!(
+            existing.status,
+            TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
+        ) {
+            return Ok(existing);
+        }
+        let updated = if next_status == TaskStatus::Cancelled {
+            self.repo.transition_task_status_with_cost(
+                task_id,
+                TaskStatus::Cancelled,
+                cb.stage.as_deref(),
+                Some(cb.progress),
+                Some("CANCELLED".to_string()),
+                cb.message.clone(),
+                None,
+            )?
+        } else {
+            self.repo.update_task_progress(
+                task_id,
+                next_status,
+                cb.stage.as_deref(),
+                Some(cb.progress),
+                cb.model_used.as_deref(),
+                cb.payload,
+            )?
+        };
+        if let Some(seq_val) = effective_seq {
+            let _ = self.repo.update_task_sidecar_cursor(task_id, seq_val);
+        }
         self.emit_event(
             &updated.id,
             &updated.stage,
@@ -257,6 +296,16 @@ impl TaskService {
         task_id: &str,
         cb: TaskCompleteCallback,
     ) -> AppResult<TaskRecord> {
+        if !self
+            .repo
+            .record_callback_event_if_new(task_id, cb.seq, "complete")?
+        {
+            return self.repo.get_task(task_id);
+        }
+        let existing = self.repo.get_task(task_id)?;
+        if existing.status == TaskStatus::Completed {
+            return Ok(existing);
+        }
         let updated = self.repo.update_task_progress_with_cost(
             task_id,
             TaskStatus::Completed,
@@ -266,6 +315,9 @@ impl TaskService {
             cb.result_payload,
             cb.actual_cost,
         )?;
+        if let Some(seq_val) = cb.seq {
+            let _ = self.repo.update_task_sidecar_cursor(task_id, seq_val);
+        }
         self.emit_event(
             &updated.id,
             &updated.stage,
@@ -283,6 +335,16 @@ impl TaskService {
         task_id: &str,
         cb: TaskFailCallback,
     ) -> AppResult<TaskRecord> {
+        if !self
+            .repo
+            .record_callback_event_if_new(task_id, cb.seq, "fail")?
+        {
+            return self.repo.get_task(task_id);
+        }
+        let existing = self.repo.get_task(task_id)?;
+        if matches!(existing.status, TaskStatus::Failed | TaskStatus::Cancelled) {
+            return Ok(existing);
+        }
         let updated = self.repo.transition_task_status_with_cost(
             task_id,
             TaskStatus::Failed,
@@ -292,6 +354,9 @@ impl TaskService {
             Some(cb.error_message.clone()),
             cb.actual_cost,
         )?;
+        if let Some(seq_val) = cb.seq {
+            let _ = self.repo.update_task_sidecar_cursor(task_id, seq_val);
+        }
         self.emit_event(
             &updated.id,
             &updated.stage,

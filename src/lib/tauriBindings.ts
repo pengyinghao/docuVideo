@@ -16,11 +16,15 @@ export type ErrorCode =
   | 'MIGRATION_ERROR'
   | 'MODEL_MISSING'
   | 'MEMORY_INSUFFICIENT'
+  | 'INFERENCE_UNAVAILABLE'
   | 'SIDECAR_NOT_FOUND'
   | 'SIDECAR_UNAVAILABLE'
   | 'UNAUTHORIZED'
   | 'RIGHTS_BLOCKED'
+  | 'VOICE_UNVERIFIED'
+  | 'QUALITY_BLOCKED'
   | 'BUDGET_BLOCKED'
+  | 'DUPLICATE_ASSET'
   | 'NOT_IMPLEMENTED'
   | 'IO_ERROR'
   | 'INTERNAL_ERROR'
@@ -103,6 +107,7 @@ export interface Project {
   isFavorite: boolean
   budgetUsed: number
   budgetLimit: number
+  styleVersion?: number
   createdAt: string
   updatedAt: string
 }
@@ -233,6 +238,8 @@ export interface Material {
   errorMessage: string | null
   rightsStatus: RightsStatus
   fingerprint: string | null
+  rawFingerprint?: string | null
+  publishedFingerprint?: string | null
   filePath: string | null
   metadata: Record<string, unknown>
   createdAt: string
@@ -396,6 +403,9 @@ export interface VoicePreset {
   sampleText: string
   sourceModel: string
   isBuiltin: boolean
+  available?: boolean
+  rightsVerified?: boolean
+  licenseStatus?: string
   params: Record<string, unknown>
   createdAt: string
 }
@@ -423,12 +433,21 @@ export interface RustAppSettings {
   defaultEmotionLevel: number
   outputDir: string
   cacheDir: string
+  modelsRoot?: string | null
+  whisperModelPath?: string | null
+  piperModelPath?: string | null
   sidecarBinaryPath: string | null
   ffmpegBinaryPath: string | null
   maxHeavyConcurrency: number
   rightsGateEnabled: boolean
   episodeBudgetLimit: number
   monthlyBudgetLimit: number
+  exportSpeed?: number
+  exportVertical?: boolean
+  bgmPath?: string | null
+  bgmVolume?: number
+  bgmFadeSec?: number
+  bgmApproved?: boolean
 }
 
 export type TaskBudgetState = 'none' | 'reserved' | 'settled' | 'released'
@@ -456,6 +475,9 @@ export interface TaskRecord {
   budgetState?: TaskBudgetState
   interrupted?: boolean
   checkpoint?: Record<string, unknown>
+  sidecarTaskId?: string | null
+  lastCallbackSeq?: number
+  sidecarCursorSeq?: number
   createdAt: string
   updatedAt: string
 }
@@ -489,6 +511,8 @@ export interface BackupRecord {
   sizeBytes: number
   integrityStatus: string
   note: string
+  mediaManifestCount?: number
+  mediaArchiveIncluded?: boolean
   createdAt: string
 }
 
@@ -534,6 +558,7 @@ export interface ExportRecord {
   id: string
   projectId: string
   materialId: string
+  taskId?: string | null
   format: string
   packagePath: string
   status: string
@@ -543,8 +568,107 @@ export interface ExportRecord {
   aiDisclosure: boolean
   aiDisclosureText: string
   publishStatus: PublishStatus
+  speed?: number
+  vertical?: boolean
+  bgmPath?: string | null
+  bgmVolume?: number
+  bgmFadeSec?: number
+  bgmApproved?: boolean
   metadata: Record<string, unknown>
   createdAt: string
+}
+
+export interface ExportOptionsInput {
+  speed?: number
+  vertical?: boolean
+  bgmPath?: string
+  bgmVolume?: number
+  bgmFadeSec?: number
+  bgmApproved?: boolean
+  timing?: 'output' | 'beforeSpeed'
+  burnSubtitles?: boolean
+  sourceVolume?: number
+  narrationVolume?: number
+  fadeSec?: number
+}
+
+export interface YoutubeCandidate {
+  id: string
+  title: string | null
+  durationSec: number | null
+  thumbnail: string | null
+  uploader: string | null
+  webpageUrl: string
+  rightsStatus: string
+  license?: string | null
+  width?: number | null
+  height?: number | null
+}
+
+export interface StyleProfile {
+  id: string
+  projectId: string
+  version: number
+  scores: {
+    pacing?: number | null
+    speechPacing?: number | null
+    shotPacing?: number | null
+    audioStyle?: number | null
+    [key: string]: number | null | undefined
+  }
+  features: {
+    durationSec?: number
+    cutCount?: number
+    shotCount?: number
+    avgShotDurationSec?: number
+    activeAudioRatio?: number
+    silenceRatio?: number
+    speechCharsPerSec?: number | null
+    speechRatio?: number | null
+    speechCoverageRatio?: number
+    unclassifiedActiveAudioRatio?: number
+    narrationRatio?: number | null
+    ambientRatio?: number | null
+    musicRatio?: number | null
+    subtitles?: string
+    visualStyle?: string
+    sceneThreshold?: number
+    sampleTextStats?: {
+      charCount: number
+      sentenceCount: number
+      avgSentenceChars: number | null
+    } | null
+    videos?: Array<{
+      path?: string
+      durationSec?: number
+      cutCount?: number
+      shotCount?: number
+      avgShotDurationSec?: number
+      hasAudioTrack?: boolean
+      activeAudioSec?: number
+      speechSec?: number | null
+      speechCharCount?: number | null
+      speechCharsPerSec?: number | null
+      speechDetected?: boolean
+      speechEngine?: string | null
+    }>
+    [key: string]: unknown
+  }
+  confidence: number
+  engine: string
+  notes: string[]
+  fallbackCodes: string[]
+  sourceVideos: string[]
+  createdAt: string
+}
+
+export interface StyleProgressEvent {
+  projectId: string
+  taskId: string
+  stage: string
+  progress: number
+  status: string
+  message: string
 }
 
 export interface ExportPlaceholderResult {
@@ -565,22 +689,152 @@ export interface SidecarStatusInfo {
   lastExitCode: number | null
 }
 
+export interface RuntimeServiceStatus {
+  name: string
+  endpoint: string
+  state: SidecarState
+  pid: number | null
+  reachable: boolean
+  healthy: boolean
+  latencyMs: number
+  models: string[]
+  message: string
+}
+
 export interface SidecarHealth {
   endpoint: string
   healthy: boolean
+  version?: string | null
+  ffmpegOk?: boolean
+  modelsReady?: boolean
+  vlmReady?: boolean | null
+  llmReady?: boolean | null
+  ttsReady?: boolean | null
+  asrReady?: boolean | null
+  ollama?: RuntimeServiceStatus | null
+  bridge?: RuntimeServiceStatus | null
   latencyMs: number
   payload: Record<string, unknown>
   message: string
 }
 
+export interface ExportTaskStartResult {
+  export: ExportRecord
+  task: TaskRecord
+  packageDir: string
+}
+
+export interface ReconcileReport {
+  checkedTaskIds: string[]
+  updatedTaskIds: string[]
+  recoveredToQueueIds: string[]
+  failedTaskIds: string[]
+}
+
 export interface CallbackEndpointInfo {
   baseUrl: string
   port: number
-  token: string
 }
 
 export const EVENT_TASK_PROGRESS = 'task://progress'
 export const EVENT_SIDECAR_LOG = 'sidecar://log'
+export const EVENT_MODEL_PROGRESS = 'model://progress'
+export const EVENT_STYLE_PROGRESS = 'style://progress'
+
+export type ModelRole = 'vlm' | 'llm' | 'asr' | 'tts'
+export type ModelInstallStatus =
+  | 'missing'
+  | 'partial'
+  | 'installed'
+  | 'invalid'
+  | 'downloading'
+  | 'verifying'
+  | 'deleting'
+  | 'cancelled'
+  | 'failed'
+
+export interface ModelFileInfo {
+  name?: string
+  path?: string | null
+  sizeBytes: number
+  sha256?: string | null
+  exists?: boolean | null
+  downloaded?: boolean | null
+}
+
+export interface ModelItem {
+  id: string
+  role: ModelRole | string
+  name: string
+  description: string
+  required: boolean
+  license: string
+  source: string
+  version: string
+  totalBytes: number
+  installed: boolean
+  status: ModelInstallStatus | string
+  installedBytes: number
+  files: ModelFileInfo[]
+  ollamaModel?: string | null
+  ollamaImported?: boolean | null
+  missingFiles?: string[]
+  invalidFiles?: string[]
+  sha256Verified?: boolean | null
+  errorMessage?: string | null
+  progress?: number | null
+  stage?: string | null
+  taskId?: string | null
+}
+
+export interface ModelsListResponse {
+  modelsRoot: string
+  diskFreeBytes: number
+  totalInstalledBytes: number
+  sidecarAvailable: boolean
+  subdirs: string[]
+  message?: string | null
+  models: ModelItem[]
+}
+
+export interface ModelsDirInfo {
+  modelsRoot: string
+  defaultModelsRoot: string
+  isDefault: boolean
+  subdirs: string[]
+  diskFreeBytes: number
+  totalInstalledBytes: number
+}
+
+export interface ModelStatusSummary {
+  modelsRoot: string
+  sidecarAvailable: boolean
+  requiredTotal: number
+  requiredInstalled: number
+  missingRequiredIds: string[]
+  missingRequiredNames: string[]
+  allRequiredReady: boolean
+  totalInstalledBytes: number
+  diskFreeBytes: number
+  message: string
+}
+
+export interface ModelProgressEvent {
+  modelId: string
+  taskId: string
+  stage: string
+  progress: number
+  status: ModelInstallStatus | string
+  message: string
+  error?: string | null
+}
+
+export interface ModelActionResult {
+  modelId: string
+  taskId: string
+  status: string
+  message: string
+}
 
 export interface TaskProgressEvent {
   taskId: string
@@ -620,6 +874,28 @@ export interface TauriCommands {
   update_material_status: { args: { input: UpdateMaterialStatusInput }; result: Material }
   update_material_metadata: { args: { input: UpdateMaterialMetadataInput }; result: Material }
   retry_crawl: { args: { materialId: string }; result: RetryCrawlResult }
+  search_youtube_candidates: {
+    args: { query: string; limit?: number; projectId?: string }
+    result: YoutubeCandidate[]
+  }
+  parse_youtube_url: { args: { url: string }; result: YoutubeCandidate }
+  pick_files: {
+    args: { kind: 'video' | 'audio' | 'image'; multiple?: boolean }
+    result: string[]
+  }
+  pick_file: { args: { kind: 'video' | 'audio' | 'image' }; result: string | null }
+  run_style_training: {
+    args: {
+      projectId: string
+      videoPaths: string[]
+      sampleText?: string
+      useModel?: boolean
+      allowFallback?: boolean
+    }
+    result: StyleProfile
+  }
+  list_style_profiles: { args: { projectId: string }; result: StyleProfile[] }
+  get_latest_style_profile: { args: { projectId: string }; result: StyleProfile | null }
   list_workbench_segments: { args: { materialId: string }; result: WorkbenchSummary }
   set_segment_status: {
     args: { segmentId: string; status: SegmentStatus }
@@ -680,10 +956,53 @@ export interface TauriCommands {
     }
     result: ExportPlaceholderResult
   }
+  start_export_task: {
+    args: {
+      projectId: string
+      materialId: string
+      outputDir?: string
+      publishMeta?: PublishMetadataInput
+      quality?: Record<string, unknown>
+      render?: Record<string, unknown>
+      cues?: unknown[]
+      exportOptions?: ExportOptionsInput
+    }
+    result: ExportTaskStartResult
+  }
+  trigger_material_crawl: {
+    args: { materialId: string }
+    result: TaskRecord
+  }
+  trigger_workbench_analyze: {
+    args: { materialId: string }
+    result: TaskRecord
+  }
+  generate_segment_voice: {
+    args: {
+      segmentId: string
+      text: string
+      voiceId?: string
+      regenerate?: boolean
+    }
+    result: TaskRecord
+  }
+  reconcile_tasks: {
+    args: Record<string, never>
+    result: ReconcileReport
+  }
   update_export_metadata: { args: { input: UpdateExportMetadataInput }; result: ExportRecord }
-  get_sidecar_status: { args: { name?: string }; result: SidecarStatusInfo }
-  start_sidecar: { args: { name?: string; args?: string[] }; result: SidecarStatusInfo }
-  stop_sidecar: { args: { name?: string }; result: SidecarStatusInfo }
+  get_sidecar_status: { args: Record<string, never>; result: SidecarStatusInfo }
+  start_sidecar: { args: Record<string, never>; result: SidecarStatusInfo }
+  stop_sidecar: { args: Record<string, never>; result: SidecarStatusInfo }
   check_sidecar_health: { args: Record<string, never>; result: SidecarHealth }
   get_callback_endpoint: { args: Record<string, never>; result: CallbackEndpointInfo | null }
+  get_models_dir: { args: Record<string, never>; result: ModelsDirInfo }
+  set_models_dir: { args: { path: string }; result: ModelsDirInfo }
+  list_models: { args: Record<string, never>; result: ModelsListResponse }
+  get_model_status: { args: Record<string, never>; result: ModelStatusSummary }
+  download_model: { args: { modelId: string }; result: ModelActionResult }
+  cancel_model_download: { args: { modelId: string }; result: ModelActionResult }
+  delete_model: { args: { modelId: string }; result: ModelActionResult }
+  verify_model: { args: { modelId: string }; result: ModelActionResult }
+  open_models_dir: { args: Record<string, never>; result: string }
 }

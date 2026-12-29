@@ -5,12 +5,16 @@ pub mod db;
 pub mod device;
 pub mod edl;
 pub mod error;
+pub mod executor;
+pub mod file_picker;
 pub mod migrations;
+pub mod model_manager;
 pub mod models;
 pub mod repo;
 pub mod secrets;
 pub mod seed;
 pub mod sidecar;
+pub mod sidecar_client;
 pub mod state;
 pub mod state_machine;
 pub mod tasks;
@@ -25,6 +29,8 @@ use crate::callback::InternalCallbackServer;
 use crate::db::{
     default_app_data_dir, legacy_app_data_dir, resolve_and_migrate_app_data_dir, Database,
 };
+use crate::executor::TaskExecutor;
+use crate::model_manager::{ModelManager, TauriModelProgressEmitter};
 use crate::repo::Repository;
 use crate::secrets::{default_secret_backend, SecretService};
 use crate::seed::seed_demo_data;
@@ -55,14 +61,33 @@ pub fn run() {
             let _ = tasks.recover_on_startup();
             let sidecar = SidecarManager::new();
             let log_forwarder = Arc::new(TauriLogForwarder::new(app.handle().clone()));
+            let model_emitter = Arc::new(TauriModelProgressEmitter::new(app.handle().clone()));
+            let resource_dir = app.path().resource_dir().ok();
+            let model_manager = ModelManager::new(
+                data_dir.clone(),
+                resource_dir.clone(),
+                repo.clone(),
+                sidecar.clone(),
+                Some(log_forwarder.clone()),
+                model_emitter,
+            );
+            let executor = TaskExecutor::new(
+                repo.clone(),
+                tasks.clone(),
+                data_dir.clone(),
+                String::new(),
+            );
 
             let app_state = AppState::new(
                 data_dir,
+                resource_dir,
                 repo.clone(),
                 tasks.clone(),
+                executor.clone(),
                 backups,
                 secrets,
                 sidecar,
+                model_manager,
                 Some(log_forwarder),
             );
 
@@ -74,7 +99,30 @@ pub fn run() {
             .map_err(|e| std::io::Error::other(e.to_string()))?;
             app_state.set_callback_server(cb_server);
 
+            // Best-effort auto-start of the sole trusted docuvideo-engine sidecar.
+            // Failure only logs/retains `stopped` state and never blocks window launch.
+            let _ = app_state.auto_start_sidecar_on_startup();
+
             app.manage(app_state);
+            // Enforce min window size, light theme, and matching mint background on the native window layer
+            // so WKWebView never flashes black edges during live resize and cannot shrink below 1280x800.
+            if let Some(main_window) = app.get_webview_window("main") {
+                if let Err(err) =
+                    main_window.set_min_size(Some(tauri::LogicalSize::new(1280.0, 800.0)))
+                {
+                    tracing::warn!("failed to set main window min size: {err}");
+                }
+                if let Err(err) =
+                    main_window.set_background_color(Some(tauri::window::Color(239, 247, 243, 255)))
+                {
+                    tracing::warn!("failed to set main window background color: {err}");
+                }
+                if let Err(err) = main_window.set_theme(Some(tauri::Theme::Light)) {
+                    tracing::warn!("failed to set main window theme: {err}");
+                }
+            }
+            // Poll sidecar health asynchronously, then reconcile running tasks, sync voices, and drain queue.
+            commands::spawn_post_start_reconcile(executor);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -98,6 +146,13 @@ pub fn run() {
             commands::update_material_status,
             commands::update_material_metadata,
             commands::retry_crawl,
+            commands::search_youtube_candidates,
+            commands::parse_youtube_url,
+            commands::pick_files,
+            commands::pick_file,
+            commands::run_style_training,
+            commands::list_style_profiles,
+            commands::get_latest_style_profile,
             commands::list_workbench_segments,
             commands::set_segment_status,
             commands::delete_segment,
@@ -135,12 +190,26 @@ pub fn run() {
             commands::list_secret_keys,
             commands::list_exports,
             commands::export_package_placeholder,
+            commands::start_export_task,
             commands::update_export_metadata,
+            commands::trigger_material_crawl,
+            commands::trigger_workbench_analyze,
+            commands::generate_segment_voice,
+            commands::reconcile_tasks,
             commands::get_sidecar_status,
             commands::start_sidecar,
             commands::stop_sidecar,
             commands::check_sidecar_health,
             commands::get_callback_endpoint,
+            commands::get_models_dir,
+            commands::set_models_dir,
+            commands::list_models,
+            commands::get_model_status,
+            commands::download_model,
+            commands::cancel_model_download,
+            commands::delete_model,
+            commands::verify_model,
+            commands::open_models_dir,
         ])
         .build(tauri::generate_context!())
         .expect("error while building docuVideo Tauri application")

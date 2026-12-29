@@ -5,9 +5,12 @@ import random
 import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.error import URLError
+from urllib.request import ProxyHandler, Request, build_opener
 from urllib.parse import parse_qs, urlsplit
 
-from ..contracts import local_file
+from ..callback import NoRedirect
+from ..contracts import local_file, validate_id
 from ..errors import SidecarError, require
 from ..media.ffmpeg import publish_file
 from ..runner import CommandFailed, check_cancel
@@ -41,14 +44,40 @@ def fingerprint(path, cancel_event=None):
 
 
 def validate_rights(rights, *, platform=False):
-    status = str(rights.get("status", "")).upper()
-    require(status in ("AUTHORIZED", "OWNED", "LICENSED", "CC")
-            and rights.get("evidenceRef") and rights.get("scopeApproved") is True
+    require(isinstance(rights, dict), "Authorization snapshot required", "RIGHTS_BLOCKED")
+    status = rights.get("status")
+    evidence = rights.get("evidenceRef")
+    require(isinstance(status, str) and status.upper() in ("AUTHORIZED", "OWNED", "LICENSED", "CC")
+            and isinstance(evidence, str) and evidence.strip() and rights.get("scopeApproved") is True
             and rights.get("validNow") is True,
             "Applicable, current use authorization is required", "RIGHTS_BLOCKED")
     if platform:
         require(rights.get("platformPathApproved") is True,
                 "Platform acquisition path requires approval", "RIGHTS_BLOCKED")
+
+
+def resource_validator(url):
+    """Probe signed YouTube media URLs without forwarding credentials or following redirects."""
+    parsed = urlsplit(url)
+    if (parsed.scheme != "https" or not parsed.hostname
+            or not parsed.hostname.endswith(".googlevideo.com") or parsed.port not in (None, 443)
+            or parsed.username or parsed.password):
+        return None
+    try:
+        with build_opener(ProxyHandler({}), NoRedirect()).open(
+            Request(url, method="HEAD"), timeout=3,
+        ) as response:
+            return response.headers.get("ETag") or response.headers.get("Last-Modified")
+    except (URLError, OSError):
+        return None
+
+
+def checkpoint_record(marker):
+    try:
+        record = json.loads(marker.read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+    return record if isinstance(record, dict) else {}
 
 
 def classify(stderr):
@@ -80,7 +109,7 @@ class Ingest:
         self.attempts = attempts
         self.max_bytes = max_bytes
 
-    def _run(self, url, args, cancel_event, on_line=None):
+    def _run(self, url, args, cancel_event, on_line=None, *, timeout=None):
         try:
             return self.media.run([
                 self.media.config.yt_dlp, "--ignore-config", "--no-cache-dir",
@@ -90,7 +119,7 @@ class Ingest:
                 "--extractor-retries", "0",
                 *args, "--", url,
             ], cancel_event=cancel_event, on_line=on_line, missing_code="YTDLP_NOT_FOUND",
-                timeout=self.timeout)
+                timeout=self.timeout if timeout is None else min(timeout, self.timeout))
         except CommandFailed as exc:
             raise classify(exc.stderr) from exc
         except SidecarError as exc:
@@ -105,8 +134,55 @@ class Ingest:
             "id", "title", "duration", "thumbnail", "uploader", "license", "width", "height",
         )} | {"sourceUrl": url}
 
+    def search(self, query, limit=10, *, project_id=None, cancel_event=None):
+        require(isinstance(query, str) and 0 < len(query.strip()) <= 200
+                and all(char.isprintable() for char in query.strip()), "Invalid search query")
+        require(type(limit) is int and 1 <= limit <= 20, "limit must be an integer from 1 to 20")
+        if project_id is not None:
+            validate_id(project_id, "projectId")
+        try:
+            raw = self._run(f"ytsearch{limit}:{query.strip()}", [
+                "--yes-playlist", "--simulate", "--flat-playlist",
+                "--print", "%(.{id,title,duration,thumbnail,channel,uploader})j",
+            ], cancel_event, timeout=30)
+            candidates, seen = [], set()
+            for line in raw.splitlines():
+                entry = json.loads(line)
+                if not isinstance(entry, dict):
+                    continue
+                identifier = entry.get("id")
+                if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", identifier):
+                    continue
+                if identifier in seen:
+                    continue
+                seen.add(identifier)
+                title = entry.get("title")
+                uploader = entry.get("uploader") or entry.get("channel")
+                duration = entry.get("duration")
+                thumbnail = entry.get("thumbnail")
+                candidates.append({
+                    "id": identifier, "title": title[:300] if isinstance(title, str) else None,
+                    "uploader": uploader[:200] if isinstance(uploader, str) else None,
+                    "durationSec": duration if type(duration) in (int, float) and 0 <= duration <= 1e9 else None,
+                    "thumbnail": thumbnail if isinstance(thumbnail, str) and re.fullmatch(
+                        r"https://[A-Za-z0-9-]+\.ytimg\.com/[^\s]{1,1024}", thumbnail
+                    ) else f"https://i.ytimg.com/vi/{identifier}/hqdefault.jpg",
+                    "webpageUrl": f"https://www.youtube.com/watch?v={identifier}",
+                    "rightsStatus": "unknown",
+                })
+                if len(candidates) == limit:
+                    break
+        except ValueError as exc:
+            raise classify("") from exc
+        except SidecarError as exc:
+            if exc.code == "INGEST_LOGIN_REQUIRED":
+                raise classify("unavailable") from exc
+            raise
+        return {"candidates": candidates}
+
     def download(self, url, dest, progress_cb=None, cancel_event=None, *, rights,
-                 known_fingerprints=(), known_source_ids=(), resume_identity=None):
+                 known_fingerprints=(), known_source_ids=(), resume_identity=None,
+                 known_raw_fingerprints=()):
         from threading import Event
 
         validate_rights(rights, platform=True)
@@ -118,16 +194,19 @@ class Ingest:
         require(not dest.exists(), "Destination exists", "INVALID_TRANSITION")
         dest.parent.mkdir(parents=True, exist_ok=True)
         checkpoint = dest.with_name(f".{dest.name}.download")
+        require(not checkpoint.is_symlink(), "Unsafe acquisition checkpoint", "PATH_FORBIDDEN")
         checkpoint.mkdir(exist_ok=True)
+        require(not any(item.is_symlink() for item in checkpoint.iterdir()),
+                "Unsafe acquisition checkpoint contents", "PATH_FORBIDDEN")
         with (checkpoint / "active").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 require(False, "Acquisition already running for destination", "INVALID_TRANSITION")
             return self._download(url, dest, checkpoint, progress_cb, cancel_event,
-                                  known_fingerprints, resume_identity)
+                                  known_fingerprints, resume_identity, known_raw_fingerprints)
 
-    def _download(self, url, dest, checkpoint, progress, cancel, known, resume_identity):
+    def _download(self, url, dest, checkpoint, progress, cancel, known, resume_identity, known_raw):
         marker, staged = checkpoint / "identity", checkpoint / "video"
         selector = ["-f", "bestvideo[acodec=none][protocol=https]"]
         size_options = []
@@ -145,21 +224,27 @@ class Ingest:
                     require(type(size) is int and 0 < size <= self.max_bytes,
                             "A known video-only size within the smoke-test limit is required",
                             "INGEST_SIZE_LIMIT")
-                # The core can supply a validated Range/validator snapshot. A signed
-                # URL change or an unverified Range path invalidates the checkpoint.
+                expected = resume_identity.get("validator") if isinstance(resume_identity, dict) else None
                 resumable = (
-                    isinstance(resume_identity, dict) and resume_identity.get("rangeSupported") is True
-                    and resume_identity.get("validator")
+                    isinstance(expected, str) and bool(expected)
+                    and resume_identity.get("rangeSupported") is True
                     and resume_identity.get("sourceUrl") == url
                     and resume_identity.get("formatId") == info["format_id"]
                 )
-                identity = hashlib.sha256(json.dumps([
-                    url, info["url"], info["format_id"], info.get("filesize"), resume_identity,
-                ], sort_keys=True).encode()).hexdigest()
-                if not resumable or not marker.exists() or marker.read_text() != identity:
+                actual = resource_validator(info["url"]) if resumable else None
+                recorded = checkpoint_record(marker)
+                recorded_validator = recorded.get("validator")
+                verified = bool(actual and actual == expected
+                                and recorded_validator in (None, actual))
+                mismatch = bool((actual and not verified)
+                                or (recorded_validator and recorded_validator != expected))
+                identity = [url, info["url"], info["format_id"], info.get("filesize"), expected]
+                if not resumable or mismatch or recorded.get("identity") != identity:
                     for item in checkpoint.glob("video*"):
                         item.unlink()
-                marker.write_text(identity)
+                marker.write_text(json.dumps({"identity": identity, "validator": actual or (
+                    recorded_validator if recorded.get("identity") == identity else None
+                )}))
                 require(re.fullmatch(r"[A-Za-z0-9_.-]+", info["format_id"]), "Invalid video format")
 
                 def on_line(line):
@@ -181,17 +266,21 @@ class Ingest:
                     cleaned = Path(work) / "picture.mkv"
                     self.media.ffmpeg([
                         *self.media.local_input(staged), "-map", f"0:{media['videoStreamIndex']}",
-                        "-c:v", "copy", "-map_metadata", "-1", "-map_chapters", "-1", str(cleaned),
+                        "-c:v", "copy", "-fflags", "+bitexact", "-map_metadata", "-1",
+                        "-map_chapters", "-1", str(cleaned),
                     ], cancel_event=cancel)
-                    # Hash the acquired bytes: remuxer-generated container IDs can vary.
-                    digest = fingerprint(staged, cancel)
-                    require(digest not in known, "Duplicate media fingerprint", "DUPLICATE_ASSET")
+                    raw_digest = fingerprint(staged, cancel)
+                    digest = fingerprint(cleaned, cancel)
+                    require(digest not in known and raw_digest not in known_raw,
+                            "Duplicate media fingerprint", "DUPLICATE_ASSET")
                     media = self.media.validate_video(cleaned, cancel)
                     check_cancel(cancel)
                     publish_file(cleaned, dest)
                 staged.unlink()
                 marker.unlink()
-                return self._result(dest, digest, media)
+                return self._result(dest, digest, media, raw_digest, verified) | {
+                    "sourceId": url.rsplit("=", 1)[-1], "validator": actual,
+                }
             except SidecarError as exc:
                 if exc.code in ("INGEST_NETWORK", "INGEST_RATE_LIMITED") and attempt + 1 < self.attempts:
                     retry_after = (exc.detail or {}).get("retryAfterSec", 0)
@@ -209,8 +298,6 @@ class Ingest:
         validate_rights(rights)
         path = local_file(path)
         media = self.media.validate_video(path, cancel_event)
-        digest = fingerprint(path, cancel_event)
-        require(digest not in known_fingerprints, "Duplicate media fingerprint", "DUPLICATE_ASSET")
         dest = Path(dest).resolve()
         dest.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=dest.parent) as work:
@@ -219,11 +306,17 @@ class Ingest:
                 while data := source.read(1024 * 1024):
                     check_cancel(cancel_event)
                     target.write(data)
+            digest = fingerprint(staged, cancel_event)
+            require(digest not in known_fingerprints, "Duplicate media fingerprint", "DUPLICATE_ASSET")
             check_cancel(cancel_event)
             publish_file(staged, dest)
         return self._result(dest, digest, media)
 
     @staticmethod
-    def _result(dest, digest, media):
+    def _result(dest, digest, media, raw_digest=None, validator_verified=False):
         return {"materialStatus": "ready", "filePath": str(dest), "fingerprint": digest,
-                "durationSec": media["duration"], "metadata": media}
+                "rawFingerprint": raw_digest, "publishedFingerprint": digest,
+                "durationSec": media["duration"], "validatorVerified": validator_verified,
+                "metadata": media | {"rawFingerprint": raw_digest,
+                                     "publishedFingerprint": digest,
+                                     "validatorVerified": validator_verified}}

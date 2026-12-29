@@ -99,7 +99,7 @@ export function EpisodeToolbar({
         />
 
         <Select value={statusFilter} onValueChange={(v) => onStatusFilterChange(v ?? 'all')}>
-          <SelectTrigger>
+          <SelectTrigger aria-label="按集数状态筛选">
             <SelectValue>
               {statusFilter === 'all' ? '全部状态' : STATUS_LABELS[statusFilter as EpisodeStatus]}
             </SelectValue>
@@ -114,7 +114,7 @@ export function EpisodeToolbar({
         </Select>
 
         <Select value={sortBy} onValueChange={(v) => onSortByChange(v ?? 'publishedAt')}>
-          <SelectTrigger>
+          <SelectTrigger aria-label="集数排序方式">
             <SelectValue>{sortBy === 'publishedAt' ? '发布时间' : '视频时长'}</SelectValue>
           </SelectTrigger>
           <SelectContent>

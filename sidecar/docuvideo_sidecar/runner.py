@@ -85,6 +85,10 @@ class ProcessRunner:
                 os.killpg(child.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+            except PermissionError:
+                # macOS can report EPERM when the process group exits during cancellation.
+                if child.poll() is None:
+                    child.kill()
             child.wait()
             while stdout_reader.is_alive():
                 try:

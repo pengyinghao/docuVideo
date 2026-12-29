@@ -1,5 +1,6 @@
 import json
 import math
+import os
 import sys
 from difflib import SequenceMatcher
 from importlib.util import find_spec
@@ -9,6 +10,7 @@ from typing import Protocol
 
 from ..contracts import US, local_file, seconds_to_us
 from ..errors import SidecarError, require
+from ..models import models_root
 from ..media.edl import map_interval, source_to_output
 from ..runner import CommandFailed, ProcessRunner
 from .providers import provider_error
@@ -23,17 +25,20 @@ ASR_FILES = ("model.bin", "config.json", "tokenizer.json", "vocabulary.txt")
 
 
 def whisper_model_path(path, model):
-    if path:
-        return Path(path).expanduser()
-    if not model:
-        return None
+    preferred = Path(path).expanduser() if path else None
+    if whisper_files_present(preferred) or not re.fullmatch(r"[\w.-]+/[\w.-]+", model):
+        return preferred
     hub = Path.home() / ".cache/huggingface/hub"
     repo = hub / ("models--" + model.replace("/", "--"))
     ref = repo / "refs/main"
     if ref.is_file():
-        return repo / "snapshots" / ref.read_text().strip()
+        revision = ref.read_text().strip()
+        if re.fullmatch(r"[a-f0-9]{40}", revision):
+            snapshot = repo / "snapshots" / revision
+            if whisper_files_present(snapshot):
+                return snapshot
     snapshots = sorted((repo / "snapshots").glob("*"))
-    return next((p for p in snapshots if whisper_files_present(p)), None)
+    return next((p for p in snapshots if whisper_files_present(p)), preferred)
 
 
 def whisper_files_present(model):
@@ -42,20 +47,38 @@ def whisper_files_present(model):
 
 class FasterWhisperProvider:
     def __init__(self, model_path, model="", python=""):
-        self.model_path = whisper_model_path(model_path, model)
+        self.path = model_path
+        self.model = model
         self.python = python or sys.executable
 
+    @property
+    def model_path(self):
+        return whisper_model_path(self.path, self.model)
+
     def ready(self):
-        return (whisper_files_present(self.model_path)
-                and (Path(self.python).is_file() if self.python != sys.executable
-                     else not getattr(sys, "frozen", False) and find_spec("faster_whisper") is not None))
+        if not whisper_files_present(self.model_path):
+            return False
+        if self.python == sys.executable:
+            return not getattr(sys, "frozen", False) and find_spec("faster_whisper") is not None
+        try:
+            ProcessRunner()([
+                self.python, "-B", "-c",
+                "from importlib.util import find_spec; "
+                "raise SystemExit(find_spec('faster_whisper') is None "
+                "or find_spec('docuvideo_sidecar') is None)",
+            ], missing_code="MODEL_MISSING", timeout=2)
+        except (SidecarError, OSError):
+            return False
+        return True
 
     def transcribe(self, path, cancel_event=None):
-        require(self.ready(), "Complete local faster-whisper weights and runtime required", "MODEL_MISSING")
+        require(self.ready(), "Download the faster-whisper model and install the local ASR runtime", "MODEL_MISSING")
         try:
             data = ProcessRunner()([self.python, "-m", "docuvideo_sidecar.asr_worker", str(self.model_path.resolve()),
                                     str(local_file(path))], timeout=180, cancel_event=cancel_event,
-                                   missing_code="MODEL_MISSING")
+                                   missing_code="MODEL_MISSING",
+                                   env=os.environ | {"HF_HUB_OFFLINE": "1", "HF_HOME": str(
+                                       models_root() / "asr/.hf")})
             return json.loads(data)
         except CommandFailed as exc:
             raise provider_error(exc.stderr) from exc
@@ -195,6 +218,7 @@ def align_segment(media, payload, *, provider=None, cancel_event=None):
         duration = info["duration"]
     offset = payload.get("outputStart", 0)
     limit = payload.get("clipDuration")
+    speed = 1
     if "edl" in payload:
         from ..media.edl import from_request
 
@@ -203,15 +227,35 @@ def align_segment(media, payload, *, provider=None, cancel_event=None):
         offset = source_to_output(edl, source_start)
         require(offset is not None, "Subtitle clip start is removed")
         clip = next(c for c in edl["clips"] if c["srcIn"] <= source_start < c["srcOut"])
-        remaining = (seconds_to_us(clip["srcOut"]) - seconds_to_us(source_start)) / US
+        speed = clip["speed"]
+        if duration is not None:
+            duration = seconds_to_us(duration) / US / speed
+        remaining = clip["outputOut"] - offset
         limit = remaining if limit is None else min(remaining, limit)
     cues = align_fallback(payload["text"], duration, output_start=offset, max_duration=limit)
     transcription = None
     review = None
     anchored = 0
-    if payload.get("checkAsr") is True:
+    requested_asr = payload.get("checkAsr")
+    automatic_asr = requested_asr is None and path and provider and provider.ready()
+    fallback_code = None
+    if requested_asr is True or automatic_asr:
         require(path and provider, "ASR requires local model and narration audio", "MODEL_MISSING")
-        transcription = provider.transcribe(local_file(path), cancel_event)
+        try:
+            transcription = provider.transcribe(local_file(path), cancel_event)
+        except SidecarError as exc:
+            if requested_asr is True or exc.code not in (
+                "MODEL_MISSING", "MEMORY_INSUFFICIENT", "INFERENCE_UNAVAILABLE",
+            ):
+                raise
+            fallback_code = exc.code
+    if transcription is not None:
+        if speed != 1:
+            transcription = [cue | {"start": cue["start"] / speed, "end": cue["end"] / speed,
+                                    "words": [word | {"start": word["start"] / speed,
+                                                      "end": word["end"] / speed}
+                                              for word in cue.get("words", [])]}
+                             for cue in transcription]
         baseline = cues.copy()
         anchored = anchor_to_asr(cues, transcription, offset, duration)
         review = sync_review(baseline, transcription, offset, anchored_cues=cues)
@@ -225,7 +269,8 @@ def align_segment(media, payload, *, provider=None, cancel_event=None):
                          for cue in transcription]
     return {"cues": cues, "alignment": "asrAnchored" if anchored else "durationWeighted",
             "forcedAlignment": {"code": "NOT_IMPLEMENTED"}, "needsReview": True,
-            "asrCues": transcription, "syncReview": review}
+            "asrCues": transcription, "syncReview": review,
+            **({"asrFallbackCode": fallback_code} if fallback_code else {})}
 
 
 def remap_cues(cues, edl):

@@ -11,19 +11,23 @@ use crate::models::{
     ExportPlaceholderResult, ExportRecord, ExportResultCallback, Material, MaterialResultCallback,
     MaterialStatus, Project, PublishMetadataInput, PublishStatus, QueueEpisodesInput, QueueState,
     ReasonType, RetryCrawlResult, RightsStatus, ScriptLine, SegmentStatus, SegmentSnapshotInput,
-    SplitSegmentResult, StartupRecoveryReport, TaskBudgetState, TaskKind, TaskRecord, TaskStatus,
-    UpdateCategoryInput, UpdateEpisodeInput, UpdateExportMetadataInput,
+    SplitSegmentResult, StartupRecoveryReport, StyleProfile, TaskBudgetState, TaskKind, TaskRecord,
+    TaskStatus, UpdateCategoryInput, UpdateEpisodeInput, UpdateExportMetadataInput,
     UpdateMaterialMetadataInput, UpdateMaterialStatusInput, VoicePreset, WorkbenchSegment,
     WorkbenchSummary,
 };
 use crate::state_machine::{
-    count_script_chars, detect_de_ai_flags, validate_material_transition,
-    validate_segment_transition, validate_task_retryable, validate_task_transition,
+    count_script_chars, detect_de_ai_flags, validate_export_result_status,
+    validate_material_transition, validate_segment_transition, validate_task_retryable,
+    validate_task_transition,
 };
 use crate::time_util::{format_mmss, now_iso8601};
 
 const APP_SETTINGS_KEY: &str = "app_settings";
-const TASK_SELECT_COLS: &str = "id, project_id, material_id, kind, status, stage, progress, model_used, error_code, error_message, attempt, idempotency_key, started_at, finished_at, payload_json, created_at, updated_at, priority, queue_seq, reserved_budget, actual_cost, budget_state, interrupted, checkpoint_json";
+const TASK_SELECT_COLS: &str = "id, project_id, material_id, kind, status, stage, progress, model_used, error_code, error_message, attempt, idempotency_key, started_at, finished_at, payload_json, created_at, updated_at, priority, queue_seq, reserved_budget, actual_cost, budget_state, interrupted, checkpoint_json, sidecar_task_id, last_callback_seq, sidecar_cursor_seq";
+const MATERIAL_SELECT_COLS: &str = "id, project_id, category_id, episode_id, source_url, title, duration_sec, thumbnail, status, progress, error_message, rights_status, fingerprint, raw_fingerprint, published_fingerprint, file_path, metadata_json, created_at, updated_at";
+const EXPORT_SELECT_COLS: &str = "id, project_id, material_id, task_id, format, package_path, status, title, tags_json, cover_path, ai_disclosure, ai_disclosure_text, publish_status, speed, vertical, bgm_path, bgm_volume, bgm_fade_sec, bgm_approved, metadata_json, created_at";
+const STYLE_PROFILE_SELECT_COLS: &str = "id, project_id, version, scores_json, features_json, confidence, engine, notes_json, fallback_codes_json, source_videos_json, created_at";
 
 /// Repository wrapping all SQLite CRUD operations and state-machine invariants.
 #[derive(Clone)]
@@ -47,7 +51,7 @@ impl Repository {
     pub fn list_projects(&self) -> AppResult<Vec<Project>> {
         let conn = self.db.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT id, name, group_name, avatar, is_favorite, budget_used, budget_limit, created_at, updated_at
+            "SELECT id, name, group_name, avatar, is_favorite, budget_used, budget_limit, style_version, created_at, updated_at
              FROM projects
              ORDER BY is_favorite DESC, created_at ASC",
         )?;
@@ -62,7 +66,7 @@ impl Repository {
     pub fn get_project(&self, project_id: &str) -> AppResult<Project> {
         let conn = self.db.lock()?;
         conn.query_row(
-            "SELECT id, name, group_name, avatar, is_favorite, budget_used, budget_limit, created_at, updated_at
+            "SELECT id, name, group_name, avatar, is_favorite, budget_used, budget_limit, style_version, created_at, updated_at
              FROM projects WHERE id = ?1",
             params![project_id],
             map_project,
@@ -88,7 +92,7 @@ impl Repository {
             .unwrap_or_else(|| if is_favorite { "favorite" } else { "recent" }.to_string());
         let avatar = input
             .avatar
-            .unwrap_or_else(|| "/images/cat-docu.png".to_string());
+            .unwrap_or_else(|| "/images/cat-docu.webp".to_string());
         let now = now_iso8601();
 
         let conn = self.db.lock()?;
@@ -116,6 +120,7 @@ impl Repository {
             is_favorite,
             budget_used: 0.0,
             budget_limit,
+            style_version: 0,
             created_at: now.clone(),
             updated_at: now,
         })
@@ -195,7 +200,7 @@ impl Repository {
             .cover
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "/images/cat-docu.png".to_string());
+            .unwrap_or_else(|| "/images/cat-docu.webp".to_string());
         let style_version = input
             .style_version
             .map(|s| s.trim().to_string())
@@ -613,37 +618,37 @@ impl Repository {
         let mut items = Vec::new();
         match (project_id, status) {
             (Some(pid), Some(st)) => {
-                let mut stmt = conn.prepare(
-                    "SELECT id, project_id, category_id, episode_id, source_url, title, duration_sec, thumbnail, status, progress, error_message, rights_status, fingerprint, file_path, metadata_json, created_at, updated_at
-                     FROM materials WHERE project_id = ?1 AND status = ?2 ORDER BY created_at DESC",
-                )?;
+                let sql = format!(
+                    "SELECT {MATERIAL_SELECT_COLS} FROM materials WHERE project_id = ?1 AND status = ?2 ORDER BY created_at DESC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
                 for row in stmt.query_map(params![pid, st.as_str()], map_material)? {
                     items.push(row??);
                 }
             }
             (Some(pid), None) => {
-                let mut stmt = conn.prepare(
-                    "SELECT id, project_id, category_id, episode_id, source_url, title, duration_sec, thumbnail, status, progress, error_message, rights_status, fingerprint, file_path, metadata_json, created_at, updated_at
-                     FROM materials WHERE project_id = ?1 ORDER BY created_at DESC",
-                )?;
+                let sql = format!(
+                    "SELECT {MATERIAL_SELECT_COLS} FROM materials WHERE project_id = ?1 ORDER BY created_at DESC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
                 for row in stmt.query_map(params![pid], map_material)? {
                     items.push(row??);
                 }
             }
             (None, Some(st)) => {
-                let mut stmt = conn.prepare(
-                    "SELECT id, project_id, category_id, episode_id, source_url, title, duration_sec, thumbnail, status, progress, error_message, rights_status, fingerprint, file_path, metadata_json, created_at, updated_at
-                     FROM materials WHERE status = ?1 ORDER BY created_at DESC",
-                )?;
+                let sql = format!(
+                    "SELECT {MATERIAL_SELECT_COLS} FROM materials WHERE status = ?1 ORDER BY created_at DESC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
                 for row in stmt.query_map(params![st.as_str()], map_material)? {
                     items.push(row??);
                 }
             }
             (None, None) => {
-                let mut stmt = conn.prepare(
-                    "SELECT id, project_id, category_id, episode_id, source_url, title, duration_sec, thumbnail, status, progress, error_message, rights_status, fingerprint, file_path, metadata_json, created_at, updated_at
-                     FROM materials ORDER BY created_at DESC",
-                )?;
+                let sql = format!(
+                    "SELECT {MATERIAL_SELECT_COLS} FROM materials ORDER BY created_at DESC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
                 for row in stmt.query_map([], map_material)? {
                     items.push(row??);
                 }
@@ -654,15 +659,11 @@ impl Repository {
 
     pub fn get_material(&self, material_id: &str) -> AppResult<Material> {
         let conn = self.db.lock()?;
-        conn.query_row(
-            "SELECT id, project_id, category_id, episode_id, source_url, title, duration_sec, thumbnail, status, progress, error_message, rights_status, fingerprint, file_path, metadata_json, created_at, updated_at
-             FROM materials WHERE id = ?1",
-            params![material_id],
-            map_material,
-        )
-        .optional()?
-        .transpose()?
-        .ok_or_else(|| AppError::not_found("material", material_id))
+        let sql = format!("SELECT {MATERIAL_SELECT_COLS} FROM materials WHERE id = ?1");
+        conn.query_row(&sql, params![material_id], map_material)
+            .optional()?
+            .transpose()?
+            .ok_or_else(|| AppError::not_found("material", material_id))
     }
 
     pub fn add_material_to_pool(&self, input: AddMaterialInput) -> AppResult<Material> {
@@ -850,14 +851,62 @@ impl Repository {
         self.get_material(&input.material_id)
     }
 
-    /// Updates material media fields (file_path, duration_sec, fingerprint, status, metadata)
+    /// Updates material media fields (file_path, duration_sec, raw/published fingerprints, status, metadata)
     /// when Python sidecar finishes crawling/probing a local media file.
+    /// Enforces task ownership (when `task_id` is supplied), resume validator checks, and project-level deduplication.
     pub fn apply_material_result(
         &self,
         material_id: &str,
         cb: MaterialResultCallback,
     ) -> AppResult<Material> {
         let existing = self.get_material(material_id)?;
+
+        // Validate optional task ownership if supplied by callback.
+        if let Some(ref tid) = cb.task_id {
+            let task = self.get_task(tid)?;
+            if task.project_id != existing.project_id {
+                return Err(AppError::validation(
+                    "Material callback task belongs to a different project",
+                ));
+            }
+            if let Some(ref task_mat_id) = task.material_id {
+                if task_mat_id != material_id {
+                    return Err(AppError::validation(
+                        "Material callback task is bound to a different material",
+                    ));
+                }
+            }
+        }
+
+        // Validate resume identity validator if both existing and callback specify one.
+        if let Some(ref cb_source_id) = cb.source_id {
+            if let Some(existing_source_id) = existing
+                .metadata
+                .get("sourceId")
+                .and_then(|v| v.as_str())
+            {
+                if existing_source_id != cb_source_id {
+                    return Err(AppError::conflict(format!(
+                        "Material resume sourceId mismatch: expected '{existing_source_id}', got '{cb_source_id}'"
+                    )));
+                }
+            }
+        }
+        if let Some(ref cb_validator) = cb.validator {
+            if let Some(existing_validator) = existing
+                .metadata
+                .get("resumeIdentity")
+                .and_then(|v| v.get("validator"))
+                .and_then(|v| v.as_str())
+            {
+                if existing_validator != cb_validator {
+                    return Err(AppError::conflict(
+                        "Material resume validator changed; restart download from zero",
+                    ));
+                }
+            }
+        }
+
         let next_status = cb.status.unwrap_or(existing.status);
         validate_material_transition(existing.status, next_status)?;
 
@@ -866,7 +915,35 @@ impl Repository {
             .map(|d| d.max(0.0))
             .unwrap_or(existing.duration_sec);
         let file_path = cb.file_path.or(existing.file_path);
-        let fingerprint = cb.fingerprint.or(existing.fingerprint);
+
+        // Published fingerprint is canonical for `materials.fingerprint` and project-level dedup.
+        let published_fp = cb
+            .published_fingerprint
+            .or(cb.fingerprint)
+            .or(existing.published_fingerprint)
+            .or(existing.fingerprint);
+        let raw_fp = cb.raw_fingerprint.or(existing.raw_fingerprint);
+
+        // Enforce project-level deduplication on published/raw fingerprints (excluding self).
+        if let Some(ref pfp) = published_fp {
+            let conn = self.db.lock()?;
+            let dup: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM materials
+                     WHERE project_id = ?1 AND id != ?2
+                       AND (published_fingerprint = ?3 OR fingerprint = ?3)
+                     LIMIT 1",
+                    params![existing.project_id, material_id, pfp],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(dup_id) = dup {
+                return Err(AppError::duplicate_asset(format!(
+                    "Duplicate published fingerprint matches existing material '{dup_id}'"
+                )));
+            }
+        }
+
         let progress = match next_status {
             MaterialStatus::Ready | MaterialStatus::Used => 100,
             _ => existing.progress,
@@ -877,24 +954,48 @@ impl Repository {
             }
             _ => None,
         };
-        let merged_meta = match cb.metadata {
+        let mut merged_meta = match cb.metadata {
             Some(new_meta) => merge_json_objects(existing.metadata, new_meta),
             None => existing.metadata,
         };
+        if let Some(obj) = merged_meta.as_object_mut() {
+            if let Some(ref rfp) = raw_fp {
+                obj.insert(
+                    "rawFingerprint".to_string(),
+                    serde_json::Value::String(rfp.clone()),
+                );
+            }
+            if let Some(ref pfp) = published_fp {
+                obj.insert(
+                    "publishedFingerprint".to_string(),
+                    serde_json::Value::String(pfp.clone()),
+                );
+            }
+            if let Some(ref sid) = cb.source_id {
+                obj.insert(
+                    "sourceId".to_string(),
+                    serde_json::Value::String(sid.clone()),
+                );
+            }
+        }
         let meta_json = serde_json::to_string(&merged_meta)?;
         let now = now_iso8601();
 
         let conn = self.db.lock()?;
         conn.execute(
             "UPDATE materials
-             SET status = ?1, progress = ?2, duration_sec = ?3, file_path = ?4, fingerprint = ?5, error_message = ?6, metadata_json = ?7, updated_at = ?8
-             WHERE id = ?9",
+             SET status = ?1, progress = ?2, duration_sec = ?3, file_path = ?4,
+                 fingerprint = ?5, raw_fingerprint = ?6, published_fingerprint = ?7,
+                 error_message = ?8, metadata_json = ?9, updated_at = ?10
+             WHERE id = ?11",
             params![
                 next_status.as_str(),
                 progress,
                 duration_sec,
                 file_path,
-                fingerprint,
+                published_fp,
+                raw_fp,
+                published_fp,
                 error_message,
                 meta_json,
                 now,
@@ -904,6 +1005,50 @@ impl Repository {
         drop(conn);
 
         self.get_material(material_id)
+    }
+
+    /// Returns known source IDs and published/raw fingerprints for project-level ingest deduplication.
+    pub fn list_project_dedup_sets(
+        &self,
+        project_id: &str,
+        exclude_material_id: Option<&str>,
+    ) -> AppResult<(Vec<String>, Vec<String>)> {
+        let conn = self.db.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, fingerprint, raw_fingerprint, published_fingerprint, metadata_json
+             FROM materials
+             WHERE project_id = ?1 AND status != 'discarded'",
+        )?;
+        let mut source_ids = Vec::new();
+        let mut fingerprints = Vec::new();
+        let rows = stmt.query_map(params![project_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        for r in rows {
+            let (id, fp, rfp, pfp, meta_str) = r?;
+            if exclude_material_id == Some(id.as_str()) {
+                continue;
+            }
+            for candidate in [fp, rfp, pfp].into_iter().flatten() {
+                if !candidate.is_empty() && !fingerprints.contains(&candidate) {
+                    fingerprints.push(candidate);
+                }
+            }
+            if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&meta_str) {
+                if let Some(sid) = meta.get("sourceId").and_then(|v| v.as_str()) {
+                    if !sid.is_empty() && !source_ids.contains(&sid.to_string()) {
+                        source_ids.push(sid.to_string());
+                    }
+                }
+            }
+        }
+        Ok((source_ids, fingerprints))
     }
 
     /// Stub crawl retry: validates material can re-enter `queued`, resets error, and enqueues a `crawl` task.
@@ -1538,7 +1683,7 @@ impl Repository {
     pub fn list_voice_presets(&self) -> AppResult<Vec<VoicePreset>> {
         let conn = self.db.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT id, name, gender_label, style_tag, description, sample_text, source_model, is_builtin, params_json, created_at
+            "SELECT id, name, gender_label, style_tag, description, sample_text, source_model, is_builtin, available, rights_verified, license_status, params_json, created_at
              FROM voice_presets
              ORDER BY is_builtin DESC, created_at ASC, id ASC",
         )?;
@@ -1547,6 +1692,166 @@ impl Repository {
             items.push(row??);
         }
         Ok(items)
+    }
+
+    pub fn get_voice_preset(&self, voice_id: &str) -> AppResult<VoicePreset> {
+        let conn = self.db.lock()?;
+        conn.query_row(
+            "SELECT id, name, gender_label, style_tag, description, sample_text, source_model, is_builtin, available, rights_verified, license_status, params_json, created_at
+             FROM voice_presets WHERE id = ?1",
+            params![voice_id],
+            map_voice_preset,
+        )
+        .optional()?
+        .transpose()?
+        .ok_or_else(|| AppError::not_found("voice_preset", voice_id))
+    }
+
+    /// Updates local voice availability & license metadata from sidecar `GET /voices`.
+    pub fn sync_voice_preset_status(
+        &self,
+        voice_id: &str,
+        available: bool,
+        rights_verified: bool,
+        license_status: &str,
+    ) -> AppResult<()> {
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE voice_presets
+             SET available = ?1, rights_verified = ?2, license_status = ?3
+             WHERE id = ?4",
+            params![
+                if available { 1_i32 } else { 0_i32 },
+                if rights_verified { 1_i32 } else { 0_i32 },
+                license_status,
+                voice_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Replaces a material's workbench segments from a `pipeline.segment` analysis result.
+    /// Per docs, all newly suggested segments start with status `keep` (human confirms deletion).
+    pub fn apply_analysis_segments(
+        &self,
+        material_id: &str,
+        suggested_segments: &[serde_json::Value],
+    ) -> AppResult<WorkbenchSummary> {
+        let material = self.get_material(material_id)?;
+        if suggested_segments.is_empty() {
+            return self.get_workbench_summary(material_id);
+        }
+        let now = now_iso8601();
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM workbench_segments WHERE material_id = ?1",
+            params![material_id],
+        )?;
+
+        for (i, item) in suggested_segments.iter().enumerate() {
+            let order = (i + 1) as i32;
+            let seg_id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("seg-{}", &Uuid::new_v4().simple().to_string()[..8]));
+            let src_in = item
+                .get("srcIn")
+                .or_else(|| item.get("startSec"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                .max(0.0);
+            let src_out = item
+                .get("srcOut")
+                .or_else(|| item.get("endSec"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(src_in + 1.0)
+                .max(src_in + 0.1);
+            let title = item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("分段 {order}"));
+            let scene_summary = item
+                .get("sceneSummary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let raw_reason_type = item
+                .get("reasonType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("keep");
+            let reason_type = ReasonType::from_str(raw_reason_type).unwrap_or(ReasonType::Keep);
+            let reason = item
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let raw_conf = item
+                .get("confidence")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(80.0);
+            let confidence = if raw_conf <= 1.0 {
+                (raw_conf * 100.0).round() as i32
+            } else {
+                raw_conf.round() as i32
+            }
+            .clamp(0, 100);
+            let ai_suggested_delete = item
+                .get("aiSuggestedDelete")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(reason_type != ReasonType::Keep);
+            let saved = if ai_suggested_delete {
+                (src_out - src_in).max(0.0)
+            } else {
+                0.0
+            };
+            let thumbnail = item
+                .get("thumbnail")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+
+            // Always start as `keep` so deletion requires explicit human confirmation.
+            tx.execute(
+                "INSERT INTO workbench_segments
+                 (id, project_id, material_id, idx, timeline_order, track, title, start_sec, end_sec, src_in_sec, src_out_sec, thumbnail, audio_src, scene_summary, reason_type, reason, confidence, estimated_saved_sec, ai_suggested_delete, is_kept, status, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?4, 'video', ?5, ?6, ?7, ?6, ?7, ?8, '', ?9, ?10, ?11, ?12, ?13, ?14, 1, 'keep', ?15, ?15)",
+                params![
+                    seg_id,
+                    material.project_id,
+                    material_id,
+                    order,
+                    title,
+                    src_in,
+                    src_out,
+                    thumbnail,
+                    scene_summary,
+                    reason_type.as_str(),
+                    reason,
+                    confidence,
+                    saved,
+                    if ai_suggested_delete { 1_i32 } else { 0_i32 },
+                    now
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        drop(conn);
+        self.get_workbench_summary(material_id)
+    }
+
+    pub fn update_segment_audio_src(&self, segment_id: &str, audio_src: &str) -> AppResult<WorkbenchSegment> {
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE workbench_segments SET audio_src = ?1, updated_at = ?2 WHERE id = ?3",
+            params![audio_src, now_iso8601(), segment_id],
+        )?;
+        drop(conn);
+        self.get_workbench_segment(segment_id)
     }
 
     // -----------------------------------------------------------------------
@@ -1570,11 +1875,13 @@ impl Repository {
     }
 
     pub fn update_settings(&self, settings: AppSettings) -> AppResult<AppSettings> {
-        if settings.local_inference_url.trim().is_empty() {
+        let url_trimmed = settings.local_inference_url.trim();
+        if url_trimmed.is_empty() {
             return Err(AppError::validation(
                 "localInferenceUrl cannot be empty",
             ));
         }
+        validate_loopback_http_url(url_trimmed, "localInferenceUrl")?;
         if settings.local_service_port == 0 {
             return Err(AppError::validation(
                 "localServicePort must be between 1 and 65535",
@@ -1587,6 +1894,33 @@ impl Repository {
         }
         if settings.episode_budget_limit < 0.0 || settings.monthly_budget_limit < 0.0 {
             return Err(AppError::validation("Budget limits cannot be negative"));
+        }
+        validate_settings_path(&settings.output_dir, "outputDir", false)?;
+        validate_settings_path(&settings.cache_dir, "cacheDir", false)?;
+        if let Some(ref mr) = settings.models_root {
+            if !mr.trim().is_empty() {
+                validate_settings_path(mr, "modelsRoot", false)?;
+            }
+        }
+        if let Some(ref wp) = settings.whisper_model_path {
+            if !wp.trim().is_empty() {
+                validate_settings_path(wp, "whisperModelPath", false)?;
+            }
+        }
+        if let Some(ref pp) = settings.piper_model_path {
+            if !pp.trim().is_empty() {
+                validate_settings_path(pp, "piperModelPath", false)?;
+            }
+        }
+        if let Some(ref sp) = settings.sidecar_binary_path {
+            if !sp.trim().is_empty() {
+                validate_settings_path(sp, "sidecarBinaryPath", false)?;
+            }
+        }
+        if let Some(ref fp) = settings.ffmpeg_binary_path {
+            if !fp.trim().is_empty() {
+                validate_settings_path(fp, "ffmpegBinaryPath", true)?;
+            }
         }
 
         let json = serde_json::to_string(&settings)?;
@@ -1992,7 +2326,55 @@ impl Repository {
     }
 
     pub fn resume_task(&self, task_id: &str) -> AppResult<TaskRecord> {
-        self.transition_task_status(task_id, TaskStatus::Running, None, None, None)
+        // Resume MUST re-enter the `queued` state so the single-slot scheduler enforces concurrency (RV-04 / D06).
+        self.transition_task_status(task_id, TaskStatus::Queued, None, None, None)
+    }
+
+    pub fn record_callback_event_if_new(
+        &self,
+        task_id: &str,
+        seq: Option<u64>,
+        event_kind: &str,
+    ) -> AppResult<bool> {
+        let Some(seq_val) = seq else {
+            return Ok(true);
+        };
+        let seq_i64 = seq_val as i64;
+        let conn = self.db.lock()?;
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO task_callback_events (task_id, seq, event_kind, received_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![task_id, seq_i64, event_kind, now_iso8601()],
+        )?;
+        if inserted > 0 {
+            conn.execute(
+                "UPDATE tasks SET last_callback_seq = MAX(last_callback_seq, ?1) WHERE id = ?2",
+                params![seq_i64, task_id],
+            )?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn set_task_sidecar_id(&self, task_id: &str, sidecar_task_id: &str) -> AppResult<()> {
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE tasks SET sidecar_task_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![sidecar_task_id, now_iso8601(), task_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_task_sidecar_cursor(&self, task_id: &str, cursor_seq: u64) -> AppResult<()> {
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE tasks
+             SET sidecar_cursor_seq = MAX(sidecar_cursor_seq, ?1), updated_at = ?2
+             WHERE id = ?3",
+            params![cursor_seq as i64, now_iso8601(), task_id],
+        )?;
+        Ok(())
     }
 
     pub fn cancel_task(&self, task_id: &str) -> AppResult<TaskRecord> {
@@ -2002,6 +2384,14 @@ impl Repository {
     /// Retrying a failed/cancelled task creates a fresh `queued` attempt record and keeps the old record intact (docs/14).
     /// If the previous task had a reserved budget amount, it is re-checked and reserved atomically.
     pub fn retry_task(&self, task_id: &str) -> AppResult<TaskRecord> {
+        self.retry_task_with_queue_limit(task_id, None)
+    }
+
+    pub fn retry_task_with_queue_limit(
+        &self,
+        task_id: &str,
+        queue_limit: Option<usize>,
+    ) -> AppResult<TaskRecord> {
         let prev = self.get_task(task_id)?;
         validate_task_retryable(prev.status)?;
 
@@ -2019,6 +2409,23 @@ impl Repository {
 
         let mut conn = self.db.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if let Some(limit) = queue_limit {
+            let queued_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE status = 'queued'",
+                [],
+                |row| row.get(0),
+            )?;
+            if queued_count as usize >= limit {
+                return Err(AppError::conflict(format!(
+                    "Task queue limit reached ({queued_count}/{limit})"
+                ))
+                .with_details(serde_json::json!({
+                    "queuedCount": queued_count,
+                    "queueLimit": limit,
+                })));
+            }
+        }
 
         let budget_state = if prev.reserved_budget > 0.0 {
             let (budget_used, project_limit): (f64, f64) = tx.query_row(
@@ -2324,18 +2731,18 @@ impl Repository {
         let conn = self.db.lock()?;
         let mut items = Vec::new();
         if let Some(pid) = project_id {
-            let mut stmt = conn.prepare(
-                "SELECT id, project_id, material_id, format, package_path, status, title, tags_json, cover_path, ai_disclosure, ai_disclosure_text, publish_status, metadata_json, created_at
-                 FROM exports WHERE project_id = ?1 ORDER BY created_at DESC",
-            )?;
+            let sql = format!(
+                "SELECT {EXPORT_SELECT_COLS} FROM exports WHERE project_id = ?1 ORDER BY created_at DESC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             for row in stmt.query_map(params![pid], map_export)? {
                 items.push(row??);
             }
         } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, project_id, material_id, format, package_path, status, title, tags_json, cover_path, ai_disclosure, ai_disclosure_text, publish_status, metadata_json, created_at
-                 FROM exports ORDER BY created_at DESC",
-            )?;
+            let sql = format!(
+                "SELECT {EXPORT_SELECT_COLS} FROM exports ORDER BY created_at DESC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             for row in stmt.query_map([], map_export)? {
                 items.push(row??);
             }
@@ -2345,15 +2752,11 @@ impl Repository {
 
     pub fn get_export(&self, export_id: &str) -> AppResult<ExportRecord> {
         let conn = self.db.lock()?;
-        conn.query_row(
-            "SELECT id, project_id, material_id, format, package_path, status, title, tags_json, cover_path, ai_disclosure, ai_disclosure_text, publish_status, metadata_json, created_at
-             FROM exports WHERE id = ?1",
-            params![export_id],
-            map_export,
-        )
-        .optional()?
-        .transpose()?
-        .ok_or_else(|| AppError::not_found("export", export_id))
+        let sql = format!("SELECT {EXPORT_SELECT_COLS} FROM exports WHERE id = ?1");
+        conn.query_row(&sql, params![export_id], map_export)
+            .optional()?
+            .transpose()?
+            .ok_or_else(|| AppError::not_found("export", export_id))
     }
 
     /// Updates publish/cover metadata (title, tags, cover_path, AI disclosure, publish_status) on an export record.
@@ -2406,17 +2809,55 @@ impl Repository {
     }
 
     /// Updates an export record with rendered artifact paths & metadata reported by Python sidecar.
+    /// Strictly validates allowed terminal status values, task ownership, and artifact existence (RV-01/RV-02).
     pub fn apply_export_result(
         &self,
         export_id: &str,
         cb: ExportResultCallback,
     ) -> AppResult<ExportRecord> {
         let existing = self.get_export(export_id)?;
-        let status = cb.status.trim();
-        if status.is_empty() {
-            return Err(AppError::validation("Export status cannot be empty"));
+        let status = validate_export_result_status(&cb.status)?;
+
+        // Verify export's material still belongs to the same project.
+        let mat = self.get_material(&existing.material_id)?;
+        if mat.project_id != existing.project_id {
+            return Err(AppError::validation(
+                "Export material does not belong to export project",
+            ));
         }
+
+        // Verify task ownership if export or callback references a task.
+        if let Some(ref cb_tid) = cb.task_id {
+            if let Some(ref bound_tid) = existing.task_id {
+                if bound_tid != cb_tid {
+                    return Err(AppError::validation(format!(
+                        "Export '{export_id}' belongs to task '{bound_tid}', not '{cb_tid}'"
+                    )));
+                }
+            }
+            let task = self.get_task(cb_tid)?;
+            if task.project_id != existing.project_id {
+                return Err(AppError::validation(
+                    "Export callback task belongs to a different project",
+                ));
+            }
+        }
+
         let package_path = cb.package_path.unwrap_or(existing.package_path);
+        if status == "completed" {
+            let pkg = std::path::Path::new(&package_path);
+            if !pkg.exists() {
+                return Err(AppError::validation(format!(
+                    "Completed export package path does not exist: {package_path}"
+                )));
+            }
+            if pkg.is_dir() && !pkg.join("video.mp4").is_file() {
+                return Err(AppError::validation(format!(
+                    "Completed export package directory is missing video.mp4: {package_path}"
+                )));
+            }
+        }
+
         let merged_meta = match cb.metadata {
             Some(new_meta) => merge_json_objects(existing.metadata, new_meta),
             None => existing.metadata,
@@ -2425,12 +2866,132 @@ impl Repository {
 
         let conn = self.db.lock()?;
         conn.execute(
-            "UPDATE exports SET status = ?1, package_path = ?2, metadata_json = ?3 WHERE id = ?4",
-            params![status, package_path, meta_json, export_id],
+            "UPDATE exports SET status = ?1, package_path = ?2, metadata_json = ?3, task_id = COALESCE(task_id, ?4) WHERE id = ?5",
+            params![status, package_path, meta_json, cb.task_id, export_id],
         )?;
         drop(conn);
 
         self.get_export(export_id)
+    }
+
+    pub fn bind_export_task(&self, export_id: &str, task_id: &str) -> AppResult<()> {
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE exports SET task_id = ?1 WHERE id = ?2",
+            params![task_id, export_id],
+        )?;
+        Ok(())
+    }
+
+    /// Creates a real (non-placeholder) queued export record bound to a task.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_export_record(
+        &self,
+        project_id: &str,
+        material_id: &str,
+        task_id: Option<&str>,
+        package_dir: &str,
+        publish_meta: Option<PublishMetadataInput>,
+        metadata: serde_json::Value,
+    ) -> AppResult<ExportRecord> {
+        let material = self.get_material(material_id)?;
+        if material.project_id != project_id {
+            return Err(AppError::validation(
+                "Material does not belong to the specified project",
+            ));
+        }
+        let pm = publish_meta.unwrap_or(PublishMetadataInput {
+            title: None,
+            tags: None,
+            cover_path: None,
+            ai_disclosure: None,
+            ai_disclosure_text: None,
+            publish_status: None,
+        });
+        let title = pm
+            .title
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| material.title.clone());
+        let tags = pm.tags.unwrap_or_default();
+        let tags_json = serde_json::to_string(&tags)?;
+        let cover_path = pm.cover_path.unwrap_or_else(|| material.thumbnail.clone());
+        let ai_disclosure = pm.ai_disclosure.unwrap_or(true);
+        let ai_disclosure_text = pm
+            .ai_disclosure_text
+            .unwrap_or_else(|| "本视频包含 AI 辅助生成的解说配音与文案".to_string());
+        let publish_status = pm.publish_status.unwrap_or(PublishStatus::Ready);
+
+        let id = format!("exp-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let now = now_iso8601();
+        let merged_meta = merge_json_objects(
+            metadata,
+            serde_json::json!({
+                "isPlaceholder": false,
+                "rightsStatus": material.rights_status.as_str(),
+                "title": title,
+                "tags": tags,
+                "coverPath": cover_path,
+                "aiDisclosure": ai_disclosure,
+                "aiDisclosureText": ai_disclosure_text,
+                "publishStatus": publish_status.as_str(),
+            }),
+        );
+        let meta_json = serde_json::to_string(&merged_meta)?;
+
+        let conn = self.db.lock()?;
+        let speed = merged_meta
+            .get("speed")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0);
+        let vertical = merged_meta
+            .get("vertical")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let bgm_path = merged_meta
+            .get("bgmPath")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
+        let bgm_volume = merged_meta
+            .get("bgmVolume")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.15);
+        let bgm_fade_sec = merged_meta
+            .get("bgmFadeSec")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let bgm_approved = merged_meta
+            .get("bgmApproved")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        conn.execute(
+            "INSERT INTO exports
+             (id, project_id, material_id, task_id, format, package_path, status, title, tags_json, cover_path, ai_disclosure, ai_disclosure_text, publish_status, speed, vertical, bgm_path, bgm_volume, bgm_fade_sec, bgm_approved, metadata_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'mp4+srt+meta', ?5, 'queued', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            params![
+                id,
+                project_id,
+                material_id,
+                task_id,
+                package_dir,
+                title,
+                tags_json,
+                cover_path,
+                if ai_disclosure { 1_i32 } else { 0_i32 },
+                ai_disclosure_text,
+                publish_status.as_str(),
+                speed,
+                if vertical { 1_i32 } else { 0_i32 },
+                bgm_path,
+                bgm_volume,
+                bgm_fade_sec,
+                if bgm_approved { 1_i32 } else { 0_i32 },
+                meta_json,
+                now
+            ],
+        )?;
+        drop(conn);
+        self.get_export(&id)
     }
 
     pub fn create_export_placeholder(
@@ -2549,6 +3110,7 @@ impl Repository {
             id,
             project_id: project_id.to_string(),
             material_id: material_id.to_string(),
+            task_id: None,
             format: "mp4+srt+meta".to_string(),
             package_path: package_dir,
             status: "placeholder_queued".to_string(),
@@ -2558,6 +3120,12 @@ impl Repository {
             ai_disclosure,
             ai_disclosure_text,
             publish_status,
+            speed: 1.0,
+            vertical: false,
+            bgm_path: None,
+            bgm_volume: 0.15,
+            bgm_fade_sec: 0.0,
+            bgm_approved: false,
             metadata: meta,
             created_at: now,
         };
@@ -2570,6 +3138,104 @@ impl Repository {
             is_placeholder: true,
             note: "当前为导出记录占位接口，实际 FFmpeg 渲染与封装由 Python sidecar 执行完成后回调写入。".to_string(),
         })
+    }
+
+    // -----------------------------------------------------------------------
+    // Style Profiles (NEW-03)
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_style_profile(
+        &self,
+        project_id: &str,
+        scores: serde_json::Value,
+        features: serde_json::Value,
+        confidence: f64,
+        engine: &str,
+        notes: Vec<String>,
+        fallback_codes: Vec<String>,
+        source_videos: Vec<String>,
+    ) -> AppResult<StyleProfile> {
+        let _ = self.get_project(project_id)?;
+        let id = format!("style-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let now = now_iso8601();
+        let scores_json = serde_json::to_string(&scores)?;
+        let features_json = serde_json::to_string(&features)?;
+        let notes_json = serde_json::to_string(&notes)?;
+        let fallback_json = serde_json::to_string(&fallback_codes)?;
+        let source_json = serde_json::to_string(&source_videos)?;
+
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let max_ver: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM style_profiles WHERE project_id = ?1",
+            params![project_id],
+            |row| row.get(0),
+        )?;
+        let next_ver = max_ver + 1;
+
+        tx.execute(
+            "INSERT INTO style_profiles
+             (id, project_id, version, scores_json, features_json, confidence, engine, notes_json, fallback_codes_json, source_videos_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                id,
+                project_id,
+                next_ver,
+                scores_json,
+                features_json,
+                confidence,
+                engine,
+                notes_json,
+                fallback_json,
+                source_json,
+                now
+            ],
+        )?;
+        tx.execute(
+            "UPDATE projects SET style_version = ?1, updated_at = ?2 WHERE id = ?3",
+            params![next_ver, now, project_id],
+        )?;
+        tx.commit()?;
+        drop(conn);
+
+        Ok(StyleProfile {
+            id,
+            project_id: project_id.to_string(),
+            version: next_ver,
+            scores,
+            features,
+            confidence,
+            engine: engine.to_string(),
+            notes,
+            fallback_codes,
+            source_videos,
+            created_at: now,
+        })
+    }
+
+    pub fn list_style_profiles(&self, project_id: &str) -> AppResult<Vec<StyleProfile>> {
+        let conn = self.db.lock()?;
+        let sql = format!(
+            "SELECT {STYLE_PROFILE_SELECT_COLS} FROM style_profiles WHERE project_id = ?1 ORDER BY version DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut items = Vec::new();
+        for row in stmt.query_map(params![project_id], map_style_profile)? {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    pub fn get_latest_style_profile(&self, project_id: &str) -> AppResult<Option<StyleProfile>> {
+        let conn = self.db.lock()?;
+        let sql = format!(
+            "SELECT {STYLE_PROFILE_SELECT_COLS} FROM style_profiles WHERE project_id = ?1 ORDER BY version DESC LIMIT 1"
+        );
+        let row = conn
+            .query_row(&sql, params![project_id], map_style_profile)
+            .optional()?;
+        Ok(row)
     }
 }
 
@@ -2625,10 +3291,16 @@ fn sync_category_stats_conn(
 }
 
 fn map_export(row: &Row<'_>) -> rusqlite::Result<AppResult<ExportRecord>> {
-    let tags_str: String = row.get(7)?;
-    let ai_disclosure_int: i32 = row.get(9)?;
-    let publish_status_str: String = row.get(11)?;
-    let meta_str: String = row.get(12)?;
+    let tags_str: String = row.get(8)?;
+    let ai_disclosure_int: i32 = row.get(10)?;
+    let publish_status_str: String = row.get(12)?;
+    let speed: f64 = row.get(13)?;
+    let vertical_int: i32 = row.get(14)?;
+    let bgm_path: Option<String> = row.get(15)?;
+    let bgm_volume: f64 = row.get(16)?;
+    let bgm_fade_sec: f64 = row.get(17)?;
+    let bgm_approved_int: i32 = row.get(18)?;
+    let meta_str: String = row.get(19)?;
     let tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
     let publish_status = PublishStatus::from_str(&publish_status_str).unwrap_or(PublishStatus::Draft);
     let metadata = serde_json::from_str(&meta_str).unwrap_or_else(|_| serde_json::json!({}));
@@ -2636,18 +3308,46 @@ fn map_export(row: &Row<'_>) -> rusqlite::Result<AppResult<ExportRecord>> {
         id: row.get(0)?,
         project_id: row.get(1)?,
         material_id: row.get(2)?,
-        format: row.get(3)?,
-        package_path: row.get(4)?,
-        status: row.get(5)?,
-        title: row.get(6)?,
+        task_id: row.get(3)?,
+        format: row.get(4)?,
+        package_path: row.get(5)?,
+        status: row.get(6)?,
+        title: row.get(7)?,
         tags,
-        cover_path: row.get(8)?,
+        cover_path: row.get(9)?,
         ai_disclosure: ai_disclosure_int != 0,
-        ai_disclosure_text: row.get(10)?,
+        ai_disclosure_text: row.get(11)?,
         publish_status,
+        speed,
+        vertical: vertical_int != 0,
+        bgm_path,
+        bgm_volume,
+        bgm_fade_sec,
+        bgm_approved: bgm_approved_int != 0,
         metadata,
-        created_at: row.get(13)?,
+        created_at: row.get(20)?,
     }))
+}
+
+fn map_style_profile(row: &Row<'_>) -> rusqlite::Result<StyleProfile> {
+    let scores_str: String = row.get(3)?;
+    let features_str: String = row.get(4)?;
+    let notes_str: String = row.get(7)?;
+    let fallback_str: String = row.get(8)?;
+    let source_str: String = row.get(9)?;
+    Ok(StyleProfile {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        version: row.get(2)?,
+        scores: serde_json::from_str(&scores_str).unwrap_or_else(|_| serde_json::json!({})),
+        features: serde_json::from_str(&features_str).unwrap_or_else(|_| serde_json::json!({})),
+        confidence: row.get(5)?,
+        engine: row.get(6)?,
+        notes: serde_json::from_str(&notes_str).unwrap_or_default(),
+        fallback_codes: serde_json::from_str(&fallback_str).unwrap_or_default(),
+        source_videos: serde_json::from_str(&source_str).unwrap_or_default(),
+        created_at: row.get(10)?,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2776,8 +3476,9 @@ fn map_project(row: &Row<'_>) -> rusqlite::Result<Project> {
         is_favorite: is_fav != 0,
         budget_used: row.get(5)?,
         budget_limit: row.get(6)?,
-        created_at: row.get(7)?,
-        updated_at: row.get(8)?,
+        style_version: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
     })
 }
 
@@ -2844,7 +3545,7 @@ fn map_episode(row: &Row<'_>) -> rusqlite::Result<AppResult<Episode>> {
 fn map_material(row: &Row<'_>) -> rusqlite::Result<AppResult<Material>> {
     let status_str: String = row.get(8)?;
     let rights_str: String = row.get(11)?;
-    let meta_str: String = row.get(14)?;
+    let meta_str: String = row.get(16)?;
 
     let status = match MaterialStatus::from_str(&status_str) {
         Ok(s) => s,
@@ -2870,10 +3571,12 @@ fn map_material(row: &Row<'_>) -> rusqlite::Result<AppResult<Material>> {
         error_message: row.get(10)?,
         rights_status,
         fingerprint: row.get(12)?,
-        file_path: row.get(13)?,
+        raw_fingerprint: row.get(13)?,
+        published_fingerprint: row.get(14)?,
+        file_path: row.get(15)?,
         metadata,
-        created_at: row.get(15)?,
-        updated_at: row.get(16)?,
+        created_at: row.get(17)?,
+        updated_at: row.get(18)?,
     }))
 }
 
@@ -2953,7 +3656,10 @@ fn map_script(row: &Row<'_>) -> rusqlite::Result<AppResult<ScriptLine>> {
 
 fn map_voice_preset(row: &Row<'_>) -> rusqlite::Result<AppResult<VoicePreset>> {
     let is_builtin: i32 = row.get(7)?;
-    let params_str: String = row.get(8)?;
+    let available: i32 = row.get(8)?;
+    let rights_verified: i32 = row.get(9)?;
+    let license_status: String = row.get(10)?;
+    let params_str: String = row.get(11)?;
     let params = serde_json::from_str(&params_str).unwrap_or_else(|_| serde_json::json!({}));
     Ok(Ok(VoicePreset {
         id: row.get(0)?,
@@ -2964,8 +3670,11 @@ fn map_voice_preset(row: &Row<'_>) -> rusqlite::Result<AppResult<VoicePreset>> {
         sample_text: row.get(5)?,
         source_model: row.get(6)?,
         is_builtin: is_builtin != 0,
+        available: available != 0,
+        rights_verified: rights_verified != 0,
+        license_status,
         params,
-        created_at: row.get(9)?,
+        created_at: row.get(12)?,
     }))
 }
 
@@ -3096,7 +3805,93 @@ fn map_task(row: &Row<'_>) -> rusqlite::Result<AppResult<TaskRecord>> {
         budget_state,
         interrupted: interrupted_int != 0,
         checkpoint,
+        sidecar_task_id: row.get(24)?,
+        last_callback_seq: row.get(25)?,
+        sidecar_cursor_seq: row.get(26)?,
         created_at: row.get(15)?,
         updated_at: row.get(16)?,
     }))
+}
+
+pub fn validate_loopback_http_url(raw: &str, field: &str) -> AppResult<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::validation(format!("{field} cannot be empty")));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| AppError::validation(format!("{field} is not a valid URL: {e}")))?;
+    if parsed.scheme() != "http" {
+        return Err(AppError::validation(format!(
+            "{field} must use http:// loopback URL"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::validation(format!(
+            "{field} must not include credentials"
+        )));
+    }
+    let host = parsed.host_str().unwrap_or("");
+    if !matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") {
+        return Err(AppError::validation(format!(
+            "{field} must point to a loopback host (127.0.0.1 / localhost / ::1), got '{host}'"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_settings_path(raw: &str, field: &str, allow_usr_bin: bool) -> AppResult<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::validation(format!("{field} cannot be empty")));
+    }
+    // Allow `~/` user-home shorthand for directory settings.
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            std::path::PathBuf::from(home).join(rest)
+        } else {
+            std::path::PathBuf::from(rest)
+        }
+    } else {
+        std::path::PathBuf::from(trimmed)
+    };
+    if !expanded.is_absolute() && !trimmed.starts_with("~/") {
+        return Err(AppError::validation(format!(
+            "{field} must be an absolute path or start with '~/'"
+        )));
+    }
+    for comp in expanded.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(AppError::validation(format!(
+                "{field} must not contain '..' path traversal segments"
+            )));
+        }
+    }
+    let canonical = crate::backup::canonicalize_best_effort(&expanded)?;
+    let blocked: &[&str] = if allow_usr_bin {
+        &["/System", "/etc", "/private/etc", "/dev", "/var/root", "/private/var/root"]
+    } else {
+        &[
+            "/System",
+            "/etc",
+            "/private/etc",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/dev",
+            "/var/root",
+            "/private/var/root",
+        ]
+    };
+    for candidate in [expanded.as_path(), canonical.as_path()] {
+        let s = candidate.to_string_lossy();
+        if blocked
+            .iter()
+            .any(|prefix| s == *prefix || s.starts_with(&format!("{prefix}/")))
+        {
+            return Err(AppError::validation(format!(
+                "{field} cannot point to protected system directory '{s}'"
+            )));
+        }
+    }
+    Ok(())
 }

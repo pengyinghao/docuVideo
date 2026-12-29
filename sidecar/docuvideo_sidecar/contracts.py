@@ -1,4 +1,5 @@
 import math
+import re
 from pathlib import Path
 
 from .errors import require
@@ -23,3 +24,47 @@ def local_file(path):
 def number(value, minimum, maximum, name):
     require(type(value) in (int, float) and minimum <= value <= maximum, f"Invalid {name}")
     return value
+
+
+
+def validate_id(value, field):
+    require(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value),
+            f"Invalid {field}")
+
+
+def bind_request(payload, roots):
+    require(isinstance(payload, dict), "payload must be an object")
+    bound = dict(payload)
+    for field in ("projectId", "materialId", "exportId"):
+        if field in payload:
+            validate_id(payload[field], field)
+
+    def bind_path(obj, field, label=None):
+        value = obj[field]
+        label = field if label is None else label
+        require(isinstance(value, str) and Path(value).is_absolute() and "\x00" not in value,
+                f"{label} must be an absolute path")
+        try:
+            path = Path(value).resolve()
+        except (OSError, RuntimeError):
+            require(False, f"Cannot resolve {label}", "PATH_FORBIDDEN")
+        require(any(path.is_relative_to(root) for root in roots),
+                f"{label} lies outside configured roots", "PATH_FORBIDDEN")
+        obj[field] = str(path)
+
+    for field in ("path", "sourcePath", "dest", "outPath", "outputDir", "audioPath"):
+        if field in bound:
+            bind_path(bound, field)
+    if isinstance(bound.get("render"), dict):
+        bound["render"] = dict(bound["render"])
+        for field in ("narrationPath", "bgmPath"):
+            if field in bound["render"]:
+                bind_path(bound["render"], field)
+    if "videoPaths" in bound:
+        paths = bound["videoPaths"]
+        require(isinstance(paths, list) and 1 <= len(paths) <= 10,
+                "videoPaths must contain 1–10 paths")
+        bound["videoPaths"] = list(paths)
+        for index in range(len(paths)):
+            bind_path(bound["videoPaths"], index, f"videoPaths[{index}]")
+    return bound

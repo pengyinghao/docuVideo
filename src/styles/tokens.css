@@ -6,27 +6,27 @@
   --card-foreground: #173342;
   --popover: #ffffff;
   --popover-foreground: #173342;
-  --primary: #0e9f8a;
-  --primary-hover: #0b6b5c;
+  --primary: #0a7c6b;
+  --primary-hover: #085e51;
   --primary-foreground: #ffffff;
   --secondary: #ddf3ec;
-  --secondary-foreground: #0b6b5c;
+  --secondary-foreground: #085e51;
   --muted: #f2f8f5;
-  --muted-foreground: #617981;
+  --muted-foreground: #526a75;
   --accent: #e6f6f0;
-  --accent-foreground: #0b6b5c;
-  --destructive: #dc4c4c;
+  --accent-foreground: #085e51;
+  --destructive: #c43636;
   --destructive-foreground: #ffffff;
   --border: #ddebe4;
   --border-strong: #cde2d8;
   --input: #d7e8e0;
-  --ring: #0e9f8a;
+  --ring: #0a7c6b;
 
-  /* Extended semantic surface & ink tokens */
+  /* Extended semantic surface & ink tokens (WCAG AA >= 4.5:1 on light surfaces) */
   --surface-subtle: #f7fcfa;
   --surface-divider: #edf5f1;
-  --ink-secondary: #46616e;
-  --ink-subtle: #7a929e;
+  --ink-secondary: #3c5663;
+  --ink-subtle: #546b77;
   --warning: #e7b84b;
   --warning-soft: #fdf6e2;
   --info: #2d7ff9;

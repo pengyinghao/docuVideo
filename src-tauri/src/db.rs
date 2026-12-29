@@ -68,9 +68,19 @@ impl Database {
         rollback_path: Option<&Path>,
     ) -> AppResult<i64> {
         let mut guard = self.lock()?;
+        self.replace_from_staged_file_locked(&mut guard, staged_path, rollback_path)
+    }
 
+    /// Replaces the live database while the caller already holds the exclusive SQLite mutex guard
+    /// (ensures no concurrent writer can sneak in between rollback snapshot and atomic swap).
+    pub fn replace_from_staged_file_locked(
+        &self,
+        guard: &mut MutexGuard<'_, Connection>,
+        staged_path: &Path,
+        rollback_path: Option<&Path>,
+    ) -> AppResult<i64> {
         // Release OS handles to the current database file before renaming over it.
-        *guard = Connection::open_in_memory()?;
+        **guard = Connection::open_in_memory()?;
 
         let wal_path = sidecar_db_path(&self.path, "-wal");
         let shm_path = sidecar_db_path(&self.path, "-shm");
@@ -85,7 +95,7 @@ impl Database {
                 }
             }
             if let Ok(reopened) = open_configured_connection(&self.path) {
-                *guard = reopened;
+                **guard = reopened;
             }
             return Err(AppError::io(format!(
                 "Failed to replace live database file: {rename_err}"
@@ -95,7 +105,7 @@ impl Database {
         match open_configured_connection(&self.path) {
             Ok(new_conn) => {
                 let version = migrations::get_schema_version(&new_conn)?;
-                *guard = new_conn;
+                **guard = new_conn;
                 Ok(version)
             }
             Err(open_err) => {
@@ -106,7 +116,7 @@ impl Database {
                         let _ = std::fs::remove_file(&shm_path);
                         let _ = std::fs::copy(rb, &self.path);
                         if let Ok(reopened) = open_configured_connection(&self.path) {
-                            *guard = reopened;
+                            **guard = reopened;
                         }
                     }
                 }
@@ -181,22 +191,37 @@ pub fn legacy_app_data_dir() -> PathBuf {
 }
 
 /// Non-destructively migrates data from `legacy_dir` (`com.docuvideo.app`) to `new_dir`
-/// (`com.docuvideo.desktop`) if the new directory does not yet contain `docuvideo.db`.
-/// The legacy directory is left intact as a rollback copy (per docs/20).
-/// If migration fails, falls back to returning `legacy_dir` so existing data is never lost.
+/// (`com.docuvideo.desktop`) if the new directory does not yet contain a completed migration marker
+/// and `docuvideo.db`. Uses a sibling staging directory and atomic rename so partial failures never
+/// leave a half-migrated directory selected on the next startup.
+/// The legacy directory is always left intact as a rollback copy (per docs/20).
 pub fn resolve_and_migrate_app_data_dir(new_dir: &Path, legacy_dir: &Path) -> PathBuf {
     if new_dir == legacy_dir {
         return new_dir.to_path_buf();
     }
 
     let new_db = new_dir.join("docuvideo.db");
+    let marker = new_dir.join(MIGRATION_MARKER_FILE);
     let legacy_db = legacy_dir.join("docuvideo.db");
 
-    if new_db.exists() || !legacy_db.exists() {
+    if !legacy_db.exists() {
         return new_dir.to_path_buf();
     }
+    // Completed migration or independent live DB already present.
+    if marker.is_file() && new_db.is_file() {
+        return new_dir.to_path_buf();
+    }
+    // If new_dir has a DB without marker (e.g., created fresh or partial copy from older version):
+    // check integrity via non-empty file size only if no legacy migration is pending.
+    if new_db.is_file() && !marker.exists() {
+        if let Ok(meta) = std::fs::metadata(&new_db) {
+            if meta.len() > 0 {
+                return new_dir.to_path_buf();
+            }
+        }
+    }
 
-    if let Err(err) = copy_legacy_data_dir(legacy_dir, new_dir) {
+    if let Err(err) = copy_legacy_data_dir_atomic(legacy_dir, new_dir) {
         tracing::warn!(
             "Failed to migrate legacy data dir {} -> {}: {}. Falling back to legacy dir.",
             legacy_dir.display(),
@@ -209,38 +234,91 @@ pub fn resolve_and_migrate_app_data_dir(new_dir: &Path, legacy_dir: &Path) -> Pa
     new_dir.to_path_buf()
 }
 
-fn copy_legacy_data_dir(legacy_dir: &Path, new_dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(new_dir)?;
-
-    // Copy main SQLite file plus WAL/SHM sidecars if present.
-    for file_name in ["docuvideo.db", "docuvideo.db-wal", "docuvideo.db-shm"] {
-        let src = legacy_dir.join(file_name);
-        if src.is_file() {
-            let dst = new_dir.join(file_name);
-            std::fs::copy(&src, &dst)?;
-        }
+fn copy_legacy_data_dir_atomic(legacy_dir: &Path, new_dir: &Path) -> std::io::Result<()> {
+    let parent = new_dir.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let stage_name = format!(
+        ".{}.migrating.{}",
+        new_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("docuvideo"),
+        uuid::Uuid::new_v4().simple()
+    );
+    let stage_dir = parent.join(stage_name);
+    if stage_dir.exists() {
+        let _ = std::fs::remove_dir_all(&stage_dir);
     }
 
-    // Copy managed subdirectories without removing legacy originals.
-    for sub in ["backups", "projects", "cache"] {
-        let src_sub = legacy_dir.join(sub);
-        if src_sub.is_dir() {
-            copy_dir_recursive(&src_sub, &new_dir.join(sub))?;
-        }
-    }
+    let result = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(&stage_dir)?;
 
-    let marker = serde_json::json!({
-        "from": legacy_dir.display().to_string(),
-        "to": new_dir.display().to_string(),
-        "legacyIdentifier": LEGACY_APP_IDENTIFIER,
-        "newIdentifier": APP_IDENTIFIER,
-        "migratedAt": now_iso8601(),
-    });
-    std::fs::write(
-        new_dir.join(MIGRATION_MARKER_FILE),
-        serde_json::to_string_pretty(&marker).unwrap_or_else(|_| "{}".to_string()),
-    )?;
-    Ok(())
+        // Copy main SQLite file plus WAL/SHM sidecars if present.
+        for file_name in ["docuvideo.db", "docuvideo.db-wal", "docuvideo.db-shm"] {
+            let src = legacy_dir.join(file_name);
+            if src.is_file() {
+                let dst = stage_dir.join(file_name);
+                std::fs::copy(&src, &dst)?;
+            }
+        }
+
+        // Verify staged SQLite file exists and is non-empty before copying subdirs.
+        let staged_db = stage_dir.join("docuvideo.db");
+        if !staged_db.is_file() || std::fs::metadata(&staged_db)?.len() == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Staged legacy docuvideo.db is missing or empty",
+            ));
+        }
+
+        // Copy managed subdirectories without removing legacy originals.
+        for sub in ["backups", "projects", "cache"] {
+            let src_sub = legacy_dir.join(sub);
+            if src_sub.is_dir() {
+                copy_dir_recursive(&src_sub, &stage_dir.join(sub))?;
+            }
+        }
+
+        // Write completion marker ONLY after all files/directories copied cleanly.
+        let marker = serde_json::json!({
+            "from": legacy_dir.display().to_string(),
+            "to": new_dir.display().to_string(),
+            "legacyIdentifier": LEGACY_APP_IDENTIFIER,
+            "newIdentifier": APP_IDENTIFIER,
+            "migratedAt": now_iso8601(),
+            "complete": true,
+        });
+        std::fs::write(
+            stage_dir.join(MIGRATION_MARKER_FILE),
+            serde_json::to_string_pretty(&marker).unwrap_or_else(|_| "{}".to_string()),
+        )?;
+
+        // If new_dir already exists (empty or zero-byte stub), move it aside before atomic rename.
+        if new_dir.exists() {
+            let partial_backup = parent.join(format!(
+                ".{}.partial.{}",
+                new_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("docuvideo"),
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::rename(new_dir, &partial_backup)?;
+            if let Err(err) = std::fs::rename(&stage_dir, new_dir) {
+                let _ = std::fs::rename(&partial_backup, new_dir);
+                return Err(err);
+            }
+            let _ = std::fs::remove_dir_all(&partial_backup);
+        } else {
+            std::fs::rename(&stage_dir, new_dir)?;
+        }
+        Ok(())
+    })();
+
+    if result.is_err() && stage_dir.exists() {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+    }
+    result
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {

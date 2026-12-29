@@ -14,6 +14,7 @@ import {
   ExportProgressCard,
 } from '@/components/features/export/ExportOutputSection'
 import type {
+  ExportOptionsInput,
   ExportRecord,
   PublishMetadataInput,
   UpdateExportMetadataInput,
@@ -23,34 +24,74 @@ import type { PublishStatus, WorkbenchChapter, WorkbenchScriptLine } from '@/typ
 
 interface ExportGatePageProps {
   projectName: string
+  collectionName?: string
+  materialRightsStatus?: 'unknown' | 'cc' | 'authorized' | 'restricted'
   chapters: WorkbenchChapter[]
   scripts: WorkbenchScriptLine[]
   rightsGateEnabled: boolean
   exportResolution: string
+  exportSpeed?: number
+  exportVertical?: boolean
+  bgmPath?: string
+  bgmVolume?: number
+  bgmFadeSec?: number
+  bgmApproved?: boolean
   exportsList?: ExportRecord[]
   isTauri?: boolean
-  onConfirmExport?: (publishMeta?: PublishMetadataInput) => Promise<boolean>
+  onPickFile?: (kind: 'video' | 'audio' | 'image') => Promise<string | null>
+  onUpdateExportOptions?: (patch: {
+    exportSpeed?: number
+    exportVertical?: boolean
+    bgmPath?: string
+    bgmVolume?: number
+    bgmFadeSec?: number
+    bgmApproved?: boolean
+  }) => void
+  onConfirmExport?: (
+    publishMeta?: PublishMetadataInput,
+    exportOptions?: ExportOptionsInput
+  ) => Promise<boolean>
   onUpdateExportMetadata?: (input: UpdateExportMetadataInput) => Promise<boolean>
   onChangeResolution: (val: string) => void
   onGoTasks: () => void
+  onGoAssets?: () => void
   onNotify: (msg: string) => void
 }
 
 export function ExportGatePage({
   projectName,
+  collectionName,
+  materialRightsStatus = 'cc',
   chapters,
   scripts,
   rightsGateEnabled,
   exportResolution,
+  exportSpeed = 1.0,
+  exportVertical = false,
+  bgmPath = '',
+  bgmVolume = 0.15,
+  bgmFadeSec = 0,
+  bgmApproved = false,
   exportsList = [],
   isTauri = false,
+  onPickFile,
+  onUpdateExportOptions,
   onConfirmExport,
   onUpdateExportMetadata,
   onChangeResolution,
   onGoTasks,
+  onGoAssets,
   onNotify,
 }: ExportGatePageProps) {
   const latestExport = exportsList[0]
+  const bgmBlocked = Boolean(bgmPath.trim()) && !bgmApproved
+  const materialBlocked =
+    rightsGateEnabled &&
+    (materialRightsStatus === 'unknown' || materialRightsStatus === 'restricted')
+  const hardBlocked = materialBlocked || bgmBlocked
+  const blockReason = bgmBlocked
+    ? '已选择背景音乐 (BGM)，必须勾选确认「拥有合法使用/分发授权」后才能提交导出（RIGHTS_BLOCKED）。'
+    : undefined
   const [publishTitle, setPublishTitle] = React.useState(
     latestExport?.title || `${projectName} 第27集：断轴重卡山路抢修`
   )
@@ -71,8 +112,10 @@ export function ExportGatePage({
   )
   const [savingMeta, setSavingMeta] = React.useState(false)
   const [gateOpen, setGateOpen] = React.useState(false)
-  const [gateConfirmed, setGateConfirmed] = React.useState(!rightsGateEnabled)
-  const [progress, setProgress] = React.useState(72)
+  const [gateConfirmed, setGateConfirmed] = React.useState(false)
+  const [progress, setProgress] = React.useState(
+    latestExport?.status === 'completed' ? 100 : 0
+  )
 
   React.useEffect(() => {
     if (!latestExport) return
@@ -112,6 +155,20 @@ export function ExportGatePage({
     publishStatus,
   })
 
+  const buildExportOptions = (): ExportOptionsInput => ({
+    speed: exportSpeed,
+    vertical: exportVertical,
+    ...(bgmPath.trim()
+      ? {
+          bgmPath: bgmPath.trim(),
+          bgmVolume,
+          bgmFadeSec,
+          bgmApproved,
+        }
+      : {}),
+    timing: 'output',
+  })
+
   const handleSaveMeta = () => {
     if (!latestExport || !onUpdateExportMetadata || savingMeta) {
       onNotify('元数据已暂存，确认导出时将一并写入记录')
@@ -125,27 +182,34 @@ export function ExportGatePage({
   }
 
   const handleConfirmRights = () => {
+    if (bgmBlocked) {
+      onNotify('请先勾选确认背景音乐使用授权，或清除 BGM 后再导出')
+      return
+    }
+    if (materialBlocked) {
+      onNotify('当前素材权利状态为 UNKNOWN / RESTRICTED，硬门禁禁止导出，请先前往素材中心补充授权')
+      return
+    }
     const run = async () => {
       if (isTauri && onConfirmExport) {
-        const ok = await onConfirmExport(buildPublishMeta())
+        const ok = await onConfirmExport(buildPublishMeta(), buildExportOptions())
         if (!ok) {
           setGateOpen(false)
           return
         }
         setGateConfirmed(true)
         setGateOpen(false)
-        setProgress(100)
+        setProgress(5)
         return
       }
       setGateConfirmed(true)
       setGateOpen(false)
-      onNotify('已确认权利风险授权，正在封装 mp4 + srt + meta.json ...')
-      window.setTimeout(() => setProgress(84), 350)
-      window.setTimeout(() => setProgress(93), 750)
-      window.setTimeout(() => {
-        setProgress(100)
-        onNotify('第27集成片包（mp4 + srt + meta.json）导出完成')
-      }, 1150)
+      onNotify(
+        `预览模式：已确认权利并模拟导出（${exportSpeed.toFixed(2)}×${
+          exportVertical ? ' · 竖屏 9:16' : ''
+        }${bgmPath.trim() ? ' · 含 BGM' : ''}）`
+      )
+      setProgress(100)
     }
     void run()
   }
@@ -154,13 +218,22 @@ export function ExportGatePage({
     <div className="mx-auto max-w-[1440px] space-y-5">
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         <div className="space-y-5 lg:col-span-5">
-          <ExportPreviewCard projectName={projectName} keptTotalSec={cutStats.keptTotalSec} />
+          <ExportPreviewCard
+            projectName={projectName}
+            keptTotalSec={cutStats.keptTotalSec}
+            exportSpeed={exportSpeed}
+            exportVertical={exportVertical}
+          />
           <QualityChecklistCard
             sourceTotalSec={cutStats.sourceTotalSec}
             keptTotalSec={cutStats.keptTotalSec}
             deletedCount={cutStats.deletedCount}
             deAiHitCount={deAiHitCount}
             originalityAvg={originalityAvg}
+            exportSpeed={exportSpeed}
+            exportVertical={exportVertical}
+            bgmEnabled={Boolean(bgmPath.trim())}
+            bgmApproved={bgmApproved}
           />
         </div>
 
@@ -173,12 +246,27 @@ export function ExportGatePage({
             aiDisclosure={aiDisclosure}
             aiDisclosureText={aiDisclosureText}
             publishStatus={publishStatus}
+            exportSpeed={exportSpeed}
+            exportVertical={exportVertical}
+            bgmPath={bgmPath}
+            bgmVolume={bgmVolume}
+            bgmFadeSec={bgmFadeSec}
+            bgmApproved={bgmApproved}
+            isTauri={isTauri}
+            onPickCover={onPickFile ? () => onPickFile('image') : undefined}
+            onPickBgm={onPickFile ? () => onPickFile('audio') : undefined}
             onChangeResolution={onChangeResolution}
             onChangePublishTitle={setPublishTitle}
             onChangeCoverPath={setCoverPath}
             onChangeAiDisclosure={setAiDisclosure}
             onChangeAiDisclosureText={setAiDisclosureText}
             onChangePublishStatus={setPublishStatus}
+            onChangeExportSpeed={(val) => onUpdateExportOptions?.({ exportSpeed: val })}
+            onChangeExportVertical={(val) => onUpdateExportOptions?.({ exportVertical: val })}
+            onChangeBgmPath={(val) => onUpdateExportOptions?.({ bgmPath: val })}
+            onChangeBgmVolume={(val) => onUpdateExportOptions?.({ bgmVolume: val })}
+            onChangeBgmFadeSec={(val) => onUpdateExportOptions?.({ bgmFadeSec: val })}
+            onChangeBgmApproved={(val) => onUpdateExportOptions?.({ bgmApproved: val })}
             onAddTag={(tag) => setTags((prev) => (prev.includes(tag) ? prev : [...prev, tag]))}
             onRemoveTag={(tag) => setTags((prev) => prev.filter((t) => t !== tag))}
             onSaveMeta={isTauri ? handleSaveMeta : undefined}
@@ -186,14 +274,23 @@ export function ExportGatePage({
           />
           <RightsGatePanel
             confirmed={gateConfirmed}
+            hardBlocked={hardBlocked}
+            blockReason={blockReason}
+            rightsStatusLabel={bgmBlocked ? 'BGM 未授权' : materialRightsStatus.toUpperCase()}
             dialogOpen={gateOpen}
             onDialogOpenChange={setGateOpen}
             onConfirm={handleConfirmRights}
+            onGoFixRights={bgmBlocked ? undefined : onGoAssets}
           />
         </div>
 
         <div className="space-y-5 lg:col-span-3">
-          <ExportPackageCard tags={tags} projectName={projectName} />
+          <ExportPackageCard
+            tags={tags}
+            projectName={projectName}
+            collectionName={collectionName ?? projectName}
+            needsAttribution={materialRightsStatus === 'cc'}
+          />
           <ExportProgressCard progress={progress} />
         </div>
       </div>

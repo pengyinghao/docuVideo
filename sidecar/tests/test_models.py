@@ -1,0 +1,356 @@
+import hashlib
+import json
+import re
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Event
+from urllib.error import HTTPError
+from zipfile import ZipFile
+
+import pytest
+
+from docuvideo_sidecar import models
+from docuvideo_sidecar.config import Config
+from docuvideo_sidecar.errors import SidecarError
+from docuvideo_sidecar.pipeline.subtitle import ASR_FILES, FasterWhisperProvider
+from docuvideo_sidecar.server import SidecarServer
+from test_http import get_json, request, serving
+
+
+def asset(path, data, url=""):
+    return {"path": path, "sizeBytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+            "url": url}
+
+
+@pytest.fixture
+def weights(monkeypatch):
+    data = b"local model test bytes" * 25
+    control = {"ranges": [], "ignore_range": False, "fail_once": False}
+
+    class Files(BaseHTTPRequestHandler):
+        def do_GET(self):
+            span = self.headers.get("Range")
+            control["ranges"].append(span)
+            if control.get("not_found"):
+                self.send_error(404)
+                return
+            if control.pop("fail_once", False):
+                self.send_error(503)
+                return
+            if span and control["ignore_range"] == "416":
+                self.send_error(416)
+                return
+            resume = span and not control["ignore_range"]
+            start = int(span.removeprefix("bytes=").rstrip("-")) if resume else 0
+            self.send_response(206 if resume else 200)
+            self.send_header("Content-Length", str(len(data) - start))
+            if resume:
+                self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
+            self.end_headers()
+            self.wfile.write(data[start:])
+
+    with serving(ThreadingHTTPServer(("127.0.0.1", 0), Files)) as url:
+        files = [asset(f"asr/tiny/{name}", data, url + "/" + name) for name in ("a.bin", "b.json")]
+        model = dict(id="tiny", role="asr", name="Test", description="Test", required=True,
+                     source="Test", license="MIT", version="1", files=files, totalBytes=2 * len(data))
+        monkeypatch.setattr(models, "manifest", lambda: [model])
+        yield model, data, control
+
+
+def test_manifest_and_checksum_index(tmp_path):
+    entries = models.manifest()
+    assert {(m["id"], m["role"]) for m in entries if m["required"]} == {
+        ("qwen3-vl-2b", "vlm"), ("qwen3-1.7b", "llm"),
+        ("faster-whisper-small", "asr"), ("piper-huayan", "tts"),
+    }
+    paths = {}
+    for model in entries:
+        assert {"id", "role", "name", "description", "required", "source", "license", "version",
+                "files", "totalBytes"} <= model.keys()
+        assert model["totalBytes"] == sum(f["sizeBytes"] for f in model["files"])
+        assert all(f["url"].startswith("https://") for f in model["files"])
+        for file in models.all_files(model):
+            assert models.safe_path(tmp_path, file["path"]).is_relative_to(tmp_path / model["role"])
+            assert file["sizeBytes"] > 0 and re.fullmatch(r"[a-f0-9]{64}", file["sha256"])
+            assert file["path"] not in paths
+            paths[file["path"]] = file["sha256"]
+    index = Path("scripts/model-sha256.txt").read_text().splitlines()[1:]
+    assert paths == {path: digest for digest, path in (line.split() for line in index)}
+
+
+def test_listing_and_verification(tmp_path, weights):
+    model, data, _ = weights
+    root = tmp_path / "models"
+    assert models.list_models(root)["models"][0]["status"] == "missing"
+    first, second = (root / f["path"] for f in model["files"])
+    first.parent.mkdir(parents=True)
+    first.write_bytes(data)
+    item = models.list_models(root)["models"][0]
+    assert item["status"] == "partial" and item["missingFiles"] == [model["files"][1]["path"]]
+    second.write_bytes(data)
+    result = models.verify_model("tiny", root)
+    assert result["installed"] and result["sha256Verified"]
+    assert models.list_models(root)["totalInstalledBytes"] == 2 * len(data)
+    second.write_bytes(b"x" * len(data))
+    assert models.list_models(root)["models"][0]["status"] == "installed"
+    result = models.list_models(root, verify=True)["models"][0]
+    assert result["status"] == "invalid" and result["invalidFiles"] == [model["files"][1]["path"]]
+    second.write_bytes(b"short")
+    assert models.list_models(root)["models"][0]["status"] == "invalid"
+
+
+@pytest.mark.parametrize("ignore_range", [False, True, "416"])
+def test_resume_and_retry(tmp_path, weights, ignore_range):
+    model, data, control = weights
+    control.update(ignore_range=ignore_range, fail_once=True)
+    first = tmp_path / (model["files"][0]["path"] + ".part")
+    first.parent.mkdir(parents=True)
+    first.write_bytes(data[:20])
+    progress = []
+    result = models.download_model("tiny", tmp_path, lambda *p: progress.append(p))
+    expected = ["bytes=20-", "bytes=20-", None]
+    if ignore_range == "416":
+        expected.append(None)
+    assert result["installed"] and control["ranges"] == expected
+    assert not first.exists() and (tmp_path / model["files"][0]["path"]).read_bytes() == data
+    assert {p[0] for p in progress} == {"download", "verify"}
+    assert any("MiB/s" in p[2] and "remaining" in p[2] for p in progress)
+
+
+def test_checksum_mismatch_never_publishes(tmp_path, weights):
+    model, _, _ = weights
+    model["files"][0]["sha256"] = "0" * 64
+    with pytest.raises(SidecarError) as error:
+        models.download_model("tiny", tmp_path)
+    assert error.value.code == "CHECKSUM_MISMATCH"
+    first = tmp_path / model["files"][0]["path"]
+    assert not first.exists() and not first.with_suffix(".bin.part").exists()
+
+
+def test_cancel_preserves_part_and_releases_lock(tmp_path, weights, monkeypatch):
+    model, data, control = weights
+    monkeypatch.setattr(models, "CHUNK", 8)
+    cancellation = Event()
+
+    def progress(stage, value, message):
+        if stage == "verify":
+            assert models.list_models(tmp_path)["models"][0]["status"] == "downloading"
+            with pytest.raises(SidecarError) as error:
+                models.delete_model("tiny", tmp_path)
+            assert error.value.code == "MODEL_IN_USE"
+            cancellation.set()
+
+    with pytest.raises(SidecarError) as error:
+        models.download_model("tiny", tmp_path, progress, cancellation)
+    assert error.value.code == "CANCELLED"
+    assert (tmp_path / (model["files"][0]["path"] + ".part")).read_bytes() == data
+    result = models.download_model("tiny", tmp_path)
+    assert result["installed"] and control["ranges"] == [None, None]
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_delete_rejects_escape(tmp_path, weights, symlink):
+    model, _, _ = weights
+    root = tmp_path / "models"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sentinel = outside / "a.bin"
+    sentinel.write_bytes(b"keep")
+    if symlink:
+        root.mkdir()
+        (root / "asr").symlink_to(outside, target_is_directory=True)
+    else:
+        model["files"][0]["path"] = "../outside/a.bin"
+    with pytest.raises(SidecarError) as error:
+        models.delete_model("tiny", root)
+    assert error.value.code == "PATH_FORBIDDEN"
+    assert sentinel.read_bytes() == b"keep"
+
+
+def test_archive_only_publishes_listed_members(tmp_path):
+    archive = tmp_path / "g2pw.whl"
+    data = b"dictionary"
+    output = asset("tts/preset/g2pW/dict.txt", data) | {"member": "g2pw/dict.txt"}
+    with ZipFile(archive, "w") as package:
+        package.writestr("g2pw/dict.txt", data)
+        package.writestr("../outside", b"do not extract")
+    models.unpack(tmp_path, archive, {"outputs": [output]}, None)
+    assert (tmp_path / output["path"]).read_bytes() == data
+    assert not (tmp_path.parent / "outside").exists()
+
+
+@pytest.mark.parametrize("manifest_v2", [False, True])
+def test_ollama_import_commands_and_storage_probe(tmp_path, monkeypatch, manifest_v2):
+    root = tmp_path
+    ollama = root / "ollama"
+    data = b"sample GGUF"
+    model = {"ollamaModel": "local-model:2b", "files": [
+        asset("vlm/base.gguf", data), asset("vlm/mmproj-F16.gguf", data + b" projection"),
+    ]}
+    (root / "vlm").mkdir()
+    (root / "vlm/base.gguf").write_bytes(data)
+    (root / "vlm/mmproj-F16.gguf").write_bytes(data + b" projection")
+    requests = []
+    allow_probe = False
+
+    class Ollama(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            digest = self.path.rsplit("/", 1)[-1].replace(":", "-")
+            exists = allow_probe and (ollama / "blobs" / digest).is_file()
+            self.send_response(200 if exists else 404)
+            self.end_headers()
+
+        def do_POST(self):
+            payload = self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append(self.path)
+            if self.path.startswith("/api/blobs/"):
+                digest = self.path.rsplit("/", 1)[-1].replace(":", "-")
+                (ollama / "blobs" / digest).write_bytes(payload)
+                self.send_response(201)
+                self.end_headers()
+                return
+            create = json.loads(payload)
+            assert create == {"model": "local-model:2b", "stream": False, "files": {
+                Path(f["path"]).name: "sha256:" + f["sha256"] for f in model["files"]}}
+            markers = models.ollama_manifest_paths(root, model["ollamaModel"])
+            marker = markers[0] if manifest_v2 else markers[1]
+            marker.parent.mkdir(parents=True)
+            layers = [
+                {"mediaType": "application/vnd.ollama.image." + layer,
+                 "digest": "sha256:" + f["sha256"], "size": f["sizeBytes"]}
+                for f, layer in zip(model["files"], ("model", "projector"))
+            ]
+            metadata = json.dumps({"config": layers[0], "layers": layers}).encode()
+            if manifest_v2:
+                blob = "sha256-" + hashlib.sha256(metadata).hexdigest()
+                (ollama / "blobs" / blob).write_bytes(metadata)
+                marker.symlink_to("../../../../blobs/" + blob)
+            else:
+                marker.write_bytes(metadata)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"status":"success"}')
+
+        def do_DELETE(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            models.ollama_manifest(root, payload["model"]).unlink()
+            self.send_response(200)
+            self.end_headers()
+
+    with serving(ThreadingHTTPServer(("127.0.0.1", 0), Ollama)) as url:
+        monkeypatch.setenv("DOCUVIDEO_OLLAMA_URL", url)
+        monkeypatch.setenv("OLLAMA_MODELS", str(ollama))
+        with pytest.raises(SidecarError, match="OLLAMA_MODELS"):
+            models.import_ollama(root, model, lambda *_: None, None)
+        assert not requests and not list((ollama / "blobs").iterdir())
+        allow_probe = True
+        models.import_ollama(root, model, lambda *_: None, None)
+        assert requests[-1] == "/api/create" and len(requests) == 3
+        assert models.ollama_imported(root, model)
+        model.update(id="local-model", totalBytes=sum(f["sizeBytes"] for f in model["files"]))
+        monkeypatch.setattr(models, "manifest", lambda: [model])
+        assert models.delete_model("local-model", root)["status"] == "missing"
+        assert not models.ollama_imported(root, model)
+
+
+def test_defaults_overrides_and_dynamic_legacy_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for key in ("DOCUVIDEO_MODELS_DIR", "DOCUVIDEO_WHISPER_PATH", "DOCUVIDEO_PIPER_MODEL",
+                "DOCUVIDEO_OLLAMA_MODELS", "OLLAMA_MODELS"):
+        monkeypatch.delenv(key, raising=False)
+    assert Config.from_env().models_dir == tmp_path / ".docuvideo/models"
+    root = tmp_path / "managed"
+    monkeypatch.setenv("DOCUVIDEO_MODELS_DIR", str(root))
+    config = Config.from_env()
+    assert config.ollama_models == root / "ollama"
+    assert Path(config.piper_model) == root / "tts/piper-huayan/zh_CN-huayan-medium.onnx"
+    assert Path(config.whisper_path) == root / "asr/faster-whisper-small"
+    cache = (tmp_path / ".cache/huggingface/hub/models--Systran--faster-whisper-small/snapshots"
+             / ("a" * 40))
+    cache.mkdir(parents=True)
+    for name in ASR_FILES:
+        (cache / name).touch()
+    provider = FasterWhisperProvider(config.whisper_path, "Systran/faster-whisper-small")
+    assert provider.model_path == cache
+    preferred = Path(config.whisper_path)
+    preferred.mkdir(parents=True)
+    for name in ASR_FILES:
+        (preferred / name).touch()
+    assert provider.model_path == preferred
+    for name, path in (("DOCUVIDEO_WHISPER_PATH", cache), ("DOCUVIDEO_PIPER_MODEL", root / "other.onnx")):
+        monkeypatch.setenv(name, str(path))
+    assert Config.from_env().whisper_path == str(cache)
+    assert Config.from_env().piper_model == str(root / "other.onnx")
+
+
+def test_model_http_contract(tmp_path, weights):
+    model, _, _ = weights
+    config = Config(port=0, token="test-token", models_dir=tmp_path, work_dir=tmp_path)
+
+    def task(base, suffix, model_id):
+        submitted = get_json(base, "/tasks", {"kind": "models." + suffix, "payload": {"modelId": model_id}})
+        with request(base, f"/tasks/{submitted['taskId']}/events?afterSeq=0") as response:
+            assert response.headers.get_content_type() == "application/x-ndjson"
+            return [json.loads(line) for line in response]
+
+    with serving(SidecarServer(config)) as base:
+        with pytest.raises(HTTPError) as error:
+            get_json(base, "/models", token="")
+        assert error.value.code == 401
+        assert get_json(base, "/models")["models"][0]["status"] == "missing"
+        assert task(base, "verify", "missing")[-1]["error"]["code"] == "MODEL_NOT_FOUND"
+        assert task(base, "verify", "tiny")[-1]["error"]["detail"]["missingFiles"]
+        events = task(base, "download", "tiny")
+        assert {"download", "verify"} <= {event["stage"] for event in events}
+        assert [event["progress"] for event in events] == sorted(event["progress"] for event in events)
+        assert events[-1]["progress"] == 100 and events[-1]["result"]["status"] == "installed"
+        listing = get_json(base, "/models?verify=1")["models"][0]
+        assert events[-1]["result"] == {"modelId": "tiny"} | listing
+        assert task(base, "verify", "tiny")[-1]["result"]["sha256Verified"]
+        _, _, control = weights
+        control["ranges"].clear()
+        assert task(base, "download", "tiny")[-1]["result"]["installed"]
+        assert not control["ranges"]
+        (tmp_path / model["files"][0]["path"]).write_bytes(b"invalid")
+        assert task(base, "verify", "tiny")[-1]["error"]["code"] == "CHECKSUM_MISMATCH"
+        assert task(base, "delete", "tiny")[-1]["result"]["status"] == "missing"
+
+
+@pytest.mark.parametrize("failure", ["disk", "404"])
+def test_download_reports_preflight_failures(tmp_path, weights, monkeypatch, failure):
+    model, _, control = weights
+    if failure == "disk":
+        from types import SimpleNamespace
+
+        zero_space = SimpleNamespace(free=0)
+        monkeypatch.setattr(models.shutil, "disk_usage", lambda _: zero_space)
+    else:
+        control["not_found"] = True
+    with pytest.raises(SidecarError) as error:
+        models.download_model("tiny", tmp_path)
+    if failure == "disk":
+        assert error.value.code == "DISK_FULL"
+    else:
+        assert error.value.code == "MODEL_DOWNLOAD_FAILED"
+        assert error.value.detail == {"path": model["files"][0]["path"], "httpStatus": 404}
+    assert not list(tmp_path.rglob("*.part"))
+    assert models.list_models(tmp_path)["models"][0]["status"] == "missing"
+
+
+def test_cancel_during_transfer_resumes_range(tmp_path, weights, monkeypatch):
+    model, data, control = weights
+    cancellation = Event()
+    monkeypatch.setattr(models, "CHUNK", 8)
+    counter = iter(range(10000))
+    monkeypatch.setattr(models, "monotonic", lambda: next(counter))
+
+    def progress(stage, _value, message):
+        if stage == "download" and f"8/{len(data)} bytes" in message:
+            cancellation.set()
+
+    with pytest.raises(SidecarError) as error:
+        models.download_model("tiny", tmp_path, progress, cancellation)
+    assert error.value.code == "CANCELLED"
+    assert (tmp_path / (model["files"][0]["path"] + ".part")).read_bytes() == data[:8]
+    assert models.download_model("tiny", tmp_path)["sha256Verified"]
+    assert control["ranges"] == [None, "bytes=8-", None]

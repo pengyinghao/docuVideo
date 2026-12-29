@@ -1,14 +1,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use docuvideo_lib::backup::BackupService;
+use docuvideo_lib::backup::{validate_custom_dest_dir, BackupService};
 use docuvideo_lib::callback::{
-    CallbackDispatcher, InternalCallbackServer, INTERNAL_TOKEN_HEADER,
+    CallbackDispatcher, CallbackEndpointPublicInfo, InternalCallbackServer, INTERNAL_TOKEN_HEADER,
 };
 use docuvideo_lib::db::{resolve_and_migrate_app_data_dir, Database};
 use docuvideo_lib::device::detect_device_info;
-use docuvideo_lib::edl::{build_edl_for_material, validate_and_build_edl};
+use docuvideo_lib::edl::{
+    build_edl_for_material, build_sidecar_edl_payload, validate_and_build_edl,
+};
 use docuvideo_lib::error::ErrorCode;
+use docuvideo_lib::executor::TaskExecutor;
 use docuvideo_lib::models::{
     AddMaterialInput, CreateCategoryInput, CreateEpisodeInput, CreateProjectInput, CreateTaskInput,
     EpisodeStatus, MaterialStatus, PublishMetadataInput, PublishStatus, QueueEpisodesInput,
@@ -40,7 +43,7 @@ fn test_migrations_wal_foreign_keys_and_seed_idempotency() {
 
     assert_eq!(db.journal_mode().unwrap().to_lowercase(), "wal");
     assert!(db.foreign_keys_enabled().unwrap());
-    assert_eq!(db.schema_version().unwrap(), 5);
+    assert_eq!(db.schema_version().unwrap(), 7);
 
     assert!(seed_demo_data(&db).unwrap());
     assert!(!seed_demo_data(&db).unwrap(), "second seed must be a no-op");
@@ -463,11 +466,11 @@ fn test_tasks_lifecycle_retry_and_export_rights_gate() {
         ErrorCode::InvalidTransition
     );
 
-    // Transition queued -> running -> paused -> running -> cancelled
+    // Transition queued -> running -> paused -> queued (single-slot resume) -> cancelled
     repo.transition_task_status(&t.id, TaskStatus::Running, Some(20), None, None)
         .unwrap();
     assert_eq!(tasks.pause(&t.id).unwrap().status, TaskStatus::Paused);
-    assert_eq!(tasks.resume(&t.id).unwrap().status, TaskStatus::Running);
+    assert_eq!(tasks.resume(&t.id).unwrap().status, TaskStatus::Queued);
     assert_eq!(tasks.cancel(&t.id).unwrap().status, TaskStatus::Cancelled);
 
     // Retry creates a NEW task attempt=2 and preserves old cancelled task
@@ -498,7 +501,15 @@ fn test_tasks_lifecycle_retry_and_export_rights_gate() {
 
 #[tokio::test]
 async fn test_python_internal_callback_server_http_and_stdio() {
-    let (_dir, repo) = setup_seeded_repo();
+    let (dir, repo) = setup_seeded_repo();
+    let media_file = dir.path().join("projects/proj-batie/media/mat-batie-28.mkv");
+    std::fs::create_dir_all(media_file.parent().unwrap()).unwrap();
+    std::fs::write(&media_file, b"fake-video-bytes").unwrap();
+    let export_pkg_dir = dir.path().join("exports/batie-ep27-r01");
+    std::fs::create_dir_all(&export_pkg_dir).unwrap();
+    std::fs::write(export_pkg_dir.join("video.mp4"), b"fake-mp4").unwrap();
+    std::fs::write(export_pkg_dir.join("zh-Hans.srt"), b"").unwrap();
+    std::fs::write(export_pkg_dir.join("meta.json"), b"{}").unwrap();
     let emitter = Arc::new(RecordingEmitter::new());
     let tasks = TaskService::new(repo.clone(), emitter.clone());
 
@@ -588,6 +599,7 @@ async fn test_python_internal_callback_server_http_and_stdio() {
     assert_eq!(after_prog.stage, "下载纯视频流");
 
     // 5. Python reports material media result (path, probed duration, fingerprint, status=ready)
+    let media_path_str = media_file.canonicalize().unwrap().display().to_string();
     let mat_resp = client
         .post(format!(
             "{}/internal/v1/materials/mat-batie-28/result",
@@ -595,10 +607,12 @@ async fn test_python_internal_callback_server_http_and_stdio() {
         ))
         .header(INTERNAL_TOKEN_HEADER, &server.info.token)
         .json(&serde_json::json!({
+            "taskId": task.id,
             "status": "ready",
-            "filePath": "/Users/demo/Movies/mat-batie-28.mp4",
+            "filePath": media_path_str,
             "durationSec": 1456.25,
-            "fingerprint": "sha256:abcdef123456",
+            "rawFingerprint": "sha256:raw123456",
+            "publishedFingerprint": "sha256:pubabcdef123456",
             "metadata": { "width": 1920, "height": 1080, "fps": 30.0 }
         }))
         .send()
@@ -609,7 +623,19 @@ async fn test_python_internal_callback_server_http_and_stdio() {
     assert_eq!(updated_mat.status, MaterialStatus::Ready);
     assert_eq!(
         updated_mat.file_path.as_deref(),
-        Some("/Users/demo/Movies/mat-batie-28.mp4")
+        Some(media_path_str.as_str())
+    );
+    assert_eq!(
+        updated_mat.fingerprint.as_deref(),
+        Some("sha256:pubabcdef123456")
+    );
+    assert_eq!(
+        updated_mat.raw_fingerprint.as_deref(),
+        Some("sha256:raw123456")
+    );
+    assert_eq!(
+        updated_mat.published_fingerprint.as_deref(),
+        Some("sha256:pubabcdef123456")
     );
     assert!((updated_mat.duration_sec - 1456.25).abs() < 1e-6);
     assert_eq!(updated_mat.metadata["width"], 1920);
@@ -635,7 +661,38 @@ async fn test_python_internal_callback_server_http_and_stdio() {
     assert_eq!(done_task.progress, 100);
     assert_eq!(done_task.payload["fileSizeMb"], 412);
 
-    // 7. Python writes rendered export package result
+    // 7. Python writes rendered export package result (validated inside allowed root & existing video.mp4)
+    let export_pkg_str = export_pkg_dir.canonicalize().unwrap().display().to_string();
+    let bad_status_resp = client
+        .post(format!(
+            "{}/internal/v1/exports/{}/result",
+            server.info.base_url, export_rec.id
+        ))
+        .header(INTERNAL_TOKEN_HEADER, &server.info.token)
+        .json(&serde_json::json!({
+            "status": "arbitrary_fake_status",
+            "packagePath": export_pkg_str
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_status_resp.status(), 400);
+
+    let escape_resp = client
+        .post(format!(
+            "{}/internal/v1/exports/{}/result",
+            server.info.base_url, export_rec.id
+        ))
+        .header(INTERNAL_TOKEN_HEADER, &server.info.token)
+        .json(&serde_json::json!({
+            "status": "completed",
+            "packagePath": "/etc/passwd"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(escape_resp.status(), 401);
+
     let exp_resp = client
         .post(format!(
             "{}/internal/v1/exports/{}/result",
@@ -644,11 +701,11 @@ async fn test_python_internal_callback_server_http_and_stdio() {
         .header(INTERNAL_TOKEN_HEADER, &server.info.token)
         .json(&serde_json::json!({
             "status": "completed",
-            "packagePath": "/Users/demo/Movies/docuVideo/exports/batie-ep27-r01",
+            "packagePath": export_pkg_str,
             "metadata": {
-                "videoPath": "/Users/demo/Movies/docuVideo/exports/batie-ep27-r01/video.mp4",
-                "srtPath": "/Users/demo/Movies/docuVideo/exports/batie-ep27-r01/zh-Hans.srt",
-                "metaPath": "/Users/demo/Movies/docuVideo/exports/batie-ep27-r01/meta.json"
+                "videoPath": format!("{export_pkg_str}/video.mp4"),
+                "srtPath": format!("{export_pkg_str}/zh-Hans.srt"),
+                "metaPath": format!("{export_pkg_str}/meta.json")
             }
         }))
         .send()
@@ -659,7 +716,7 @@ async fn test_python_internal_callback_server_http_and_stdio() {
     assert_eq!(updated_exp.status, "completed");
     assert_eq!(
         updated_exp.metadata["videoPath"],
-        "/Users/demo/Movies/docuVideo/exports/batie-ep27-r01/video.mp4"
+        format!("{export_pkg_str}/video.mp4")
     );
 
     // 8. Verify stdio NDJSON callback path (task fail)
@@ -730,7 +787,7 @@ async fn test_sidecar_supervisor_log_forwarding_and_health_check() {
         if let Ok((mut stream, _)) = listener.accept().await {
             let mut buf = [0u8; 512];
             let _ = stream.read(&mut buf).await;
-            let body = r#"{"status":"ok","engine":"python-mlx"}"#;
+            let body = r#"{"status":"ok","version":"0.1.0","ffmpegOk":true,"modelsReady":false,"vlmReady":false,"llmReady":false,"ttsReady":false,"asrReady":false}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -743,7 +800,9 @@ async fn test_sidecar_supervisor_log_forwarding_and_health_check() {
         .await
         .unwrap();
     assert!(health.healthy);
-    assert_eq!(health.payload["engine"], "python-mlx");
+    assert!(health.ffmpeg_ok);
+    assert!(!health.models_ready);
+    assert_eq!(health.version.as_deref(), Some("0.1.0"));
 
     // Device diagnostics sanity check
     let dev = detect_device_info(None);
@@ -1030,7 +1089,7 @@ fn test_rs04_wal_checkpoint_backup_and_restore_including_corruption_rejection() 
         .create_backup(Some("测试 WAL 检查点备份".to_string()), None)
         .unwrap();
     assert_eq!(bkp.integrity_status, "ok");
-    assert_eq!(bkp.schema_version, 5);
+    assert_eq!(bkp.schema_version, 7);
     assert!(bkp.size_bytes > 0);
     assert!(std::path::Path::new(&bkp.file_path).is_file());
 
@@ -1097,7 +1156,7 @@ fn test_rs04_wal_checkpoint_backup_and_restore_including_corruption_rejection() 
 
     // Restore valid backup -> data reverts to backup point, rollback snapshot created.
     let restored = backups.restore_backup(&bkp.id).unwrap();
-    assert_eq!(restored.schema_version, 5);
+    assert_eq!(restored.schema_version, 7);
     assert_eq!(repo.list_projects().unwrap().len(), 3);
     assert_eq!(
         repo.get_script("ws-1").unwrap().text,
@@ -1308,6 +1367,7 @@ fn test_rs07_single_slot_queue_priority_recovery_and_budget_idempotency() {
                 stage: Some("完成".to_string()),
                 model_used: None,
                 message: None,
+                seq: Some(1),
                 result_payload: None,
                 actual_cost: Some(0.4),
             },
@@ -1329,6 +1389,7 @@ fn test_rs07_single_slot_queue_priority_recovery_and_budget_idempotency() {
                 error_code: "MODEL_MISSING".to_string(),
                 error_message: "missing".to_string(),
                 stage: None,
+                seq: Some(1),
                 actual_cost: Some(0.1),
             },
         )
@@ -1345,7 +1406,7 @@ fn test_rs07_single_slot_queue_priority_recovery_and_budget_idempotency() {
     let paused = tasks.pause(&t_low.id).unwrap();
     assert_eq!(paused.status, TaskStatus::Paused);
     assert!(paused.checkpoint.get("pausedAt").is_some());
-    assert_eq!(tasks.resume(&t_low.id).unwrap().status, TaskStatus::Running);
+    assert_eq!(tasks.resume(&t_low.id).unwrap().status, TaskStatus::Queued);
     tasks.cancel(&t_low.id).unwrap();
     let bs4 = tasks.get_budget_state(&proj.id).unwrap();
     assert!((bs4.budget_used - 0.5).abs() < 1e-6);
@@ -1382,4 +1443,1368 @@ fn test_legacy_bundle_data_dir_migration_preserves_original() {
         migrated_repo.get_script("ws-1").unwrap().text,
         "旧目录中的用户脚本"
     );
+}
+
+#[tokio::test]
+async fn test_rv01_executor_submit_stream_artifacts_and_autonext_with_stub_sidecar() {
+    use std::sync::Mutex;
+
+    let (dir, repo) = setup_seeded_repo();
+    let emitter = Arc::new(RecordingEmitter::new());
+    let tasks = TaskService::new(repo.clone(), emitter.clone());
+
+    // Free the single slot and clear seeded queued demo `task-28` so only our test tasks run.
+    let _ = tasks.cancel("task-27").unwrap();
+    let _ = tasks.cancel("task-28").unwrap();
+
+    let mat_file = dir.path().join("projects/proj-batie/media/source.mp4");
+    std::fs::create_dir_all(mat_file.parent().unwrap()).unwrap();
+    std::fs::write(&mat_file, b"stub-source").unwrap();
+    repo.apply_material_result(
+        "mat-batie-27",
+        docuvideo_lib::models::MaterialResultCallback {
+            task_id: None,
+            status: Some(MaterialStatus::Ready),
+            file_path: Some(mat_file.canonicalize().unwrap().display().to_string()),
+            duration_sec: Some(64.0),
+            fingerprint: None,
+            raw_fingerprint: None,
+            published_fingerprint: None,
+            source_id: None,
+            validator: None,
+            error_message: None,
+            metadata: None,
+        },
+    )
+    .unwrap();
+
+    // Enqueue two tasks: first analyze (returns 2 segments), second script (updates ws-1)
+    let t1 = tasks
+        .enqueue(CreateTaskInput {
+            project_id: "proj-batie".to_string(),
+            material_id: Some("mat-batie-27".to_string()),
+            kind: TaskKind::Analyze,
+            stage: Some("画面分析".to_string()),
+            model_used: Some("stub-vlm".to_string()),
+            idempotency_key: None,
+            payload: None,
+            priority: Some(80),
+            estimated_cost: None,
+        })
+        .unwrap();
+    let t2 = tasks
+        .enqueue(CreateTaskInput {
+            project_id: "proj-batie".to_string(),
+            material_id: Some("mat-batie-27".to_string()),
+            kind: TaskKind::Script,
+            stage: Some("文案".to_string()),
+            model_used: Some("stub-llm".to_string()),
+            idempotency_key: None,
+            payload: Some(serde_json::json!({
+                "segmentId": "seg-a",
+                "segment": { "id": "seg-a", "title": "片段A", "sceneSummary": "测试" },
+                "draft": "旧文案"
+            })),
+            priority: Some(50),
+            estimated_cost: None,
+        })
+        .unwrap();
+
+    // Start stub loopback HTTP sidecar
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let submitted_kinds: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let submitted_clone = submitted_kinds.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let submitted_inner = submitted_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+
+                if method == "GET" && path == "/health" {
+                    let payload = r#"{"status":"ok","version":"0.1.0","ffmpegOk":true,"modelsReady":true,"vlmReady":true,"llmReady":true}"#;
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if method == "POST" && path == "/tasks" {
+                    let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                    let kind = parsed["kind"].as_str().unwrap_or("").to_string();
+                    let tid = parsed["taskId"].as_str().unwrap_or("x").to_string();
+                    submitted_inner.lock().unwrap().push(kind.clone());
+                    let payload = serde_json::json!({
+                        "taskId": tid,
+                        "kind": kind,
+                        "status": "queued",
+                        "stage": kind,
+                        "progress": 0,
+                        "seq": 1
+                    })
+                    .to_string();
+                    let resp = format!("HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path.contains("/events") {
+                    let tid = path.split('/').nth(2).unwrap_or("x");
+                    let ev1 = serde_json::json!({
+                        "taskId": tid, "seq": 2, "status": "running", "stage": "exec", "progress": 50, "message": "halfway"
+                    });
+                    let ev2 = if submitted_inner.lock().unwrap().last().map(|s| s.as_str()) == Some("pipeline.segment") {
+                        serde_json::json!({
+                            "taskId": tid, "seq": 3, "status": "completed", "stage": "done", "progress": 100,
+                            "result": {
+                                "segments": [
+                                    {"id": "seg-a", "title": "片段A", "srcIn": 0.0, "srcOut": 10.0, "sceneSummary": "开场", "reasonType": "keep", "confidence": 0.92},
+                                    {"id": "seg-b", "title": "片段B", "srcIn": 10.0, "srcOut": 20.0, "sceneSummary": "空镜", "reasonType": "filler", "confidence": 0.85}
+                                ]
+                            }
+                        })
+                    } else {
+                        serde_json::json!({
+                            "taskId": tid, "seq": 3, "status": "completed", "stage": "done", "progress": 100,
+                            "result": { "candidates": ["真实 sidecar 生成的新解说文案"] }
+                        })
+                    };
+                    let ndjson = format!("{ev1}\n{ev2}\n");
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ndjson}", ndjson.len());
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await;
+                }
+            });
+        }
+    });
+
+    let exec = TaskExecutor::new(repo.clone(), tasks.clone(), dir.path().to_path_buf(), "test-token".to_string())
+        .with_base_url(format!("http://127.0.0.1:{port}"));
+    let executed = exec.run_dispatch_cycle().await.unwrap();
+    assert_eq!(executed, 2, "expected both queued tasks to run sequentially");
+
+    assert_eq!(repo.get_task(&t1.id).unwrap().status, TaskStatus::Completed);
+    assert_eq!(repo.get_task(&t2.id).unwrap().status, TaskStatus::Completed);
+    assert_eq!(repo.get_task(&t1.id).unwrap().sidecar_cursor_seq, 3);
+
+    // Per docs: analysis segments must start as `keep` (human confirms deletions).
+    let segs = repo.list_workbench_segments("mat-batie-27").unwrap();
+    assert_eq!(segs.len(), 2);
+    assert!(segs.iter().all(|s| s.status == SegmentStatus::Keep));
+    assert!(segs[1].ai_suggested_delete);
+
+    // Script task wrote new candidate back to SQLite
+    let scripts = repo.list_scripts("mat-batie-27").unwrap();
+    assert_eq!(scripts[0].text, "真实 sidecar 生成的新解说文案");
+
+    // Duplicate callback seq must be deduplicated idempotently
+    assert!(!repo.record_callback_event_if_new(&t1.id, Some(3), "complete").unwrap());
+    assert!(repo.record_callback_event_if_new(&t1.id, Some(4), "progress").unwrap());
+}
+
+#[test]
+fn test_rv02_rv03_rv04_security_edl_voice_dedup_and_backup_paths() {
+    let (_dir, repo) = setup_seeded_repo();
+
+    // RV-02: Untrusted sidecar executable MUST be rejected
+    let err = SidecarManager::find_trusted_binary(Some("/bin/sh"), None).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unauthorized);
+    let trav = SidecarManager::find_trusted_binary(Some("/tmp/../docuvideo-engine"), None).unwrap_err();
+    assert_eq!(trav.code, ErrorCode::ValidationError);
+
+    // RV-02: Public callback endpoint struct MUST NOT serialize token
+    let pub_info = CallbackEndpointPublicInfo {
+        base_url: "http://127.0.0.1:9999".to_string(),
+        port: 9999,
+    };
+    let pub_json = serde_json::to_value(&pub_info).unwrap();
+    assert!(pub_json.get("token").is_none());
+
+    // RV-03: Reordered EDL ([4,8) order=1 -> [0,4) order=2) emits explicit order
+    let segs = repo.list_workbench_segments("mat-batie-27").unwrap();
+    let mut reordered_ids: Vec<String> = segs.iter().map(|s| s.id.clone()).collect();
+    reordered_ids.swap(0, 2); // move ch-3 ([16,26)) ahead of ch-1 ([0,8))
+    repo.reorder_segments(&reordered_ids).unwrap();
+    let edl = build_edl_for_material(&repo, "mat-batie-27").unwrap();
+    assert_eq!(edl.clips[0].segment_id, "ch-3");
+    assert_eq!(edl.clips[0].order, 1);
+    assert_eq!(edl.clips[1].segment_id, "ch-1");
+    assert_eq!(edl.clips[1].order, 2);
+    let sidecar_edl = build_sidecar_edl_payload(&edl, false);
+    assert_eq!(sidecar_edl["segments"][0]["id"], "ch-3");
+    assert_eq!(sidecar_edl["segments"][0]["order"], 1);
+    assert_eq!(sidecar_edl["segments"][1]["id"], "ch-1");
+    assert_eq!(sidecar_edl["segments"][1]["order"], 2);
+
+    // RV-03: Unverified voice preset MUST be blocked with VOICE_UNVERIFIED
+    let exec = TaskExecutor::new(
+        repo.clone(),
+        TaskService::new(repo.clone(), Arc::new(RecordingEmitter::new())),
+        _dir.path().to_path_buf(),
+        "tok".to_string(),
+    );
+    let v_err = exec.ensure_voice_allowed("voice-docu-male").unwrap_err();
+    assert_eq!(v_err.code, ErrorCode::VoiceUnverified);
+
+    // RV-03: Canonical voice params strip non-canonical keys
+    let params = TaskExecutor::build_canonical_voice_params(Some(1.1), Some(0.0), Some(50), None, None);
+    assert_eq!(params["speed"], 1.1);
+    assert_eq!(params["pauseMs"], 400);
+    assert!(params.get("pauseLevel").is_none());
+    assert!(params.get("emotionLevel").is_none());
+
+    // RV-03: Duplicate published fingerprint in same project rejected with DUPLICATE_ASSET
+    repo.apply_material_result(
+        "mat-batie-28",
+        docuvideo_lib::models::MaterialResultCallback {
+            task_id: None,
+            status: Some(MaterialStatus::Ready),
+            file_path: None,
+            duration_sec: None,
+            fingerprint: None,
+            raw_fingerprint: Some("sha256:raw-dup".to_string()),
+            published_fingerprint: Some("sha256:pub-dup".to_string()),
+            source_id: Some("vidA".to_string()),
+            validator: None,
+            error_message: None,
+            metadata: None,
+        },
+    )
+    .unwrap();
+    let dup_err = repo
+        .apply_material_result(
+            "mat-batie-29",
+            docuvideo_lib::models::MaterialResultCallback {
+                task_id: None,
+                status: Some(MaterialStatus::Ready),
+                file_path: None,
+                duration_sec: None,
+                fingerprint: None,
+                raw_fingerprint: None,
+                published_fingerprint: Some("sha256:pub-dup".to_string()),
+                source_id: None,
+                validator: None,
+                error_message: None,
+                metadata: None,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(dup_err.code, ErrorCode::DuplicateAsset);
+
+    // RV-04: Backup dest_dir rejects protected system directory symlink escape
+    let sym_dir = TempDir::new().unwrap();
+    let link = sym_dir.path().join("escape_etc");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/etc", &link).unwrap();
+        let sym_err = validate_custom_dest_dir(&link.display().to_string()).unwrap_err();
+        assert_eq!(sym_err.code, ErrorCode::ValidationError);
+    }
+}
+
+#[tokio::test]
+async fn test_rv04_health_check_rejects_non_loopback_and_redirects() {
+    // Non-loopback URL rejected
+    let err = SidecarManager::health_check("http://example.com:8765", 1000)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationError);
+
+    // Redirect rejected
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf).await;
+            let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+    let redir_err = SidecarManager::health_check(&format!("http://127.0.0.1:{port}"), 1500)
+        .await
+        .unwrap_err();
+    assert_eq!(redir_err.code, ErrorCode::SidecarUnavailable);
+}
+
+#[test]
+fn test_models_dir_creation_validation_and_sidecar_env_vars() {
+    use docuvideo_lib::callback::CallbackEndpointInfo;
+    use docuvideo_lib::model_manager::{
+        build_sidecar_env_vars, ensure_model_dirs, resolve_models_root,
+        validate_and_prepare_models_dir, DEFAULT_LLM_MODEL_TAG, DEFAULT_VLM_MODEL_TAG,
+        MODEL_SUBDIRS,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("app_data");
+    let custom_models = tmp.path().join("custom_models");
+    let (_db_tmp, repo) = setup_seeded_repo();
+    let mut settings = repo.get_settings().unwrap();
+    settings.models_root = None;
+
+    let default_root = resolve_models_root(&data_dir, &settings);
+    assert_eq!(default_root, data_dir.join("models"));
+    ensure_model_dirs(&default_root).unwrap();
+    for sub in MODEL_SUBDIRS {
+        assert!(default_root.join(sub).is_dir(), "missing subdir {sub}");
+    }
+
+    let cb = CallbackEndpointInfo {
+        base_url: "http://127.0.0.1:9999".to_string(),
+        port: 9999,
+        token: "secret-tok".to_string(),
+    };
+    let envs: std::collections::HashMap<String, String> =
+        build_sidecar_env_vars(&data_dir, &settings, Some(&cb))
+            .into_iter()
+            .collect();
+
+    assert_eq!(
+        envs.get("DOCUVIDEO_MODELS_DIR").unwrap(),
+        &default_root.display().to_string()
+    );
+    assert_eq!(
+        envs.get("OLLAMA_MODELS").unwrap(),
+        &default_root.join("ollama").display().to_string()
+    );
+    assert_eq!(
+        envs.get("DOCUVIDEO_PIPER_MODEL").unwrap(),
+        &default_root
+            .join("tts/piper-huayan/zh_CN-huayan-medium.onnx")
+            .display()
+            .to_string()
+    );
+    assert_eq!(
+        envs.get("DOCUVIDEO_WHISPER_PATH").unwrap(),
+        &default_root
+            .join("asr/faster-whisper-small")
+            .display()
+            .to_string()
+    );
+    assert_eq!(envs.get("DOCUVIDEO_VLM_MODEL").unwrap(), DEFAULT_VLM_MODEL_TAG);
+    assert_eq!(envs.get("DOCUVIDEO_LLM_MODEL").unwrap(), DEFAULT_LLM_MODEL_TAG);
+    let allowed = envs.get("DOCUVIDEO_ALLOWED_ROOTS").unwrap();
+    assert!(allowed.contains(&data_dir.display().to_string()));
+    assert!(allowed.contains(&default_root.display().to_string()));
+    assert_eq!(envs.get("DOCUVIDEO_TOKEN").unwrap(), "secret-tok");
+
+    // Explicit overrides for whisper and piper take precedence.
+    let override_whisper = tmp.path().join("ext_whisper");
+    let override_piper = tmp.path().join("ext_piper.onnx");
+    settings.whisper_model_path = Some(override_whisper.display().to_string());
+    settings.piper_model_path = Some(override_piper.display().to_string());
+    settings.models_root = Some(custom_models.display().to_string());
+    let custom_envs: std::collections::HashMap<String, String> =
+        build_sidecar_env_vars(&data_dir, &settings, None)
+            .into_iter()
+            .collect();
+    assert_eq!(
+        custom_envs.get("DOCUVIDEO_MODELS_DIR").unwrap(),
+        &custom_models.display().to_string()
+    );
+    assert_eq!(
+        custom_envs.get("DOCUVIDEO_WHISPER_PATH").unwrap(),
+        &override_whisper.display().to_string()
+    );
+    assert_eq!(
+        custom_envs.get("DOCUVIDEO_PIPER_MODEL").unwrap(),
+        &override_piper.display().to_string()
+    );
+
+    // Path validation rejects relative, traversal, and system paths.
+    assert!(validate_and_prepare_models_dir("relative/models").is_err());
+    assert!(validate_and_prepare_models_dir("/tmp/../etc/models").is_err());
+    assert!(validate_and_prepare_models_dir("/System/Library/models").is_err());
+    let ok_dir = validate_and_prepare_models_dir(&custom_models.display().to_string()).unwrap();
+    assert!(ok_dir.join("vlm").is_dir());
+    assert!(ok_dir.join("ollama").is_dir());
+}
+
+#[tokio::test]
+async fn test_models_list_fallback_and_model_missing_gate() {
+    use docuvideo_lib::model_manager::{
+        check_required_models_for_roles, summarize_models, ModelManager,
+        RecordingModelProgressEmitter,
+    };
+    use docuvideo_lib::sidecar_client::SidecarClient;
+    use std::sync::Arc;
+
+    let (tmp, repo) = setup_seeded_repo();
+    let emitter = Arc::new(RecordingModelProgressEmitter::new());
+    let mgr = ModelManager::new(
+        tmp.path().to_path_buf(),
+        None,
+        repo.clone(),
+        SidecarManager::new(),
+        None,
+        emitter,
+    );
+
+    // Switch models dir via set_models_dir and verify SQLite persistence.
+    let new_dir = tmp.path().join("unified_models");
+    let info = mgr
+        .set_models_dir(&new_dir.display().to_string(), None)
+        .unwrap();
+    assert_eq!(info.models_root, new_dir.display().to_string());
+    assert!(!info.is_default);
+    assert_eq!(info.subdirs.len(), 5);
+    assert_eq!(
+        repo.get_settings().unwrap().models_root.as_deref(),
+        Some(new_dir.display().to_string().as_str())
+    );
+
+    // Unreachable sidecar port -> graceful local scan fallback.
+    let dead_client = SidecarClient::new("http://127.0.0.1:1", "tok").unwrap();
+    let list = mgr.list_models(&dead_client).await.unwrap();
+    assert!(!list.sidecar_available);
+    assert_eq!(list.models.len(), 4);
+    assert!(list.message.as_deref().unwrap_or("").contains("未就绪"));
+
+    let summary = summarize_models(&list);
+    assert!(!summary.all_required_ready);
+    assert_eq!(summary.required_total, 4);
+    assert_eq!(summary.required_installed, 0);
+
+    // Missing VLM model triggers structured MODEL_MISSING error with model name & guidance.
+    let err = check_required_models_for_roles(&list, &["vlm"], "画面分析").unwrap_err();
+    assert_eq!(err.code, ErrorCode::ModelMissing);
+    assert!(err.message.contains("Qwen3-VL 2B"));
+    assert!(err.message.contains("设置"));
+}
+
+#[tokio::test]
+async fn test_models_download_progress_events_and_cancel_with_stub_sidecar() {
+    use docuvideo_lib::model_manager::{ModelManager, RecordingModelProgressEmitter};
+    use docuvideo_lib::sidecar_client::SidecarClient;
+    use std::sync::{Arc, Mutex};
+
+    let cancelled_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let cancelled_clone = cancelled_ids.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let cancelled_inner = cancelled_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "GET" && path == "/models" {
+                    let body = serde_json::json!({
+                        "modelsRoot": "/tmp/mock-models",
+                        "diskFreeBytes": 50_000_000_000u64,
+                        "totalInstalledBytes": 1_830_000_000u64,
+                        "models": [
+                            {
+                                "id": "qwen3-1.7b",
+                                "role": "llm",
+                                "name": "Qwen3 1.7B",
+                                "description": "LLM",
+                                "required": true,
+                                "license": "Apache-2.0",
+                                "source": "Qwen/Qwen3-1.7B-GGUF",
+                                "version": "Q8_0",
+                                "totalBytes": 1_830_000_000u64,
+                                "installed": true,
+                                "status": "installed",
+                                "installedBytes": 1_830_000_000u64,
+                                "files": [],
+                                "ollamaModel": "docuvideo-qwen3:1.7b"
+                            },
+                            {
+                                "id": "faster-whisper-small",
+                                "role": "asr",
+                                "name": "Faster-Whisper Small",
+                                "description": "ASR",
+                                "required": true,
+                                "license": "MIT",
+                                "source": "Systran/faster-whisper-small",
+                                "version": "small",
+                                "totalBytes": 484_000_000u64,
+                                "installed": false,
+                                "status": "missing",
+                                "installedBytes": 0u64,
+                                "files": []
+                            }
+                        ]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if method == "POST" && path == "/tasks" {
+                    let body = serde_json::json!({
+                        "taskId": "mdl-task-1",
+                        "kind": "models.download",
+                        "status": "queued",
+                        "stage": "download",
+                        "progress": 0,
+                        "seq": 1,
+                        "message": "queued"
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && path.starts_with("/tasks/mdl-task-1/events") {
+                    let evt1 = serde_json::json!({
+                        "taskId": "mdl-task-1",
+                        "seq": 2,
+                        "status": "running",
+                        "stage": "downloading",
+                        "progress": 42,
+                        "message": "Downloading 42%"
+                    });
+                    let evt2 = serde_json::json!({
+                        "taskId": "mdl-task-1",
+                        "seq": 3,
+                        "status": "completed",
+                        "stage": "verify",
+                        "progress": 100,
+                        "message": "Verified"
+                    });
+                    let ndjson = format!("{evt1}\n{evt2}\n");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ndjson}",
+                        ndjson.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if method == "POST" && path == "/tasks/mdl-task-cancel/cancel" {
+                    cancelled_inner
+                        .lock()
+                        .unwrap()
+                        .push("mdl-task-cancel".to_string());
+                    let body = serde_json::json!({
+                        "taskId": "mdl-task-cancel",
+                        "status": "cancelled",
+                        "stage": "cancel",
+                        "progress": 10,
+                        "seq": 2,
+                        "cancelRequested": true
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if method == "POST" && path == "/tasks/cancel-test" {
+                    // unused
+                } else {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let (tmp, repo) = setup_seeded_repo();
+    let emitter = Arc::new(RecordingModelProgressEmitter::new());
+    let mgr = ModelManager::new(
+        tmp.path().to_path_buf(),
+        None,
+        repo,
+        SidecarManager::new(),
+        None,
+        emitter.clone(),
+    );
+    let client = SidecarClient::new(&base_url, "dev-token").unwrap();
+
+    // Real sidecar /models response is merged cleanly.
+    let list = mgr.list_models(&client).await.unwrap();
+    assert!(list.sidecar_available);
+    assert_eq!(list.models.len(), 2);
+    assert_eq!(list.models[0].id, "qwen3-1.7b");
+    assert!(list.models[0].installed);
+    assert!(!list.models[1].installed);
+
+    // Download streams NDJSON events and emits model://progress events.
+    let action = mgr
+        .start_model_operation(&client, "faster-whisper-small", "download", false, None)
+        .await
+        .unwrap();
+    assert_eq!(action.task_id, "mdl-task-1");
+
+    // Wait briefly for background NDJSON consumer.
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let events = emitter.snapshot();
+    assert!(events.len() >= 3, "expected >=3 events, got {events:?}");
+    assert!(events.iter().any(|e| e.progress == 42 && e.status == "downloading"));
+    assert!(events.iter().any(|e| e.progress == 100 && e.status == "installed"));
+
+    // Verify model://progress mapping for cancel event.
+    let cancel_evt = docuvideo_lib::model_manager::map_task_event_to_model_progress(
+        "qwen3-vl-2b",
+        "download",
+        &docuvideo_lib::sidecar_client::SidecarTaskEvent {
+            task_id: "mdl-task-cancel".to_string(),
+            seq: 2,
+            status: "cancelled".to_string(),
+            stage: "cancel".to_string(),
+            progress: 10,
+            message: Some("Cancelled".to_string()),
+            result: None,
+            error: None,
+        },
+    );
+    assert_eq!(cancel_evt.status, "cancelled");
+    assert_eq!(cancel_evt.model_id, "qwen3-vl-2b");
+}
+
+#[test]
+fn test_auto_start_sidecar_missing_stays_stopped_and_logs_warning() {
+    use docuvideo_lib::backup::BackupService;
+    use docuvideo_lib::db::Database;
+    use docuvideo_lib::executor::TaskExecutor;
+    use docuvideo_lib::model_manager::{ModelManager, RecordingModelProgressEmitter};
+    use docuvideo_lib::secrets::{InMemorySecretBackend, SecretService};
+    use docuvideo_lib::sidecar::{RecordingLogForwarder, SidecarState, TRUSTED_SIDECAR_NAME};
+    use docuvideo_lib::state::AppState;
+    use docuvideo_lib::tasks::{RecordingEmitter, TaskService};
+    use std::sync::Arc;
+
+    let (tmp, repo) = setup_seeded_repo();
+    let missing_bin = tmp.path().join("missing/docuvideo-engine");
+    let free_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut settings = repo.get_settings().unwrap();
+    settings.sidecar_binary_path = Some(missing_bin.display().to_string());
+    settings.local_service_port = free_port;
+    repo.update_settings(settings).unwrap();
+
+    let db = Database::open_in_dir(tmp.path()).unwrap();
+    let tasks = TaskService::new(repo.clone(), Arc::new(RecordingEmitter::new()));
+    let executor = TaskExecutor::new(repo.clone(), tasks.clone(), tmp.path().to_path_buf(), String::new());
+    let backups = BackupService::new(db.clone(), tmp.path());
+    let secrets = SecretService::new(db, Arc::new(InMemorySecretBackend::default()));
+    let sidecar = SidecarManager::new();
+    let log_forwarder = Arc::new(RecordingLogForwarder::new());
+    let model_manager = ModelManager::new(
+        tmp.path().to_path_buf(),
+        None,
+        repo.clone(),
+        sidecar.clone(),
+        Some(log_forwarder.clone()),
+        Arc::new(RecordingModelProgressEmitter::new()),
+    );
+
+    let app_state = AppState::new(
+        tmp.path().to_path_buf(),
+        None,
+        repo,
+        tasks,
+        executor,
+        backups,
+        secrets,
+        sidecar,
+        model_manager,
+        Some(log_forwarder.clone()),
+    );
+
+    let status = app_state.auto_start_sidecar_on_startup();
+    assert_eq!(status.name, TRUSTED_SIDECAR_NAME);
+    assert_eq!(status.state, SidecarState::Stopped);
+    assert!(status.pid.is_none());
+    assert_eq!(
+        app_state.sidecar.status(TRUSTED_SIDECAR_NAME).unwrap().state,
+        SidecarState::Stopped
+    );
+    let logs = log_forwarder.snapshot();
+    assert!(
+        logs.iter().any(|e| e.stream == "stderr" && e.line.contains("SidecarNotFound")),
+        "expected SidecarNotFound warning log, got {logs:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_auto_start_sidecar_no_duplicate_and_bundled_resource_lookup() {
+    use docuvideo_lib::backup::BackupService;
+    use docuvideo_lib::db::Database;
+    use docuvideo_lib::executor::TaskExecutor;
+    use docuvideo_lib::model_manager::{ModelManager, RecordingModelProgressEmitter};
+    use docuvideo_lib::secrets::{InMemorySecretBackend, SecretService};
+    use docuvideo_lib::sidecar::{RecordingLogForwarder, SidecarState, TRUSTED_SIDECAR_NAME};
+    use docuvideo_lib::state::AppState;
+    use docuvideo_lib::tasks::{RecordingEmitter, TaskService};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    let (tmp, repo) = setup_seeded_repo();
+    // Create bundled resource layout `binaries/docuvideo-engine/docuvideo-engine`.
+    let res_dir = tmp.path().join("Resources");
+    let bundled_dir = res_dir.join("binaries").join(TRUSTED_SIDECAR_NAME);
+    std::fs::create_dir_all(bundled_dir.join("_internal")).unwrap();
+    let bin_path = bundled_dir.join(TRUSTED_SIDECAR_NAME);
+    std::fs::write(&bin_path, "#!/bin/sh\nsleep 30\n").unwrap();
+    let mut perms = std::fs::metadata(&bin_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&bin_path, perms).unwrap();
+
+    // Verify release-mode resource lookup locates the bundled resource path cleanly.
+    let found = SidecarManager::find_trusted_binary_with_context(
+        None,
+        Some(&res_dir),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(found, bin_path);
+
+    let free_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut settings = repo.get_settings().unwrap();
+    settings.sidecar_binary_path = Some(bin_path.display().to_string());
+    settings.local_service_port = free_port;
+    repo.update_settings(settings).unwrap();
+
+    let db = Database::open_in_dir(tmp.path()).unwrap();
+    let tasks = TaskService::new(repo.clone(), Arc::new(RecordingEmitter::new()));
+    let executor = TaskExecutor::new(repo.clone(), tasks.clone(), tmp.path().to_path_buf(), String::new());
+    let backups = BackupService::new(db.clone(), tmp.path());
+    let secrets = SecretService::new(db, Arc::new(InMemorySecretBackend::default()));
+    let sidecar = SidecarManager::new();
+    let log_forwarder = Arc::new(RecordingLogForwarder::new());
+    let model_manager = ModelManager::new(
+        tmp.path().to_path_buf(),
+        Some(res_dir.clone()),
+        repo.clone(),
+        sidecar.clone(),
+        Some(log_forwarder.clone()),
+        Arc::new(RecordingModelProgressEmitter::new()),
+    );
+
+    let app_state = AppState::new(
+        tmp.path().to_path_buf(),
+        Some(res_dir),
+        repo,
+        tasks,
+        executor,
+        backups,
+        secrets,
+        sidecar,
+        model_manager,
+        Some(log_forwarder),
+    );
+
+    let first = app_state.try_start_sidecar().unwrap();
+    assert_eq!(first.state, SidecarState::Running);
+    let pid1 = first.pid.expect("expected live pid");
+
+    // Calling again MUST reuse the running process rather than spawning a duplicate.
+    let second = app_state.try_start_sidecar().unwrap();
+    assert_eq!(second.state, SidecarState::Running);
+    assert_eq!(second.pid, Some(pid1));
+
+    app_state.shutdown();
+    assert_eq!(
+        app_state.sidecar.status(TRUSTED_SIDECAR_NAME).unwrap().state,
+        SidecarState::Stopped
+    );
+}
+
+#[test]
+fn test_dev_venv_lookup_priority_and_release_fallback() {
+    use docuvideo_lib::sidecar::SidecarManager;
+
+    let tmp = TempDir::new().unwrap();
+    let repo_root = tmp.path().join("repo");
+    let venv_bin = repo_root.join("sidecar/.venv/bin/docuvideo-engine");
+    let res_dir = tmp.path().join("resources");
+    let res_bin = res_dir.join("binaries/docuvideo-engine/docuvideo-engine");
+    let target_debug_dir = repo_root.join("src-tauri/target/debug");
+    let stale_sibling_bin = target_debug_dir.join("binaries/docuvideo-engine/docuvideo-engine");
+    let exe_path = target_debug_dir.join("docuvideo");
+
+    for p in [&venv_bin, &res_bin, &stale_sibling_bin, &exe_path] {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"#!/bin/sh\n").unwrap();
+    }
+
+    // Debug mode: prefers live repo sidecar/.venv/bin/docuvideo-engine even when resource_dir and stale sibling exist.
+    let debug_resolved = SidecarManager::find_trusted_binary_with_context(
+        None,
+        Some(&res_dir),
+        Some(&repo_root.join("src-tauri")),
+        Some(&exe_path),
+        true,
+    )
+    .unwrap();
+    assert_eq!(debug_resolved, venv_bin);
+
+    // Release mode: keeps resource_dir priority over dev venv.
+    let release_resolved = SidecarManager::find_trusted_binary_with_context(
+        None,
+        Some(&res_dir),
+        Some(&repo_root.join("src-tauri")),
+        Some(&exe_path),
+        false,
+    )
+    .unwrap();
+    assert_eq!(release_resolved, res_bin);
+
+    // Debug mode with NO venv: falls back to resource_dir.
+    std::fs::remove_file(&venv_bin).unwrap();
+    let no_venv_resolved = SidecarManager::find_trusted_binary_with_context(
+        None,
+        Some(&res_dir),
+        Some(&repo_root.join("src-tauri")),
+        Some(&exe_path),
+        true,
+    )
+    .unwrap();
+    assert_eq!(no_venv_resolved, res_bin);
+}
+
+#[test]
+fn test_managed_runtime_env_vars_and_stack_orchestration() {
+    use docuvideo_lib::model_manager::{
+        build_bridge_env_vars, build_ollama_env_vars, build_sidecar_env_vars, DEFAULT_OLLAMA_HOST,
+        DEFAULT_OLLAMA_URL,
+    };
+    use docuvideo_lib::models::AppSettings;
+    use docuvideo_lib::sidecar::{
+        RecordingLogForwarder, SidecarManager, SidecarState, TRUSTED_BRIDGE_NAME,
+        TRUSTED_OLLAMA_NAME, TRUSTED_SIDECAR_NAME,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("app_data");
+    let models_root = tmp.path().join("models");
+    let settings = AppSettings {
+        local_service_port: 19765,
+        local_inference_url: "http://127.0.0.1:19766".to_string(),
+        models_root: Some(models_root.display().to_string()),
+        ..AppSettings::default()
+    };
+
+    let ollama_envs = build_ollama_env_vars(&data_dir, &models_root, DEFAULT_OLLAMA_HOST);
+    let ollama_map: std::collections::HashMap<_, _> = ollama_envs.iter().cloned().collect();
+    assert_eq!(ollama_map.get("OLLAMA_HOST").map(String::as_str), Some(DEFAULT_OLLAMA_HOST));
+    assert_eq!(
+        ollama_map.get("OLLAMA_MODELS").map(String::as_str),
+        Some(models_root.join("ollama").to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        ollama_map.get("HOME").map(String::as_str),
+        Some(models_root.join("ollama-home").to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        ollama_map.get("TMPDIR").map(String::as_str),
+        Some(data_dir.join("tmp").to_string_lossy().as_ref())
+    );
+
+    let bridge_envs = build_bridge_env_vars(&data_dir, &settings, DEFAULT_OLLAMA_URL, None);
+    let bridge_map: std::collections::HashMap<_, _> = bridge_envs.iter().cloned().collect();
+    assert_eq!(
+        bridge_map.get("DOCUVIDEO_OLLAMA_URL").map(String::as_str),
+        Some(DEFAULT_OLLAMA_URL)
+    );
+    assert_eq!(
+        bridge_map.get("DOCUVIDEO_MODELS_DIR").map(String::as_str),
+        Some(models_root.to_string_lossy().as_ref())
+    );
+
+    let engine_envs = build_sidecar_env_vars(&data_dir, &settings, None);
+    let engine_map: std::collections::HashMap<_, _> = engine_envs.iter().cloned().collect();
+    assert_eq!(
+        engine_map.get("DOCUVIDEO_INFERENCE_URL").map(String::as_str),
+        Some("http://127.0.0.1:19766/infer")
+    );
+    assert_eq!(
+        engine_map.get("DOCUVIDEO_OLLAMA_URL").map(String::as_str),
+        Some(DEFAULT_OLLAMA_URL)
+    );
+
+    // Create fake executables recording launch order into a log file
+    let order_file = tmp.path().join("launch_order.txt");
+    let fake_ollama = tmp.path().join("ollama");
+    let fake_engine = tmp.path().join("docuvideo-engine");
+    std::fs::write(
+        &fake_ollama,
+        format!(
+            "#!/bin/sh\necho ollama >> '{}'\nsleep 30\n",
+            order_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &fake_engine,
+        format!(
+            "#!/bin/sh\necho \"engine:$1\" >> '{}'\nsleep 30\n",
+            order_file.display()
+        ),
+    )
+    .unwrap();
+    for p in [&fake_ollama, &fake_engine] {
+        let mut perms = std::fs::metadata(p).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(p, perms).unwrap();
+    }
+
+    let pick_free_port = || -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let o_port = pick_free_port();
+    let b_port = pick_free_port();
+    let e_port = pick_free_port();
+
+    let manager = SidecarManager::new();
+    let logs = Arc::new(RecordingLogForwarder::new());
+    let ollama_refs: Vec<(&str, &str)> = ollama_envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let bridge_refs: Vec<(&str, &str)> = bridge_envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let engine_refs: Vec<(&str, &str)> = engine_envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+
+    let st = manager
+        .start_runtime_stack(
+            Some(fake_engine.to_str().unwrap()),
+            None,
+            Some(&fake_ollama),
+            o_port,
+            &ollama_refs,
+            b_port,
+            &bridge_refs,
+            e_port,
+            &engine_refs,
+            Some(logs.clone()),
+        )
+        .unwrap();
+    assert_eq!(st.state, SidecarState::Running);
+    assert_eq!(manager.status(TRUSTED_OLLAMA_NAME).unwrap().state, SidecarState::Running);
+    assert_eq!(manager.status(TRUSTED_BRIDGE_NAME).unwrap().state, SidecarState::Running);
+    assert_eq!(manager.status(TRUSTED_SIDECAR_NAME).unwrap().state, SidecarState::Running);
+
+    // Wait briefly for the spawned shell scripts to flush their launch markers
+    for _ in 0..20 {
+        if order_file.exists() {
+            if let Ok(content) = std::fs::read_to_string(&order_file) {
+                if content.lines().count() >= 3 {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let order_lines: Vec<String> = std::fs::read_to_string(&order_file)
+        .unwrap()
+        .lines()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(order_lines.len(), 3, "expected 3 launch markers, got {order_lines:?}");
+    assert!(order_lines.contains(&"ollama".to_string()));
+    assert!(order_lines.contains(&"engine:bridge".to_string()));
+    assert!(order_lines.contains(&"engine:--port".to_string()));
+    assert_eq!(order_lines[0], "ollama", "ollama should launch first, got {order_lines:?}");
+
+    manager.stop_all();
+    assert_eq!(manager.status(TRUSTED_OLLAMA_NAME).unwrap().state, SidecarState::Stopped);
+    assert_eq!(manager.status(TRUSTED_BRIDGE_NAME).unwrap().state, SidecarState::Stopped);
+    assert_eq!(manager.status(TRUSTED_SIDECAR_NAME).unwrap().state, SidecarState::Stopped);
+
+    // Missing ollama MUST NOT block bridge/engine startup
+    let missing_ollama = tmp.path().join("no-such-ollama");
+    let st2 = manager
+        .start_runtime_stack(
+            Some(fake_engine.to_str().unwrap()),
+            None,
+            Some(&missing_ollama),
+            pick_free_port(),
+            &ollama_refs,
+            pick_free_port(),
+            &bridge_refs,
+            pick_free_port(),
+            &engine_refs,
+            Some(logs.clone()),
+        )
+        .unwrap();
+    assert_eq!(st2.state, SidecarState::Running);
+    assert!(logs
+        .snapshot()
+        .iter()
+        .any(|e| e.name == TRUSTED_OLLAMA_NAME && e.line.contains("不阻塞引擎")));
+    manager.stop_all();
+
+    // Unresponsive occupied port returns clear actionable error instead of generic unreachable
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy_port = occupied.local_addr().unwrap().port();
+    let err = manager
+        .start_trusted(Some(fake_engine.to_str().unwrap()), None, busy_port, &engine_refs, None)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::SidecarUnavailable);
+    assert!(err.message.contains("已被无响应或冲突进程占用"));
+}
+
+#[tokio::test]
+async fn test_in03_ed03_and_style_training_with_stub_sidecar() {
+    use docuvideo_lib::file_picker::{
+        validate_and_import_media_file, FakeFilePicker, FilePickKind, FilePicker,
+        MAX_VIDEO_IMPORT_BYTES,
+    };
+    use docuvideo_lib::models::ExportOptionsInput;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1) FakeFilePicker & validation helper
+    let tmp = TempDir::new().unwrap();
+    let sample_video = tmp.path().join("ref-sample.mp4");
+    let sample_bgm = tmp.path().join("bgm-track.wav");
+    let bad_file = tmp.path().join("notes.txt");
+    std::fs::write(&sample_video, b"fake-video-bytes").unwrap();
+    std::fs::write(&sample_bgm, b"fake-wav-bytes").unwrap();
+    std::fs::write(&bad_file, b"not-media").unwrap();
+
+    let picker = FakeFilePicker::new(vec![
+        sample_video.display().to_string(),
+        sample_bgm.display().to_string(),
+    ]);
+    assert_eq!(picker.pick_files(FilePickKind::Video, false).unwrap().len(), 1);
+    assert_eq!(picker.pick_files(FilePickKind::Video, true).unwrap().len(), 2);
+
+    let bad_err = validate_and_import_media_file(
+        bad_file.to_str().unwrap(),
+        &tmp.path().join("imports/references"),
+        FilePickKind::Video,
+        MAX_VIDEO_IMPORT_BYTES,
+    )
+    .unwrap_err();
+    assert_eq!(bad_err.code, ErrorCode::ValidationError);
+
+    // 2) Setup DB + executor + stub loopback sidecar capturing submitted payloads
+    let db = Database::open_in_dir(tmp.path()).unwrap();
+    seed_demo_data(&db).unwrap();
+    let repo = Repository::new(db);
+    let emitter = Arc::new(RecordingEmitter::new());
+    let tasks = TaskService::new(repo.clone(), emitter);
+
+    let source_mat = tmp.path().join("mat-source.mp4");
+    std::fs::write(&source_mat, b"stub-source-video").unwrap();
+    {
+        let conn = repo.db().lock().unwrap();
+        conn.execute(
+            "UPDATE materials SET file_path = ?1, rights_status = 'cc' WHERE id = 'mat-batie-27'",
+            rusqlite::params![source_mat.display().to_string()],
+        )
+        .unwrap();
+    }
+
+    let captured_tasks: Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured_clone = captured_tasks.clone();
+    let token = "test-internal-token".to_string();
+    let expected_token = token.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+    let stub_handle = tokio::spawn(async move {
+        let mut last_kind: std::collections::HashMap<String, (String, serde_json::Value)> =
+            std::collections::HashMap::new();
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 65536];
+            let Ok(n) = socket.read(&mut buf).await else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first_line = req.lines().next().unwrap_or("");
+            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+
+            if first_line.starts_with("GET /health ") {
+                let body = r#"{"status":"ok","service":"docuvideo-engine","version":"0.1.0","ffmpegOk":true,"modelsReady":true}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(resp.as_bytes()).await;
+                continue;
+            }
+
+            if !req.contains(&format!("x-internal-token: {expected_token}"))
+                && !req.contains(&format!("X-Internal-Token: {expected_token}"))
+            {
+                let body = r#"{"code":"UNAUTHORIZED","message":"bad token"}"#;
+                let resp = format!("HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(resp.as_bytes()).await;
+                continue;
+            }
+
+            if first_line.starts_with("POST /tasks ") {
+                let json: serde_json::Value = serde_json::from_str(body_str).unwrap_or_default();
+                let tid = json.get("taskId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let kind = json.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let payload = json.get("payload").cloned().unwrap_or(serde_json::Value::Null);
+                captured_clone.lock().unwrap().push((kind.clone(), payload.clone()));
+                last_kind.insert(tid.clone(), (kind.clone(), payload));
+                let body = serde_json::json!({"taskId": tid, "kind": kind, "status": "queued", "seq": 1}).to_string();
+                let resp = format!("HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(resp.as_bytes()).await;
+                continue;
+            }
+
+            if first_line.starts_with("GET /tasks/") && first_line.contains("/events") {
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let tid = path
+                    .trim_start_matches("/tasks/")
+                    .split('/')
+                    .next()
+                    .unwrap_or("");
+                let (kind, payload) = last_kind.get(tid).cloned().unwrap_or_default();
+                let ndjson = match kind.as_str() {
+                    "ingest.search" => {
+                        let q = payload.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                        if q == "rate-limit" {
+                            serde_json::json!({
+                                "taskId": tid, "seq": 2, "status": "failed", "stage": "ingest.search", "progress": 100,
+                                "error": {"code": "INGEST_RATE_LIMITED", "message": "HTTP 429"}
+                            }).to_string() + "\n"
+                        } else {
+                            serde_json::json!({
+                                "taskId": tid, "seq": 2, "status": "completed", "stage": "ingest.search", "progress": 100,
+                                "result": {"candidates": [{
+                                    "id": "abc12345678",
+                                    "title": format!("Result for {q}"),
+                                    "durationSec": 325.0,
+                                    "thumbnail": "https://i.ytimg.com/vi/abc12345678/hqdefault.jpg",
+                                    "uploader": "TruckDocs",
+                                    "webpageUrl": "https://www.youtube.com/watch?v=abc12345678",
+                                    "rightsStatus": "unknown"
+                                }]}
+                            }).to_string() + "\n"
+                        }
+                    }
+                    "ingest.parse" => {
+                        serde_json::json!({
+                            "taskId": tid, "seq": 2, "status": "completed", "stage": "ingest.parse", "progress": 100,
+                            "result": {
+                                "id": "xyz98765432",
+                                "title": "Parsed Video",
+                                "duration": 612.0,
+                                "thumbnail": "https://i.ytimg.com/vi/xyz98765432/hqdefault.jpg",
+                                "uploader": "Workshop",
+                                "license": "CC BY",
+                                "width": 1920,
+                                "height": 1080,
+                                "sourceUrl": payload.get("url").and_then(|v| v.as_str()).unwrap_or("")
+                            }
+                        }).to_string() + "\n"
+                    }
+                    "pipeline.style" => {
+                        serde_json::json!({
+                            "taskId": tid, "seq": 2, "status": "running", "stage": "pipeline.style", "progress": 50, "message": "分析切点"
+                        }).to_string() + "\n" + &serde_json::json!({
+                            "taskId": tid, "seq": 3, "status": "completed", "stage": "pipeline.style", "progress": 100,
+                            "result": {"styleProfile": {
+                                "engine": "ffmpeg-heuristic",
+                                "scores": {"pacing": 75.0, "shotPacing": 75.0, "speechPacing": null, "audioStyle": 68.0},
+                                "features": {"durationSec": 12.5, "cutCount": 4, "shotCount": 5, "avgShotDurationSec": 2.5},
+                                "confidence": 0.55,
+                                "fallbackCodes": ["MODEL_MISSING"],
+                                "notes": ["离线启发式分析"]
+                            }}
+                        }).to_string() + "\n"
+                    }
+                    "export" => {
+                        serde_json::json!({
+                            "taskId": tid, "seq": 2, "status": "completed", "stage": "export", "progress": 100,
+                            "result": {"packagePath": tmp_path_placeholder(), "metadata": {"bgm": {"volume": 0.25}}}
+                        }).to_string() + "\n"
+                    }
+                    _ => serde_json::json!({"taskId": tid, "seq": 2, "status": "completed", "stage": kind, "progress": 100}).to_string() + "\n",
+                };
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ndjson}", ndjson.len());
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    fn tmp_path_placeholder() -> &'static str {
+        "/tmp"
+    }
+
+    let exec = TaskExecutor::new(repo.clone(), tasks, tmp.path().to_path_buf(), token)
+        .with_base_url(base_url);
+
+    // IN-03 search success + error mapping
+    let cands = exec
+        .search_youtube_candidates("truck repair", Some(5), Some("proj-batie"))
+        .await
+        .unwrap();
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0].id, "abc12345678");
+    assert_eq!(cands[0].rights_status, "unknown");
+
+    let rate_err = exec
+        .search_youtube_candidates("rate-limit", Some(5), None)
+        .await
+        .unwrap_err();
+    assert_eq!(rate_err.code, ErrorCode::IngestRateLimited);
+
+    // IN-03 parse
+    let parsed = exec
+        .parse_youtube_url("https://www.youtube.com/watch?v=xyz98765432")
+        .await
+        .unwrap();
+    assert_eq!(parsed.id, "xyz98765432");
+    assert_eq!(parsed.duration_sec, Some(612.0));
+    assert_eq!(parsed.rights_status, "cc");
+
+    // ED-03 BGM unapproved -> RIGHTS_BLOCKED
+    let blocked_err = exec
+        .start_export_task(
+            "proj-batie",
+            "mat-batie-27",
+            Some(tmp.path().to_str().unwrap()),
+            None,
+            None,
+            None,
+            None,
+            Some(ExportOptionsInput {
+                speed: Some(1.25),
+                vertical: Some(true),
+                bgm_path: Some(sample_bgm.display().to_string()),
+                bgm_volume: Some(0.25),
+                bgm_fade_sec: Some(1.5),
+                bgm_approved: Some(false),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(blocked_err.code, ErrorCode::RightsBlocked);
+
+    // ED-03 BGM approved -> copies into imports/bgm/ and forwards speed/vertical/bgm/rights
+    let exp_ok = exec
+        .start_export_task(
+            "proj-batie",
+            "mat-batie-27",
+            Some(tmp.path().to_str().unwrap()),
+            None,
+            None,
+            None,
+            None,
+            Some(ExportOptionsInput {
+                speed: Some(1.25),
+                vertical: Some(true),
+                bgm_path: Some(sample_bgm.display().to_string()),
+                bgm_volume: Some(0.25),
+                bgm_fade_sec: Some(1.5),
+                bgm_approved: Some(true),
+                timing: Some("output".to_string()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exp_ok.export.speed, 1.25);
+    assert!(exp_ok.export.vertical);
+    assert!(exp_ok.export.bgm_approved);
+    let copied_bgm = exp_ok.export.bgm_path.unwrap();
+    assert!(copied_bgm.contains("imports/bgm"));
+    assert!(std::path::Path::new(&copied_bgm).is_file());
+
+    // Build sidecar request for that export task and verify payload keys
+    let sidecar_req = exec.build_sidecar_request(&exp_ok.task).unwrap();
+    assert_eq!(sidecar_req.kind, "export");
+    assert_eq!(sidecar_req.payload["render"]["speed"], 1.25);
+    assert_eq!(sidecar_req.payload["render"]["vertical"], true);
+    assert_eq!(sidecar_req.payload["render"]["timing"], "output");
+    assert_eq!(sidecar_req.payload["render"]["bgmPath"], copied_bgm);
+    assert_eq!(sidecar_req.payload["rights"]["bgmApproved"], true);
+
+    // ED-03 without BGM -> omits `bgmPath` key completely
+    let exp_no_bgm = exec
+        .start_export_task(
+            "proj-batie",
+            "mat-batie-27",
+            Some(tmp.path().to_str().unwrap()),
+            None,
+            None,
+            None,
+            None,
+            Some(ExportOptionsInput {
+                speed: Some(0.8),
+                vertical: Some(false),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let req_no_bgm = exec.build_sidecar_request(&exp_no_bgm.task).unwrap();
+    assert!(req_no_bgm.payload["render"].get("bgmPath").is_none());
+
+    // NEW-03 style training v1 then v2 -> copies video into imports/references/ & updates projects.style_version
+    let mut progress_events = Vec::new();
+    let prof1 = exec
+        .run_style_training(
+            "proj-batie",
+            &[sample_video.display().to_string()],
+            Some("第一句。第二句！"),
+            Some(true),
+            Some(true),
+            |evt| progress_events.push(evt),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prof1.version, 1);
+    assert_eq!(prof1.engine, "ffmpeg-heuristic");
+    assert!(prof1.source_videos[0].contains("imports/references"));
+    assert!(progress_events.iter().any(|e| e.progress == 50));
+    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, 1);
+
+    let prof2 = exec
+        .run_style_training(
+            "proj-batie",
+            &[sample_video.display().to_string()],
+            None,
+            Some(false),
+            Some(true),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(prof2.version, 2);
+    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, 2);
+
+    let list = repo.list_style_profiles("proj-batie").unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].version, 2);
+    assert_eq!(
+        repo.get_latest_style_profile("proj-batie").unwrap().unwrap().version,
+        2
+    );
+
+    stub_handle.abort();
 }

@@ -60,12 +60,12 @@ pub fn validate_material_transition(from: MaterialStatus, to: MaterialStatus) ->
     }
 }
 
-/// Validates allowed task lifecycle transitions (aligned with docs/14).
+/// Validates allowed task lifecycle transitions (aligned with docs/14 & RV-04 single-slot scheduler).
 ///
 /// Allowed transitions:
 /// - queued    -> running | cancelled
 /// - running   -> paused | completed | failed | cancelled
-/// - paused    -> running | cancelled
+/// - paused    -> queued | cancelled (resume MUST re-enter the queue, never bypass the scheduler)
 /// - completed -> (terminal)
 /// - failed    -> (terminal; retry spawns a new attempt record keeping history intact)
 /// - cancelled -> (terminal; retry spawns a new attempt record)
@@ -80,7 +80,7 @@ pub fn validate_task_transition(from: TaskStatus, to: TaskStatus) -> AppResult<(
             to,
             TaskStatus::Paused | TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
         ),
-        TaskStatus::Paused => matches!(to, TaskStatus::Running | TaskStatus::Cancelled),
+        TaskStatus::Paused => matches!(to, TaskStatus::Queued | TaskStatus::Cancelled),
         TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled => false,
     };
 
@@ -92,6 +92,18 @@ pub fn validate_task_transition(from: TaskStatus, to: TaskStatus) -> AppResult<(
             from.as_str(),
             to.as_str(),
         ))
+    }
+}
+
+/// Validates export callback terminal status values (RV-01).
+pub fn validate_export_result_status(status: &str) -> AppResult<&'static str> {
+    match status.trim() {
+        "completed" => Ok("completed"),
+        "failed" => Ok("failed"),
+        "cancelled" => Ok("cancelled"),
+        other => Err(AppError::validation(format!(
+            "Invalid export result status '{other}' (allowed: completed, failed, cancelled)"
+        ))),
     }
 }
 

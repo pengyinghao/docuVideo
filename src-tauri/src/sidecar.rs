@@ -595,6 +595,15 @@ impl SidecarManager {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let has_piper_env = envs.iter().any(|(k, _)| *k == "DOCUVIDEO_PIPER_BIN");
+        if !has_piper_env && name == TRUSTED_SIDECAR_NAME {
+            if let Some(bin_dir) = bin_path.parent() {
+                let sibling_piper = bin_dir.join("piper");
+                if sibling_piper.is_file() {
+                    cmd.env("DOCUVIDEO_PIPER_BIN", sibling_piper);
+                }
+            }
+        }
         for (k, v) in envs {
             cmd.env(k, v);
         }
@@ -814,14 +823,31 @@ impl SidecarManager {
             .get("ffmpegOk")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let models_obj = payload.get("models").and_then(|v| v.as_object());
+        let role_ready = |flat_key: &str, nested_key: &str| -> Option<bool> {
+            payload
+                .get(flat_key)
+                .and_then(|v| v.as_bool())
+                .or_else(|| {
+                    models_obj
+                        .and_then(|m| m.get(nested_key))
+                        .and_then(|r| r.get("available"))
+                        .and_then(|v| v.as_bool())
+                })
+        };
+        let vlm_ready = role_ready("vlmReady", "vlm");
+        let llm_ready = role_ready("llmReady", "llm");
+        let tts_ready = role_ready("ttsReady", "tts");
+        let asr_ready = role_ready("asrReady", "asr");
         let models_ready = payload
             .get("modelsReady")
             .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let vlm_ready = payload.get("vlmReady").and_then(|v| v.as_bool());
-        let llm_ready = payload.get("llmReady").and_then(|v| v.as_bool());
-        let tts_ready = payload.get("ttsReady").and_then(|v| v.as_bool());
-        let asr_ready = payload.get("asrReady").and_then(|v| v.as_bool());
+            .unwrap_or_else(|| {
+                models_obj.is_some()
+                    && [vlm_ready, llm_ready, asr_ready, tts_ready]
+                        .into_iter()
+                        .all(|opt| opt == Some(true))
+            });
 
         let message = if !ffmpeg_ok {
             "引擎在线，但未检测到 FFmpeg".to_string()

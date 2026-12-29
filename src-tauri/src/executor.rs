@@ -307,6 +307,17 @@ impl TaskExecutor {
 
     /// Maps an application `TaskRecord` + SQLite state into a Python sidecar request.
     pub fn build_sidecar_request(&self, task: &TaskRecord) -> AppResult<SidecarTaskRequest> {
+        self.build_sidecar_request_with_health(task, None)
+    }
+
+    /// Maps an application `TaskRecord` + optional live `SidecarHealth` into a Python sidecar request.
+    /// Using live health prevents `useModel` from staying permanently `false` when `settings.models`
+    /// still holds initial `"missing"` seed defaults.
+    pub fn build_sidecar_request_with_health(
+        &self,
+        task: &TaskRecord,
+        health: Option<&crate::sidecar::SidecarHealth>,
+    ) -> AppResult<SidecarTaskRequest> {
         let settings = self.repo.get_settings()?;
 
         match task.kind {
@@ -361,11 +372,20 @@ impl TaskExecutor {
                         mat.title
                     ))
                 })?;
-                let vlm_ready = settings
-                    .models
-                    .iter()
-                    .any(|m| m.role == "VLM" && m.status == "ready");
-                let cloud_active = self.cloud_fallback_active();
+                let vlm_ready = health
+                    .and_then(|h| h.vlm_ready)
+                    .unwrap_or(false)
+                    || settings
+                        .models
+                        .iter()
+                        .any(|m| m.role == "VLM" && m.status == "ready");
+                let cloud_active = self.cloud_fallback_active()
+                    || health
+                        .map(|h| {
+                            h.cloud_enabled.unwrap_or(false)
+                                && h.cloud_configured.unwrap_or(false)
+                        })
+                        .unwrap_or(false);
                 Ok(SidecarTaskRequest {
                     kind: "pipeline.segment",
                     payload: serde_json::json!({
@@ -423,11 +443,20 @@ impl TaskExecutor {
                         .to_string();
                     (seg_json, draft, instruction)
                 };
-                let llm_ready = settings
-                    .models
-                    .iter()
-                    .any(|m| m.role == "LLM" && m.status == "ready");
-                let cloud_active = self.cloud_fallback_active();
+                let llm_ready = health
+                    .and_then(|h| h.llm_ready)
+                    .unwrap_or(false)
+                    || settings
+                        .models
+                        .iter()
+                        .any(|m| m.role == "LLM" && m.status == "ready");
+                let cloud_active = self.cloud_fallback_active()
+                    || health
+                        .map(|h| {
+                            h.cloud_enabled.unwrap_or(false)
+                                && h.cloud_configured.unwrap_or(false)
+                        })
+                        .unwrap_or(false);
                 Ok(SidecarTaskRequest {
                     kind: "pipeline.script",
                     payload: serde_json::json!({
@@ -697,7 +726,13 @@ impl TaskExecutor {
         client: &SidecarClient,
         task: &TaskRecord,
     ) -> AppResult<TaskRecord> {
-        let req = match self.build_sidecar_request(task) {
+        let live_health = match task.kind {
+            TaskKind::Analyze | TaskKind::Suggest | TaskKind::Prune | TaskKind::Script => {
+                client.health(2000).await.ok()
+            }
+            _ => None,
+        };
+        let req = match self.build_sidecar_request_with_health(task, live_health.as_ref()) {
             Ok(r) => r,
             Err(err) => {
                 let _ = self.tasks.apply_fail_callback(
@@ -1514,8 +1549,9 @@ impl TaskExecutor {
         });
 
         let project_id_owned = project_id.to_string();
-        let final_evt = tokio::time::timeout(
-            std::time::Duration::from_secs(180),
+        let timeout_secs = (imported_paths.len() as u64 * 180).clamp(180, 900);
+        let stream_res = tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs),
             client.stream_events(&snap.task_id, 0, |evt| {
                 on_progress(StyleProgressEvent {
                     project_id: project_id_owned.clone(),
@@ -1527,13 +1563,19 @@ impl TaskExecutor {
                 });
             }),
         )
-        .await
-        .map_err(|_| {
-            AppError::new(
-                crate::error::ErrorCode::ProcessTimeout,
-                "风格训练分析超时（180s），请减少参考视频数量或缩短时长后重试",
-            )
-        })??;
+        .await;
+        let final_evt = match stream_res {
+            Ok(inner) => inner?,
+            Err(_) => {
+                let _ = client.cancel_task(&snap.task_id).await;
+                return Err(AppError::new(
+                    crate::error::ErrorCode::ProcessTimeout,
+                    format!(
+                        "风格训练分析超时（{timeout_secs}s），已请求取消后台任务；请减少参考视频数量或缩短时长后重试"
+                    ),
+                ));
+            }
+        };
 
         let evt = final_evt.ok_or_else(|| {
             AppError::sidecar_unavailable("Sidecar 事件流在风格分析完成前关闭")

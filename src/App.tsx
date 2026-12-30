@@ -298,6 +298,7 @@ export function App() {
             exportLoudnessNorm={store.settings.exportLoudnessNorm ?? true}
             exportBgmDucking={store.settings.exportBgmDucking ?? true}
             exportEncoder={store.settings.exportEncoder ?? 'libx264'}
+            exportQualityPreset={store.settings.exportQualityPreset ?? 'balanced'}
             exportsList={store.exportsList}
             exportQuality={store.exportQuality}
             batchTasks={store.batchTasks}

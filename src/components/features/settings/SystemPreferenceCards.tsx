@@ -34,7 +34,12 @@ import {
 } from '@/components/ui'
 import type { AppInfo, BackupRecord, StorageSummary } from '@/lib/tauriBindings'
 import { tauriApi } from '@/lib/tauriBridge'
-import { formatAppError, formatBytes } from '@/lib/tauriMappers'
+import {
+  formatAppError,
+  formatBytes,
+  formatYtQualityLabel,
+  normalizeYtQuality,
+} from '@/lib/tauriMappers'
 import type { AppSettings } from '@/types/app'
 
 export function YoutubeCrawlCard({
@@ -45,6 +50,8 @@ export function YoutubeCrawlCard({
   onUpdate: (patch: Partial<AppSettings>) => void
 }) {
   const realConcurrency = Math.max(1, settings.maxHeavyConcurrency ?? 1)
+  const normalizedQuality = normalizeYtQuality(settings.ytQuality)
+  const qualitySelectValue = normalizedQuality === 'best' ? '1080p' : normalizedQuality
   return (
     <Card className="flex flex-col justify-between p-5">
       <div className="flex items-start justify-between gap-3">
@@ -68,16 +75,16 @@ export function YoutubeCrawlCard({
         <div className="space-y-1.5">
           <div className="text-xs font-medium text-[#5a7280]">清晰度偏好</div>
           <Select
-            value={settings.ytQuality}
-            onValueChange={(v) => onUpdate({ ytQuality: v ?? settings.ytQuality })}
+            value={qualitySelectValue}
+            onValueChange={(v) => onUpdate({ ytQuality: normalizeYtQuality(v ?? qualitySelectValue) })}
           >
             <SelectTrigger className="w-full">
-              <SelectValue>{settings.ytQuality}</SelectValue>
+              <SelectValue>{formatYtQualityLabel(normalizedQuality)}</SelectValue>
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="1080p（推荐）">1080p（推荐）</SelectItem>
-              <SelectItem value="4K 超清">4K 超清</SelectItem>
-              <SelectItem value="720p 省流">720p 省流</SelectItem>
+              <SelectItem value="1080p">1080p（推荐）</SelectItem>
+              <SelectItem value="4k">4K 超清</SelectItem>
+              <SelectItem value="720p">720p 省流</SelectItem>
             </SelectContent>
           </Select>
         </div>
@@ -206,6 +213,7 @@ export function RightsAndStorageCards({
   const [storage, setStorage] = React.useState<StorageSummary | null>(null)
   const [loadingStorage, setLoadingStorage] = React.useState(false)
   const [clearingCache, setClearingCache] = React.useState(false)
+  const [cleaningHistory, setCleaningHistory] = React.useState(false)
   const [backups, setBackups] = React.useState<BackupRecord[]>([])
   const [backupNote, setBackupNote] = React.useState('')
   const [backupsLoading, setBackupsLoading] = React.useState(false)
@@ -322,6 +330,29 @@ export function RightsAndStorageCards({
       setClearingCache(false)
     }
   }
+
+  const handleCleanupHistory = async () => {
+    if (!isTauri) {
+      onNotify?.('浏览器预览模式未挂载 SQLite，桌面端将按保留期清理过期回调与终态任务', 'info')
+      return
+    }
+    setCleaningHistory(true)
+    try {
+      const rep = await tauriApi.cleanupHistoryAndCache()
+      await refreshStorage()
+      onNotify?.(
+        `维护完成：清理回调事件 ${rep.removedCallbackEvents} 条、终态任务 ${rep.removedTasks} 条、试听缓存 ${rep.removedVoicePreviewFiles} 个、缩略图 ${rep.removedThumbFiles} 个，释放 ${formatBytes(rep.freedCacheBytes)}`
+      )
+    } catch (err) {
+      onNotify?.(formatAppError(err, '清理过期历史失败'), 'error')
+    } finally {
+      setCleaningHistory(false)
+    }
+  }
+
+  const retentionDays = settings.dataRetentionDays ?? 30
+  const retentionLabel =
+    retentionDays === 0 ? '不自动清理（永久保留）' : `保留 ${retentionDays} 天`
 
   const effectiveRoot = storage?.modelsRoot || modelsRoot || settings.modelsRoot || '应用数据目录/models'
   const tempBytes = storage ? storage.tempCacheBytes : settings.cacheGb * 1_000_000_000
@@ -483,6 +514,47 @@ export function RightsAndStorageCards({
             </span>
           </div>
           <Progress value={usagePct} trackClassName="h-2" />
+
+          <div className="space-y-2 rounded-xl border border-[#dcece5] bg-[#f7fcfa] p-3 text-[11px] text-[#46616e]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-[#173342]">自动保留与 LRU 缓存策略</span>
+              <div className="flex items-center gap-1.5">
+                <Select
+                  value={String(retentionDays)}
+                  onValueChange={(v) => {
+                    const parsed = Number(v)
+                    if (Number.isFinite(parsed) && parsed >= 0) {
+                      onUpdate({ dataRetentionDays: Math.min(3650, Math.round(parsed)) })
+                    }
+                  }}
+                >
+                  <SelectTrigger className="h-7 w-40 bg-white text-[11px]">
+                    <SelectValue>{retentionLabel}</SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="7">保留 7 天</SelectItem>
+                    <SelectItem value="30">保留 30 天（推荐）</SelectItem>
+                    <SelectItem value="90">保留 90 天</SelectItem>
+                    <SelectItem value="180">保留 180 天</SelectItem>
+                    <SelectItem value="0">不自动清理（0 天）</SelectItem>
+                  </SelectContent>
+                </Select>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-7 gap-1 px-2.5 text-[11px]"
+                  disabled={cleaningHistory}
+                  onClick={() => void handleCleanupHistory()}
+                >
+                  {cleaningHistory && <Loader2 className="h-3 w-3 animate-spin" />}
+                  清理过期历史
+                </Button>
+              </div>
+            </div>
+            <p className="leading-relaxed text-[#617981]">
+              启动异步清理：声线试听（voice-previews）与缩略图（thumbs）各上限 100 个文件 / 50 MB，波形峰值（peaks）上限 200 个文件 / 50 MB（按 mtime LRU）；废弃素材同步清除其缩略图目录。SQLite 仅清理超期且终态任务的回调事件及无导出引用的旧任务，保留当月已结算预算记录，绝不删除模型、权利证据、正式导出或 WAL 备份。
+            </p>
+          </div>
         </div>
       </Card>
 

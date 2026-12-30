@@ -9,6 +9,7 @@ pub mod error;
 pub mod executor;
 pub mod external_agents;
 pub mod file_picker;
+pub mod maintenance;
 pub mod migrations;
 pub mod model_manager;
 pub mod models;
@@ -136,6 +137,28 @@ pub fn run() {
                 }
             });
 
+            // Run asynchronous history retention & cache LRU maintenance after first paint
+            // so startup latency is unaffected while keeping SQLite and cache dirs bounded.
+            let maintenance_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if let Some(state) = maintenance_handle.try_state::<AppState>() {
+                    let retention_days = state
+                        .repo
+                        .get_settings()
+                        .map(|s| s.data_retention_days)
+                        .unwrap_or(crate::maintenance::DEFAULT_DATA_RETENTION_DAYS);
+                    if let Err(err) = crate::maintenance::run_maintenance(
+                        state.repo.db(),
+                        &state.data_dir,
+                        retention_days,
+                    ) {
+                        tracing::warn!("startup maintenance failed: {err}");
+                    }
+                    state.invalidate_storage_summary_cache();
+                }
+            });
+
             // Poll sidecar health asynchronously, then reconcile running tasks, sync voices, and drain queue.
             commands::spawn_post_start_reconcile(executor);
             tracing::info!(
@@ -246,6 +269,7 @@ pub fn run() {
             commands::open_models_dir,
             commands::get_storage_summary,
             commands::clear_temp_cache,
+            commands::cleanup_history_and_cache,
             commands::list_external_agents,
             commands::update_external_agent_config,
             commands::check_external_agent,

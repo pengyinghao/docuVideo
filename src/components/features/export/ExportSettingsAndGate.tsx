@@ -37,6 +37,11 @@ import {
   Switch,
 } from '@/components/ui'
 import { resolveMediaSrc } from '@/lib/media'
+import {
+  EXPORT_QUALITY_PRESET_MAP,
+  normalizeExportQualityPreset,
+  type ExportQualityPreset,
+} from '@/lib/tauriMappers'
 import type { PublishStatus } from '@/types/app'
 
 const PUBLISH_STATUS_LABELS: Record<PublishStatus, string> = {
@@ -63,6 +68,7 @@ interface ExportSettingsCardProps {
   loudnessNorm: boolean
   bgmDucking: boolean
   encoder: 'libx264' | 'h264_videotoolbox'
+  qualityPreset: ExportQualityPreset
   isTauri?: boolean
   onPickCover?: () => Promise<string | null>
   onPickBgm?: () => Promise<string | null>
@@ -81,6 +87,7 @@ interface ExportSettingsCardProps {
   onChangeLoudnessNorm: (val: boolean) => void
   onChangeBgmDucking: (val: boolean) => void
   onChangeEncoder: (val: 'libx264' | 'h264_videotoolbox') => void
+  onChangeQualityPreset: (val: ExportQualityPreset) => void
   onAddTag: (tag: string) => void
   onRemoveTag: (tag: string) => void
   onSaveMeta?: () => void
@@ -104,6 +111,7 @@ export function ExportSettingsCard({
   loudnessNorm,
   bgmDucking,
   encoder,
+  qualityPreset,
   isTauri = false,
   onPickCover,
   onPickBgm,
@@ -122,6 +130,7 @@ export function ExportSettingsCard({
   onChangeLoudnessNorm,
   onChangeBgmDucking,
   onChangeEncoder,
+  onChangeQualityPreset,
   onAddTag,
   onRemoveTag,
   onSaveMeta,
@@ -633,6 +642,36 @@ export function ExportSettingsCard({
             </div>
             <p className="text-[10px] text-[#7a929e]">
               选择 Apple 硬件加速（h264_videotoolbox）若不可用或编码失败，sidecar 将自动回退至 libx264 并记录于 meta.json。
+            </p>
+          </div>
+
+          {/* x264 quality preset selection */}
+          <div className="space-y-1.5 border-t border-[#ebf3ef] pt-2.5">
+            <div className="flex items-center justify-between gap-3">
+              <label
+                htmlFor="export-quality-preset-select"
+                className="shrink-0 text-xs font-medium text-[#46616e]"
+              >
+                编码质量档
+              </label>
+              <Select
+                value={qualityPreset}
+                onValueChange={(v) => onChangeQualityPreset(normalizeExportQualityPreset(v))}
+              >
+                <SelectTrigger id="export-quality-preset-select" className="h-8 w-52 text-xs">
+                  <SelectValue>{EXPORT_QUALITY_PRESET_MAP[qualityPreset].label}</SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="fast">{EXPORT_QUALITY_PRESET_MAP.fast.label}</SelectItem>
+                  <SelectItem value="balanced">
+                    {EXPORT_QUALITY_PRESET_MAP.balanced.label}
+                  </SelectItem>
+                  <SelectItem value="high">{EXPORT_QUALITY_PRESET_MAP.high.label}</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <p className="text-[10px] text-[#7a929e]">
+              {EXPORT_QUALITY_PRESET_MAP[qualityPreset].hint}（x264 编码及硬件加速回退时透传 preset / crf 并写入 meta.json）。
             </p>
           </div>
         </div>

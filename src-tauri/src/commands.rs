@@ -220,7 +220,13 @@ pub fn update_material_status(
     state: State<'_, AppState>,
     input: UpdateMaterialStatusInput,
 ) -> AppResult<Material> {
-    state.repo.update_material_status(input)
+    let mat = state.repo.update_material_status(input)?;
+    if mat.status == MaterialStatus::Discarded {
+        let sanitized = crate::executor::sanitize_path_component(&mat.id);
+        let _ = crate::maintenance::remove_material_thumb_cache_dir(&state.data_dir, &sanitized);
+        state.invalidate_storage_summary_cache();
+    }
+    Ok(mat)
 }
 
 #[tauri::command]
@@ -378,7 +384,7 @@ pub fn trigger_material_crawl(
         payload: Some(serde_json::json!({
             "sourceUrl": mat.source_url,
             "videoOnly": true,
-            "quality": settings.yt_quality,
+            "quality": crate::models::normalize_yt_quality(&settings.yt_quality),
             "manualFallback": settings.yt_manual_fallback,
             "maxConcurrency": settings.max_heavy_concurrency,
             "rightsGateEnabled": settings.rights_gate_enabled,
@@ -1340,6 +1346,22 @@ pub async fn clear_temp_cache(
         *guard = Some((std::time::Instant::now(), result.storage.clone()));
     }
     Ok(result)
+}
+
+#[tauri::command]
+pub async fn cleanup_history_and_cache(
+    state: State<'_, AppState>,
+) -> AppResult<crate::maintenance::MaintenanceReport> {
+    state.invalidate_storage_summary_cache();
+    let settings = state.repo.get_settings()?;
+    let db = state.repo.db().clone();
+    let data_dir = state.data_dir.clone();
+    let retention_days = settings.data_retention_days;
+    tokio::task::spawn_blocking(move || {
+        crate::maintenance::run_maintenance(&db, &data_dir, retention_days)
+    })
+    .await
+    .map_err(|e| crate::error::AppError::internal(format!("历史与缓存维护任务异常：{e}")))?
 }
 
 // ---------------------------------------------------------------------------

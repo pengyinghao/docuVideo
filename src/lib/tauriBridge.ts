@@ -30,6 +30,7 @@ import {
   type ExportTaskStartResult,
   type ExternalAgentInfo,
   type ExternalAgentPatch,
+  type MaintenanceReport,
   type Material,
   type MaterialStatus,
   type MediaPeaksResult,
@@ -390,6 +391,8 @@ export const tauriApi = {
   openModelsDir: (): Promise<string> => tauriInvoke('open_models_dir'),
   getStorageSummary: (): Promise<StorageSummary> => tauriInvoke('get_storage_summary'),
   clearTempCache: (): Promise<ClearTempCacheResult> => tauriInvoke('clear_temp_cache'),
+  cleanupHistoryAndCache: (): Promise<MaintenanceReport> =>
+    tauriInvoke('cleanup_history_and_cache'),
 
   // External CLI Agents (Codex / AGY)
   listExternalAgents: (): Promise<ExternalAgentInfo[]> => tauriInvoke('list_external_agents'),

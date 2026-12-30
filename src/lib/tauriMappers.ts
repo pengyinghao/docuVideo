@@ -164,18 +164,34 @@ export function formatSpeedLabel(speed: number): string {
   return '1.0×（正常）'
 }
 
-export function formatYtQualityLabel(q?: string): string {
-  const norm = (q ?? '').toLowerCase()
-  if (norm.includes('4k') || norm.includes('2160')) return '4K 超清'
-  if (norm.includes('720')) return '720p 省流'
-  return '1080p（推荐）'
+export type YtQualityValue = '1080p' | '4k' | '720p' | 'best'
+
+export const YT_QUALITY_LABELS: Record<YtQualityValue, string> = {
+  '1080p': '1080p（推荐）',
+  '4k': '4K 超清',
+  '720p': '720p 省流',
+  best: '最高画质（best）',
 }
 
-export function parseYtQualityValue(label: string): string {
-  const norm = label.toLowerCase()
+export function normalizeYtQuality(raw?: string | null): YtQualityValue {
+  const original = raw ?? ''
+  const norm = original.trim().toLowerCase()
+  if (norm === '1080p' || norm === '4k' || norm === '720p' || norm === 'best') {
+    return norm
+  }
   if (norm.includes('4k') || norm.includes('2160')) return '4k'
   if (norm.includes('720')) return '720p'
+  if (norm.includes('1080')) return '1080p'
+  if (norm.includes('best') || original.includes('最高')) return 'best'
   return '1080p'
+}
+
+export function formatYtQualityLabel(q?: string): string {
+  return YT_QUALITY_LABELS[normalizeYtQuality(q)]
+}
+
+export function parseYtQualityValue(label: string): YtQualityValue {
+  return normalizeYtQuality(label)
 }
 
 export function formatExportResolutionLabel(res?: string): string {
@@ -529,6 +545,40 @@ export function normalizeExportEncoder(raw?: string | null): ExportEncoder {
   return raw === 'h264_videotoolbox' ? 'h264_videotoolbox' : 'libx264'
 }
 
+export type ExportQualityPreset = 'fast' | 'balanced' | 'high'
+
+export const EXPORT_QUALITY_PRESET_MAP: Record<
+  ExportQualityPreset,
+  { label: string; preset: string; crf: number; hint: string }
+> = {
+  fast: {
+    label: '快速（veryfast / CRF 23）',
+    preset: 'veryfast',
+    crf: 23,
+    hint: '编码最快、体积更小，适合预览或快速初审',
+  },
+  balanced: {
+    label: '均衡（fast / CRF 20，推荐）',
+    preset: 'fast',
+    crf: 20,
+    hint: '速度与画质平衡，对齐 sidecar 默认参数',
+  },
+  high: {
+    label: '高质（medium / CRF 18）',
+    preset: 'medium',
+    crf: 18,
+    hint: '画质更细腻、体积更大，适合最终定稿导出',
+  },
+}
+
+export function normalizeExportQualityPreset(raw?: string | null): ExportQualityPreset {
+  const norm = (raw ?? '').trim().toLowerCase()
+  if (norm === 'fast' || norm === 'balanced' || norm === 'high') {
+    return norm
+  }
+  return 'balanced'
+}
+
 export function mapModelItemFromRust(m: ModelItem): LocalModelItem {
   const upperRole = m.role.toUpperCase()
   const role: LocalModelItem['role'] = VALID_ROLES.has(upperRole as LocalModelItem['role'])
@@ -630,7 +680,7 @@ export function mapSettingsFromRust(
     localServicePort: rust.localServicePort,
     modelsRoot: rust.modelsRoot ?? base.modelsRoot,
     localModels,
-    ytQuality: formatYtQualityLabel(rust.ytQuality),
+    ytQuality: normalizeYtQuality(rust.ytQuality),
     ytConcurrency: `${Math.max(1, rust.maxHeavyConcurrency)} 路（本地单槽约束）`,
     ytManualFallback: rust.ytManualFallback ?? base.ytManualFallback ?? true,
     exportResolution: formatExportResolutionLabel(rust.exportResolution),
@@ -646,6 +696,15 @@ export function mapSettingsFromRust(
     exportLoudnessNorm: rust.exportLoudnessNorm ?? base.exportLoudnessNorm ?? true,
     exportBgmDucking: rust.exportBgmDucking ?? base.exportBgmDucking ?? true,
     exportEncoder: normalizeExportEncoder(rust.exportEncoder ?? base.exportEncoder),
+    exportQualityPreset: normalizeExportQualityPreset(
+      rust.exportQualityPreset ?? base.exportQualityPreset
+    ),
+    dataRetentionDays:
+      typeof rust.dataRetentionDays === 'number' &&
+      Number.isFinite(rust.dataRetentionDays) &&
+      rust.dataRetentionDays >= 0
+        ? Math.min(3650, Math.round(rust.dataRetentionDays))
+        : (base.dataRetentionDays ?? 30),
     activeVlmModelId: rust.activeVlmModelId ?? base.activeVlmModelId ?? null,
     activeLlmModelId: rust.activeLlmModelId ?? base.activeLlmModelId ?? null,
     activeAsrModelId: rust.activeAsrModelId ?? base.activeAsrModelId ?? null,
@@ -685,6 +744,13 @@ export function mapSettingsToRust(
     exportLoudnessNorm: ui.exportLoudnessNorm ?? baseRust.exportLoudnessNorm ?? true,
     exportBgmDucking: ui.exportBgmDucking ?? baseRust.exportBgmDucking ?? true,
     exportEncoder: normalizeExportEncoder(ui.exportEncoder ?? baseRust.exportEncoder),
+    exportQualityPreset: normalizeExportQualityPreset(
+      ui.exportQualityPreset ?? baseRust.exportQualityPreset
+    ),
+    dataRetentionDays: Math.max(
+      0,
+      Math.min(3650, Math.round(ui.dataRetentionDays ?? baseRust.dataRetentionDays ?? 30))
+    ),
     activeVlmModelId:
       ui.activeVlmModelId !== undefined
         ? ui.activeVlmModelId

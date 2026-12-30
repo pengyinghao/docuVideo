@@ -20,6 +20,7 @@ import type {
   PublishMetadataInput,
   UpdateExportMetadataInput,
 } from '@/lib/tauriBindings'
+import { EXPORT_QUALITY_PRESET_MAP, type ExportQualityPreset } from '@/lib/tauriMappers'
 import { computeCutStats, detectDeAiFlags } from '@/lib/workbench'
 import type { BatchTaskItem, PublishStatus, WorkbenchChapter, WorkbenchScriptLine } from '@/types/app'
 
@@ -42,6 +43,7 @@ interface ExportGatePageProps {
   exportLoudnessNorm?: boolean
   exportBgmDucking?: boolean
   exportEncoder?: 'libx264' | 'h264_videotoolbox'
+  exportQualityPreset?: ExportQualityPreset
   exportsList?: ExportRecord[]
   exportQuality?: ExportQualityReport | null
   batchTasks?: BatchTaskItem[]
@@ -58,6 +60,7 @@ interface ExportGatePageProps {
     exportLoudnessNorm?: boolean
     exportBgmDucking?: boolean
     exportEncoder?: 'libx264' | 'h264_videotoolbox'
+    exportQualityPreset?: ExportQualityPreset
   }) => void
   onConfirmExport?: (
     publishMeta?: PublishMetadataInput,
@@ -89,6 +92,7 @@ export function ExportGatePage({
   exportLoudnessNorm = true,
   exportBgmDucking = true,
   exportEncoder = 'libx264',
+  exportQualityPreset = 'balanced',
   exportsList = [],
   exportQuality = null,
   batchTasks = [],
@@ -188,22 +192,28 @@ export function ExportGatePage({
     publishStatus,
   })
 
-  const buildExportOptions = (): ExportOptionsInput => ({
-    speed: exportSpeed,
-    vertical: exportVertical,
-    loudnessNorm: exportLoudnessNorm,
-    bgmDucking: exportBgmDucking,
-    encoder: exportEncoder,
-    ...(bgmPath.trim()
-      ? {
-          bgmPath: bgmPath.trim(),
-          bgmVolume,
-          bgmFadeSec,
-          bgmApproved,
-        }
-      : {}),
-    timing: 'output',
-  })
+  const buildExportOptions = (): ExportOptionsInput => {
+    const presetCfg = EXPORT_QUALITY_PRESET_MAP[exportQualityPreset]
+    return {
+      speed: exportSpeed,
+      vertical: exportVertical,
+      loudnessNorm: exportLoudnessNorm,
+      bgmDucking: exportBgmDucking,
+      encoder: exportEncoder,
+      qualityPreset: exportQualityPreset,
+      preset: presetCfg.preset,
+      crf: presetCfg.crf,
+      ...(bgmPath.trim()
+        ? {
+            bgmPath: bgmPath.trim(),
+            bgmVolume,
+            bgmFadeSec,
+            bgmApproved,
+          }
+        : {}),
+      timing: 'output',
+    }
+  }
 
   const handleSaveMeta = () => {
     if (!latestExport || !onUpdateExportMetadata || savingMeta) {
@@ -280,6 +290,7 @@ export function ExportGatePage({
             loudnessNorm={exportLoudnessNorm}
             bgmDucking={exportBgmDucking}
             encoder={exportEncoder}
+            qualityPreset={exportQualityPreset}
           />
         </div>
 
@@ -301,6 +312,7 @@ export function ExportGatePage({
             loudnessNorm={exportLoudnessNorm}
             bgmDucking={exportBgmDucking}
             encoder={exportEncoder}
+            qualityPreset={exportQualityPreset}
             isTauri={isTauri}
             onPickCover={onPickFile ? () => onPickFile('image') : undefined}
             onPickBgm={onPickFile ? () => onPickFile('audio') : undefined}
@@ -319,6 +331,7 @@ export function ExportGatePage({
             onChangeLoudnessNorm={(val) => onUpdateExportOptions?.({ exportLoudnessNorm: val })}
             onChangeBgmDucking={(val) => onUpdateExportOptions?.({ exportBgmDucking: val })}
             onChangeEncoder={(val) => onUpdateExportOptions?.({ exportEncoder: val })}
+            onChangeQualityPreset={(val) => onUpdateExportOptions?.({ exportQualityPreset: val })}
             onAddTag={(tag) => setTags((prev) => (prev.includes(tag) ? prev : [...prev, tag]))}
             onRemoveTag={(tag) => setTags((prev) => prev.filter((t) => t !== tag))}
             onSaveMeta={isTauri ? handleSaveMeta : undefined}

@@ -141,6 +141,39 @@ def operations(media, cloud=None):
                 return operation(payload, progress, cancel)
         return execute
 
+    def download(p, progress, cancel):
+        fallback = p.get("manualFallback")
+        require("manualFallback" not in p or type(fallback) is bool,
+                "manualFallback must be a boolean")
+        slots = p.get("maxConcurrency", 1)
+        require(type(slots) is int and slots > 0, "maxConcurrency must be a positive integer")
+        try:
+            return ingest.download(
+                p["url"], p["dest"], progress, cancel, rights=p["rights"],
+                known_fingerprints=p.get("knownFingerprints", ()),
+                known_source_ids=p.get("knownSourceIds", ()), resume_identity=p.get("resumeIdentity"),
+                known_raw_fingerprints=p.get("knownRawFingerprints", ()), quality=p.get("quality", "best"),
+            )
+        except SidecarError as exc:
+            # Rust also derives the material status from the terminal task error code.
+            waiting_codes = {"RIGHTS_BLOCKED", "INGEST_LOGIN_REQUIRED", "INGEST_RATE_LIMITED",
+                             "INGEST_UNAVAILABLE"}
+            if fallback is None or not (
+                exc.code.startswith("INGEST_") or exc.code in waiting_codes
+                or exc.code in {"YTDLP_NOT_FOUND", "DISK_FULL", "INVALID_MEDIA", "PROCESS_FAILED"}
+            ):
+                raise
+            status = "waiting_upload" if fallback else "failed"
+            code = exc.code
+            if fallback and code not in waiting_codes:
+                code = "INGEST_UNAVAILABLE"
+            elif not fallback and code in waiting_codes:
+                code = "INGEST_FAILED"
+            detail = (exc.detail or {}) | {"materialStatus": status}
+            if code != exc.code:
+                detail["causeCode"] = exc.code
+            raise SidecarError(code, str(exc), detail) from exc
+
     return {
         "models.download": model_operation(download_model),
         "models.verify": model_operation(verify_model),
@@ -154,12 +187,7 @@ def operations(media, cloud=None):
         "edl.preview": preview,
         "ingest.parse": parse,
         "ingest.search": search,
-        "ingest.download": lambda p, progress, c: ingest.download(
-            p["url"], p["dest"], progress, c, rights=p["rights"],
-            known_fingerprints=p.get("knownFingerprints", ()),
-            known_source_ids=p.get("knownSourceIds", ()), resume_identity=p.get("resumeIdentity"),
-            known_raw_fingerprints=p.get("knownRawFingerprints", ()),
-        ),
+        "ingest.download": download,
         "ingest.importLocal": lambda p, _, c: ingest.import_local(
             p["path"], p["dest"], rights=p["rights"],
             known_fingerprints=p.get("knownFingerprints", ()), cancel_event=c,

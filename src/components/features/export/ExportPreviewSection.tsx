@@ -1,6 +1,7 @@
 import * as React from 'react'
 import { AlertTriangle, CheckCircle2, Maximize2, Pause, Play, Scissors, Settings, Volume2 } from 'lucide-react'
 import { Badge, Card } from '@/components/ui'
+import { EXPORT_QUALITY_PRESET_MAP, type ExportQualityPreset } from '@/lib/tauriMappers'
 import { formatMmSs } from '@/lib/workbench'
 
 export function ExportPreviewCard({
@@ -113,6 +114,7 @@ interface QualityChecklistCardProps {
   loudnessNorm?: boolean
   bgmDucking?: boolean
   encoder?: 'libx264' | 'h264_videotoolbox'
+  qualityPreset?: ExportQualityPreset
 }
 
 export function QualityChecklistCard({
@@ -134,7 +136,9 @@ export function QualityChecklistCard({
   loudnessNorm = true,
   bgmDucking = true,
   encoder = 'libx264',
+  qualityPreset = 'balanced',
 }: QualityChecklistCardProps) {
+  const presetMeta = EXPORT_QUALITY_PRESET_MAP[qualityPreset]
   const outputSec = exportSpeed > 0 ? keptTotalSec / exportSpeed : keptTotalSec
   const compressionRatio =
     sourceTotalSec > 0
@@ -191,7 +195,7 @@ export function QualityChecklistCard({
     },
     {
       label: '输出规格与配乐',
-      detail: `${exportVertical ? '1080×1920（9:16 竖屏裁切）' : '1920×1080（16:9 横屏）'} · ${exportSpeed.toFixed(2)}× · ${encoder}${
+      detail: `${exportVertical ? '1080×1920（9:16 竖屏裁切）' : '1920×1080（16:9 横屏）'} · ${exportSpeed.toFixed(2)}× · ${encoder} (${presetMeta.preset}/CRF ${presetMeta.crf})${
         loudnessNorm ? ' · −14 LUFS 响度规范' : ' · 原始响度'
       } · ${
         bgmEnabled

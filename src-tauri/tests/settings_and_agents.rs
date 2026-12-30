@@ -766,3 +766,317 @@ async fn test_live_host_cli_quotas() {
         q.gemini.status, q.gemini.plan, q.gemini.groups, q.gemini.message
     );
 }
+
+#[test]
+fn test_yt_quality_and_export_preset_normalization() {
+    use docuvideo_lib::models::{
+        normalize_yt_quality, resolve_export_quality_preset, validate_crf, validate_x264_preset,
+        AppSettings,
+    };
+
+    assert_eq!(normalize_yt_quality("1080p"), "1080p");
+    assert_eq!(normalize_yt_quality("1080p（推荐）"), "1080p");
+    assert_eq!(normalize_yt_quality("4K 超清"), "4k");
+    assert_eq!(normalize_yt_quality("4k"), "4k");
+    assert_eq!(normalize_yt_quality("2160p"), "4k");
+    assert_eq!(normalize_yt_quality("720p 省流"), "720p");
+    assert_eq!(normalize_yt_quality("720P"), "720p");
+    assert_eq!(normalize_yt_quality("best"), "best");
+    assert_eq!(normalize_yt_quality("最高画质"), "best");
+    assert_eq!(normalize_yt_quality("invalid-quality"), "1080p");
+    assert_eq!(normalize_yt_quality(""), "1080p");
+
+    // Deserializing legacy Chinese label in JSON auto-migrates to canonical value
+    let mut legacy_json = serde_json::to_value(AppSettings::default()).unwrap();
+    legacy_json["ytQuality"] = serde_json::json!("4K 超清");
+    let decoded: AppSettings = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(decoded.yt_quality, "4k");
+    assert_eq!(decoded.export_quality_preset, "balanced");
+    assert_eq!(decoded.data_retention_days, 30);
+
+    // Invalid JSON ytQuality falls back to default "1080p"
+    let mut bad_json = serde_json::to_value(AppSettings::default()).unwrap();
+    bad_json["ytQuality"] = serde_json::json!("8888p-bogus");
+    let decoded_bad: AppSettings = serde_json::from_value(bad_json).unwrap();
+    assert_eq!(decoded_bad.yt_quality, "1080p");
+
+    // Missing optional new fields default cleanly
+    let mut old_json = serde_json::to_value(AppSettings::default()).unwrap();
+    let obj = old_json.as_object_mut().unwrap();
+    obj.remove("ytQuality");
+    obj.remove("exportQualityPreset");
+    obj.remove("dataRetentionDays");
+    let decoded_old: AppSettings = serde_json::from_value(old_json).unwrap();
+    assert_eq!(decoded_old.yt_quality, "1080p");
+    assert_eq!(decoded_old.export_quality_preset, "balanced");
+    assert_eq!(decoded_old.data_retention_days, 30);
+
+    // Repository update_settings normalizes yt_quality and validates export_quality_preset / data_retention_days
+    let (_dir, repo) = setup_repo();
+    let mut s = repo.get_settings().unwrap();
+    s.yt_quality = "720p 省流".to_string();
+    s.export_quality_preset = "HIGH".to_string();
+    s.data_retention_days = 90;
+    let saved = repo.update_settings(s.clone()).unwrap();
+    assert_eq!(saved.yt_quality, "720p");
+    assert_eq!(saved.export_quality_preset, "high");
+    assert_eq!(saved.data_retention_days, 90);
+
+    let mut invalid_preset = saved.clone();
+    invalid_preset.export_quality_preset = "ultra-invalid".to_string();
+    assert!(repo.update_settings(invalid_preset).is_err());
+
+    let mut invalid_days = saved.clone();
+    invalid_days.data_retention_days = 9999;
+    assert!(repo.update_settings(invalid_days).is_err());
+
+    // Preset mapping & x264 validation
+    assert_eq!(resolve_export_quality_preset("fast").unwrap(), ("fast", "veryfast", 23));
+    assert_eq!(resolve_export_quality_preset("balanced").unwrap(), ("balanced", "fast", 20));
+    assert_eq!(resolve_export_quality_preset("high").unwrap(), ("high", "medium", 18));
+    assert!(resolve_export_quality_preset("unknown").is_err());
+    assert_eq!(validate_x264_preset("veryfast").unwrap(), "veryfast");
+    assert!(validate_x264_preset("turbo").is_err());
+    assert_eq!(validate_crf(20).unwrap(), 20);
+    assert!(validate_crf(-1).is_err());
+    assert!(validate_crf(52).is_err());
+}
+
+#[test]
+fn test_cache_lru_pruning_voice_previews_and_thumbs() {
+    use docuvideo_lib::maintenance::{
+        prune_thumbs_cache_dir, prune_voice_previews_cache_dir, remove_material_thumb_cache_dir,
+    };
+    use std::time::{Duration, SystemTime};
+
+    let dir = tempfile::tempdir().unwrap();
+    let base_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+    // Voice previews: create 4 wav files, 1 .tmp partial, and 1 symlink pointing outside
+    let vp_dir = dir.path().join("cache").join("voice-previews");
+    fs::create_dir_all(&vp_dir).unwrap();
+    let outside_wav = dir.path().join("outside-keep.wav");
+    fs::write(&outside_wav, vec![7u8; 64]).unwrap();
+
+    for (idx, offset) in [(1, 10u64), (2, 20), (3, 30), (4, 40)] {
+        let p = vp_dir.join(format!("v{idx}.wav"));
+        let f = fs::File::create(&p).unwrap();
+        use std::io::Write;
+        let mut f = f;
+        f.write_all(&[idx as u8; 100]).unwrap();
+        f.set_modified(base_time + Duration::from_secs(offset)).unwrap();
+    }
+    let tmp_wav = vp_dir.join(".tmp-inflight.wav");
+    fs::write(&tmp_wav, vec![9u8; 200]).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_wav, vp_dir.join("link.wav")).unwrap();
+
+    // Protect v1.wav even though it is oldest; keep max 2 files
+    let (removed, freed) = prune_voice_previews_cache_dir(
+        &vp_dir,
+        2,
+        1024,
+        &[vp_dir.join("v1.wav")],
+    );
+    assert_eq!(removed, 2);
+    assert_eq!(freed, 200);
+    assert!(vp_dir.join("v1.wav").exists()); // protected
+    assert!(!vp_dir.join("v2.wav").exists()); // evicted
+    assert!(!vp_dir.join("v3.wav").exists()); // evicted
+    assert!(vp_dir.join("v4.wav").exists()); // newest kept
+    assert!(tmp_wav.exists()); // in-flight tmp skipped
+    assert!(outside_wav.exists()); // symlink target untouched
+    #[cfg(unix)]
+    assert!(vp_dir.join("link.wav").symlink_metadata().is_ok());
+
+    // Thumbnails: 2 material dirs + 1 in-progress batch dir + 1 symlink dir
+    let thumbs_root = dir.path().join("cache").join("thumbs");
+    let mat_old = thumbs_root.join("mat-old");
+    let mat_new = thumbs_root.join("mat-new");
+    let mat_batch = thumbs_root.join("batch-temp");
+    fs::create_dir_all(&mat_old).unwrap();
+    fs::create_dir_all(&mat_new).unwrap();
+    fs::create_dir_all(&mat_batch).unwrap();
+    let outside_dir = dir.path().join("outside-thumbs");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(outside_dir.join("keep.jpg"), vec![1u8; 80]).unwrap();
+
+    let old_thumb = mat_old.join("seg-1.jpg");
+    let f = fs::File::create(&old_thumb).unwrap();
+    use std::io::Write;
+    let mut f = f;
+    f.write_all(&[1u8; 100]).unwrap();
+    f.set_modified(base_time + Duration::from_secs(10)).unwrap();
+
+    let new_thumb = mat_new.join("seg-2.jpg");
+    let mut f2 = fs::File::create(&new_thumb).unwrap();
+    f2.write_all(&[2u8; 100]).unwrap();
+    f2.set_modified(base_time + Duration::from_secs(50)).unwrap();
+
+    let batch_file = mat_batch.join("frame-0000.jpg");
+    fs::write(&batch_file, vec![3u8; 100]).unwrap();
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_dir, thumbs_root.join("mat-link")).unwrap();
+
+    let (t_files, t_dirs, t_freed) = prune_thumbs_cache_dir(&thumbs_root, 1, 1024, &[]);
+    assert_eq!(t_files, 1);
+    assert_eq!(t_dirs, 1);
+    assert_eq!(t_freed, 100);
+    assert!(!mat_old.exists()); // emptied and removed
+    assert!(new_thumb.exists());
+    assert!(batch_file.exists()); // batch dir skipped
+    assert!(outside_dir.join("keep.jpg").exists()); // symlink target untouched
+
+    // remove_material_thumb_cache_dir: refuses traversal and symlinks
+    assert_eq!(remove_material_thumb_cache_dir(dir.path(), "../outside-thumbs"), (0, 0));
+    #[cfg(unix)]
+    assert_eq!(remove_material_thumb_cache_dir(dir.path(), "mat-link"), (0, 0));
+    assert!(outside_dir.join("keep.jpg").exists());
+
+    // Valid discard cleanup removes mat-new directory
+    let (rm_files, rm_bytes) = remove_material_thumb_cache_dir(dir.path(), "mat-new");
+    assert_eq!(rm_files, 1);
+    assert_eq!(rm_bytes, 100);
+    assert!(!mat_new.exists());
+}
+
+#[test]
+fn test_db_retention_cleanup_preserves_running_exports_and_budget() {
+    use docuvideo_lib::maintenance::run_maintenance;
+    use docuvideo_lib::models::{CreateProjectInput, MaterialStatus, RightsStatus, AddMaterialInput};
+    use docuvideo_lib::time_util::now_iso8601;
+
+    let (dir, repo) = setup_repo();
+    let project = repo
+        .create_project(CreateProjectInput {
+            name: "保留测试".to_string(),
+            group_name: Some("recent".to_string()),
+            avatar: None,
+            is_favorite: Some(false),
+            budget_limit: Some(10.0),
+        })
+        .unwrap();
+    let mat = repo
+        .add_material_to_pool(AddMaterialInput {
+            project_id: project.id.clone(),
+            category_id: None,
+            episode_id: None,
+            source_url: "https://example.com/v1".to_string(),
+            title: "测试素材".to_string(),
+            duration_sec: Some(60.0),
+            thumbnail: None,
+            status: Some(MaterialStatus::Ready),
+            rights_status: Some(RightsStatus::Cc),
+            file_path: None,
+            metadata: None,
+        })
+        .unwrap();
+
+    // Protect files in models/, backups/, exports/
+    let models_file = dir.path().join("models").join("weights.bin");
+    let backup_file = dir.path().join("backups").join("snap.db");
+    let export_file = dir.path().join("exports").join("video.mp4");
+    fs::create_dir_all(models_file.parent().unwrap()).unwrap();
+    fs::create_dir_all(backup_file.parent().unwrap()).unwrap();
+    fs::create_dir_all(export_file.parent().unwrap()).unwrap();
+    fs::write(&models_file, b"model").unwrap();
+    fs::write(&backup_file, b"backup").unwrap();
+    fs::write(&export_file, b"export").unwrap();
+
+    let old_ts = "2020-01-01T00:00:00Z";
+    let recent_ts = now_iso8601();
+
+    {
+        let conn = repo.db().lock().unwrap();
+        // 1. Old completed task (no export ref) + old callback event -> SHOULD BE DELETED
+        conn.execute(
+            "INSERT INTO tasks (id, project_id, material_id, kind, status, stage, progress, attempt, payload_json, created_at, updated_at, finished_at)
+             VALUES ('t-old-done', ?1, ?2, 'analyze', 'completed', 'done', 100, 1, '{}', ?3, ?3, ?3)",
+            rusqlite::params![project.id, mat.id, old_ts],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO task_callback_events (task_id, seq, event_kind, received_at) VALUES ('t-old-done', 1, 'progress', ?1)",
+            rusqlite::params![old_ts],
+        ).unwrap();
+
+        // 2. Old running task + old callback event -> MUST BE PRESERVED
+        conn.execute(
+            "INSERT INTO tasks (id, project_id, material_id, kind, status, stage, progress, attempt, payload_json, created_at, updated_at)
+             VALUES ('t-old-run', ?1, ?2, 'analyze', 'running', 'running', 50, 1, '{}', ?3, ?3)",
+            rusqlite::params![project.id, mat.id, old_ts],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO task_callback_events (task_id, seq, event_kind, received_at) VALUES ('t-old-run', 1, 'progress', ?1)",
+            rusqlite::params![old_ts],
+        ).unwrap();
+
+        // 3. Old completed task referenced by exports -> task & export MUST BE PRESERVED; old event deleted
+        conn.execute(
+            "INSERT INTO tasks (id, project_id, material_id, kind, status, stage, progress, attempt, payload_json, created_at, updated_at, finished_at)
+             VALUES ('t-old-export', ?1, ?2, 'export', 'completed', 'done', 100, 1, '{}', ?3, ?3, ?3)",
+            rusqlite::params![project.id, mat.id, old_ts],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO task_callback_events (task_id, seq, event_kind, received_at) VALUES ('t-old-export', 1, 'complete', ?1)",
+            rusqlite::params![old_ts],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO exports (id, project_id, material_id, task_id, format, package_path, status, metadata_json, created_at)
+             VALUES ('exp-1', ?1, ?2, 't-old-export', 'mp4+srt+meta', '/tmp/pkg', 'completed', '{}', ?3)",
+            rusqlite::params![project.id, mat.id, old_ts],
+        ).unwrap();
+
+        // 4. Current-month settled task (even if marked old finished_at) -> MUST BE PRESERVED for budget summary
+        conn.execute(
+            "INSERT INTO tasks (id, project_id, material_id, kind, status, stage, progress, attempt, payload_json, budget_state, created_at, updated_at, finished_at)
+             VALUES ('t-settled-month', ?1, ?2, 'script', 'completed', 'done', 100, 1, '{}', 'settled', ?3, ?4, ?4)",
+            rusqlite::params![project.id, mat.id, recent_ts, old_ts],
+        ).unwrap();
+
+        // 5. Recent completed task + recent event -> MUST BE PRESERVED
+        conn.execute(
+            "INSERT INTO tasks (id, project_id, material_id, kind, status, stage, progress, attempt, payload_json, created_at, updated_at, finished_at)
+             VALUES ('t-recent-done', ?1, ?2, 'analyze', 'completed', 'done', 100, 1, '{}', ?3, ?3, ?3)",
+            rusqlite::params![project.id, mat.id, recent_ts],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO task_callback_events (task_id, seq, event_kind, received_at) VALUES ('t-recent-done', 1, 'complete', ?1)",
+            rusqlite::params![recent_ts],
+        ).unwrap();
+    }
+
+    // retention_days = 0 disables DB cleanup
+    let disabled = run_maintenance(repo.db(), dir.path(), 0).unwrap();
+    assert_eq!(disabled.removed_callback_events, 0);
+    assert_eq!(disabled.removed_tasks, 0);
+
+    // retention_days = 30 cleans only eligible expired records
+    let rep = run_maintenance(repo.db(), dir.path(), 30).unwrap();
+    assert_eq!(rep.removed_callback_events, 2); // t-old-done + t-old-export
+    assert_eq!(rep.removed_tasks, 1); // only t-old-done
+
+    let conn = repo.db().lock().unwrap();
+    let task_exists = |id: &str| -> bool {
+        conn.query_row("SELECT COUNT(*) FROM tasks WHERE id = ?1", rusqlite::params![id], |r| r.get::<_, i64>(0)).unwrap() > 0
+    };
+    let event_exists = |id: &str| -> bool {
+        conn.query_row("SELECT COUNT(*) FROM task_callback_events WHERE task_id = ?1", rusqlite::params![id], |r| r.get::<_, i64>(0)).unwrap() > 0
+    };
+    assert!(!task_exists("t-old-done"));
+    assert!(!event_exists("t-old-done"));
+    assert!(task_exists("t-old-run"));
+    assert!(event_exists("t-old-run"));
+    assert!(task_exists("t-old-export"));
+    assert!(!event_exists("t-old-export"));
+    assert!(task_exists("t-settled-month"));
+    assert!(task_exists("t-recent-done"));
+    assert!(event_exists("t-recent-done"));
+    let exp_count: i64 = conn.query_row("SELECT COUNT(*) FROM exports WHERE id = 'exp-1'", [], |r| r.get(0)).unwrap();
+    assert_eq!(exp_count, 1);
+
+    // Protected directories remain untouched
+    assert!(models_file.exists());
+    assert!(backup_file.exists());
+    assert!(export_file.exists());
+}

@@ -21,6 +21,9 @@ import {
   materialStatusToFrontend,
   materialStatusToRust,
   normalizeExportEncoder,
+  normalizeExportQualityPreset,
+  normalizeYtQuality,
+  EXPORT_QUALITY_PRESET_MAP,
   parseClockDurationSec,
   parseExportResolutionValue,
   parseSpeedString,
@@ -549,5 +552,87 @@ describe('tauriMappers entity conversions', () => {
     assert.equal(mappedOptional.required, false)
     assert.equal(mappedOptional.active, true)
     assert.equal(mappedOptional.ollamaModel, 'docuvideo-qwen3-vl:4b')
+  })
+
+  it('normalizes YouTube quality canonical values and maps export quality preset & retention days', () => {
+    assert.equal(normalizeYtQuality('1080p'), '1080p')
+    assert.equal(normalizeYtQuality('1080p（推荐）'), '1080p')
+    assert.equal(normalizeYtQuality('4K 超清'), '4k')
+    assert.equal(normalizeYtQuality('2160p'), '4k')
+    assert.equal(normalizeYtQuality('720p 省流'), '720p')
+    assert.equal(normalizeYtQuality('best'), 'best')
+    assert.equal(normalizeYtQuality('最高画质'), 'best')
+    assert.equal(normalizeYtQuality('invalid'), '1080p')
+    assert.equal(formatYtQualityLabel('4k'), '4K 超清')
+    assert.equal(parseYtQualityValue('720p 省流'), '720p')
+
+    assert.equal(normalizeExportQualityPreset('fast'), 'fast')
+    assert.equal(normalizeExportQualityPreset('high'), 'high')
+    assert.equal(normalizeExportQualityPreset('unknown'), 'balanced')
+    assert.equal(EXPORT_QUALITY_PRESET_MAP.balanced.preset, 'fast')
+    assert.equal(EXPORT_QUALITY_PRESET_MAP.balanced.crf, 20)
+    assert.equal(EXPORT_QUALITY_PRESET_MAP.fast.preset, 'veryfast')
+    assert.equal(EXPORT_QUALITY_PRESET_MAP.fast.crf, 23)
+    assert.equal(EXPORT_QUALITY_PRESET_MAP.high.preset, 'medium')
+    assert.equal(EXPORT_QUALITY_PRESET_MAP.high.crf, 18)
+
+    const rustSettings = {
+      localInferenceUrl: 'http://127.0.0.1:8766',
+      localServicePort: 8765,
+      models: [],
+      cloudApiEnabled: false,
+      defaultVoicePresetId: 'voice-docu-male',
+      defaultVoiceSpeed: 1,
+      defaultPauseLevel: 55,
+      defaultEmotionLevel: 60,
+      outputDir: '~/Movies/docuVideo/exports',
+      cacheDir: '~/Library/Caches/com.docuvideo.desktop',
+      sidecarBinaryPath: null,
+      ffmpegBinaryPath: null,
+      maxHeavyConcurrency: 1,
+      ytQuality: '4K 超清',
+      exportQualityPreset: 'high' as const,
+      dataRetentionDays: 90,
+      rightsGateEnabled: true,
+      episodeBudgetLimit: 1.5,
+      monthlyBudgetLimit: 50,
+    }
+    const baseUi: AppSettings = {
+      voiceProfile: '',
+      voiceSpeed: '1.0×（正常）',
+      defaultVoiceId: 'voice-docu-male',
+      defaultPauseLevel: 55,
+      defaultEmotionLevel: 60,
+      episodeBudgetLimit: 1.5,
+      monthlyBudgetLimit: 50,
+      monthlyBudgetUsed: 0,
+      apiConfigured: false,
+      cloudApiEnabled: false,
+      deviceProfile: 'Apple Silicon',
+      localServiceRunning: true,
+      localServicePort: 8765,
+      localModels: [],
+      ytQuality: '1080p',
+      ytConcurrency: '1 路（本地单槽约束）',
+      ytManualFallback: true,
+      exportResolution: '1920 × 1080（跟随源视频 16:9）',
+      rightsGateEnabled: true,
+      cacheGb: 0,
+      cachePercent: 0,
+      modelCacheGb: 0,
+    }
+
+    const ui = mapSettingsFromRust(rustSettings, baseUi)
+    assert.equal(ui.ytQuality, '4k')
+    assert.equal(ui.exportQualityPreset, 'high')
+    assert.equal(ui.dataRetentionDays, 90)
+
+    const back = mapSettingsToRust(
+      { ...ui, ytQuality: '720p 省流', exportQualityPreset: 'fast', dataRetentionDays: 0 },
+      rustSettings
+    )
+    assert.equal(back.ytQuality, '720p')
+    assert.equal(back.exportQualityPreset, 'fast')
+    assert.equal(back.dataRetentionDays, 0)
   })
 })

@@ -449,3 +449,53 @@ def test_media_peaks_task_contract(source, tmp_path):
         with pytest.raises(HTTPError) as error:
             submit(link, 200)
         assert error.value.code == 403 and json.load(error.value)["code"] == "PATH_FORBIDDEN"
+
+
+def test_download_preferences_match_terminal_and_material_status(tmp_path, rights):
+    from docuvideo_sidecar.media.ffmpeg import Media
+    from docuvideo_sidecar.runner import CommandFailed
+
+    calls, received = [], []
+
+    def runner(args, **_):
+        calls.append(args)
+        if len(calls) <= 2:
+            # Stop retries immediately after acquisition classifies the rate limit.
+            raise CommandFailed("HTTP 429 Retry-After: 90")
+        raise CommandFailed("Video exceeds maximum file size")
+
+    class RustStub(BaseHTTPRequestHandler):
+        def do_POST(self):
+            if "/materials/" in self.path:
+                received.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(200)
+            self.end_headers()
+
+    with serving(ThreadingHTTPServer(("127.0.0.1", 0), RustStub)) as callback:
+        config = Config(port=0, token="test-token", work_dir=tmp_path,
+                        allowed_roots=str(tmp_path), callback_url=callback)
+        with serving(SidecarServer(config, media=Media(config, runner=runner))) as base:
+            defaults = {
+                "url": "https://youtu.be/abcdefghijk", "dest": str(tmp_path / "video.mkv"),
+                "materialId": "material", "rights": rights, "maxConcurrency": 4,
+            }
+            for overrides, status, code in [
+                ({"manualFallback": True, "quality": "720p 省流"}, "waiting_upload", "INGEST_RATE_LIMITED"),
+                ({"manualFallback": False}, "failed", "INGEST_FAILED"),
+                ({"manualFallback": True}, "waiting_upload", "INGEST_UNAVAILABLE"),
+                ({"manualFallback": None}, "failed", "BAD_REQUEST"),
+                ({"maxConcurrency": True}, "failed", "BAD_REQUEST"),
+                ({"maxConcurrency": 0}, "failed", "BAD_REQUEST"),
+                ({"quality": "auto"}, "failed", "BAD_REQUEST"),
+            ]:
+                task = get_json(base, "/tasks", {
+                    "kind": "ingest.download", "payload": defaults | overrides,
+                })
+                with request(base, f"/tasks/{task['taskId']}/events") as response:
+                    terminal = [json.loads(line) for line in response][-1]
+                assert terminal["status"] == "failed" and terminal["error"]["code"] == code
+                assert received[-1]["status"] == status and received[-1]["errorCode"] == code
+                if code in {"INGEST_FAILED", "INGEST_UNAVAILABLE"}:
+                    cause = "INGEST_RATE_LIMITED" if code == "INGEST_FAILED" else "INGEST_SIZE_LIMIT"
+                    assert terminal["error"]["detail"]["causeCode"] == cause
+    assert len(calls) == 3 and "[height<=720]" in calls[0][calls[0].index("-f") + 1]

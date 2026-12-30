@@ -87,9 +87,9 @@ FFmpeg 测试需要 `libx264`、AAC 与 libass（烧录字幕）。测试生成�
 | `edl.preview` | `sourceDuration,segments` 或 Rust `originalDurationSec,clips`，可选 `fullFidelity,sourceTimes,outputTimes`，返回摘要、连续 `clips` 和双向 seek 查询结果 |
 | `ingest.parse` | `url`，返回白名单中的候选元数据 |
 | `ingest.search` | `query`，可选 `limit,projectId`，返回 `{candidates:[...]}` |
-| `ingest.download` | `url,dest,rights`，`dest` 使用新 `.mkv` 路径，可选 `materialId,knownSourceIds,knownFingerprints,knownRawFingerprints,resumeIdentity` |
+| `ingest.download` | `url,dest,rights`，`dest` 使用新 `.mkv` 路径，可选 `materialId,knownSourceIds,knownFingerprints,knownRawFingerprints,resumeIdentity,quality,manualFallback,maxConcurrency` |
 | `ingest.importLocal` | `path,dest,rights`，可选 `materialId,knownFingerprints`，校验并复制本地文件 |
-| `pipeline.style` | `videoPaths`，可选 `sampleText,useModel,allowFallback,sceneThreshold,silenceDb,silenceMinSec`，返回 `{styleProfile:{...}}` |
+| `pipeline.style` | `videoPaths`，可选 `sampleText,useModel,allowFallback,sceneThreshold,silenceDb,silenceMinSec,speechSampleSec,fullAsr`，返回 `{styleProfile:{...}}` |
 | `pipeline.segment` | `path`，可选 `materialId,sampleInterval,useModel,maxModelSegments,allowFallback`，返回新建议修订，状态初始均为 `keep` |
 | `pipeline.script` | `segment,planConfirmed`，可选 `styleProfile,authorizedNotes,draft,charsPerSec,pauseSec,useModel,allowFallback,allowCloudFallback,useCloud`，返回段级候选、规则提示及字速预算 |
 | `pipeline.voice`、`pipeline.voiceRegenerate` | `segment:{id,text,confirmed,locked?,availableSec?},voiceId,outPath`，可选 `params,fallbackVoiceId,voiceRightsApproved`。每次生成仅写本段新 WAV/MP3 路径 |
@@ -106,6 +106,10 @@ EDL 段为 `{id,srcIn,srcOut,order,status}`。按 `order` 排列 `keep/pending`�
 抓取、导入和导出接收由 Rust 核验的快照 `rights:{status,evidenceRef,scopeApproved,validNow}`。状态只允许 `authorized,owned,licensed,cc`（大小写不敏感），需要非空字符串证据引用，以及 `scopeApproved:true,validNow:true`。 `unknown` 会阻断，平台下载另需 `platformPathApproved:true`。导出在 `meta.json` 保存权限快照与 `rightsSnapshotSha256`，摘要覆盖 `rights`、存在的关联 ID 和 `editPlanVersion`，供追溯 Rust 审核输入。
 
 下载返回 `rawFingerprint`（原始字节 SHA-256）、`publishedFingerprint`（发布 MKV SHA-256）和 `fingerprint`（等于发布指纹）。物料回调原样携带这些字段，`metadata.rawFingerprint` 可用于保留旧抓取指纹。本地导入原样复制文件，`rawFingerprint`、`publishedFingerprint` 和 `fingerprint` 都等于复制文件的字节 SHA-256，`metadata` 中的两种指纹同样相等。去重仍按发布指纹。 `knownFingerprints` 用于发布指纹，`knownRawFingerprints` 用于下载原始指纹。Rust 在落库时按项目复查发布指纹和来源 ID。yt-dlp 下载限 HTTPS video-only，发布仅保留视频流。
+
+`ingest.download.quality` 接受 `720p`、`1080p`、`4k`、`best` 和设置页的中文清晰度标签，缺省为 `best`。有目标时优先选择高度不超过目标（720、1080 或 2160）的最高分辨率 HTTPS video-only 格式，无匹配则选择最高可用的 HTTPS video-only 格式。不支持的值返回 `BAD_REQUEST`。限体积 smoke 测试保留原有最低画质选择。
+
+`manualFallback:true` 将下载环节失败的物料结果设为 `waiting_upload`，`false` 设为 `failed`。缺省时保留原有错误分类行为。任务本身仍报告失败，对齐 Rust 终态处理所需的错误码发生变化时，`error.detail.causeCode` 保留原始错误码，`error.detail.materialStatus` 记录物料状态。请求参数错误、取消、重复素材及本地目标状态错误按原有行为处理。`maxConcurrency` 接受正整数，布尔值及其他类型返回 `BAD_REQUEST`。本地任务依然使用单槽。
 
 续传请求可带 `resumeIdentity:{sourceUrl,formatId,rangeSupported,validator}`，在签名 URL、格式、快照和大小相符时才复用本地检查点。sidecar 在 YouTube 直链支持时，以无跳转 HTTPS HEAD 取得 ETag（优先）或 Last-Modified，与请求和已有检查点比对，发现变化即清除旧片段。无法探测时，保持满足快照条件的续传并返回 `metadata.validatorVerified:false`。 `true` 表示所选直链的响应验证值匹配，此值只覆盖检查点验证。下载结果有实测值时返回 `validator`，有平台稳定 ID 时返回 `sourceId`。
 
@@ -150,9 +154,11 @@ Piper 中文目录还有小雅和超文。小雅的训练数据限非商业使�
 
 `pipeline.style` 接收 1–10 个有权分析的本地视频绝对路径，可选 `sampleText`（最多 20,000 字符）。`useModel` 和 `allowFallback` 均默认为 `true`。请求使用本机 faster-whisper 权重和运行时，权重缺失、推理不可用或内存不足时允许回退；显式 `allowFallback:false` 会返回相应错误。 `useModel:false` 直接使用 FFmpeg。路径越权、文件缺失、无视频及媒体解码失败分别使用 `PATH_FORBIDDEN`、`NOT_FOUND`、`INVALID_MEDIA`、`PROCESS_FAILED`。无音轨或未检测到可分析音频时跳过 ASR。
 
+`speechSampleSec` 默认每片最多 45 秒，支持 1–3600 秒。长片按时间均匀分区，从有音频活动的分区选取窗口，窗口保留相邻上下文，语音内容由 faster-whisper 判定。短片在预算内全量转写，`speechSampleSec:0` 或 `fullAsr:true` 请求全量模式。ASR 对 PCM WAV 的执行时限为 `max(240, PCM 时长 × 1.5)` 秒，其余输入使用 240 秒。持久工作进程的排队时间独立于该执行时限。
+
 - `styleProfile.engine` 为 `ffmpeg-heuristic` 或 `ffmpeg-heuristic+faster-whisper`，`confidence` 是 0–1 的启发式置信度，`fallbackCodes` 和 `notes` 说明分析限制。
 - `scores.{pacing,speechPacing,shotPacing,audioStyle}` 为 0–100 的强度指标。镜头节奏以每秒 1 个切点为满刻度，口播节奏以有声区间每秒 8 字为满刻度，综合节奏平均可用项，音频风格当前反映音频活动占比。缺少口播估计时 `speechPacing:null`。
-- `features` 含 `durationSec,cutCount,shotCount,avgShotDurationSec,activeAudioRatio,silenceRatio,speechCharsPerSec,speechRatio,speechCoverageRatio,unclassifiedActiveAudioRatio,sceneThreshold,videos`。切点阈值 `sceneThreshold` 默认 0.30（范围 0–1）。音频活动检测阈值 `silenceDb` 默认 −40 dB（范围 −90 至 −1），`silenceMinSec` 默认 0.25 秒（范围 0.01–10 秒）。 `videos[]` 含按输入顺序排列的各片时长、切点、镜头数和平均镜头时长，以及 `hasAudioTrack,activeAudioSec,speechSec,speechCharCount,speechCharsPerSec,speechDetected,speechEngine`。总体镜头均长按镜头数加权，音频比率按相应有效时长加权，字速按 ASR 语音区间加权。语音比例仅覆盖已分析的时间，覆盖率单独报告。环境声、音乐和解说角色的占比为 `null`，字幕和构图分析标为 `missing`。
+- `features` 含 `durationSec,cutCount,shotCount,avgShotDurationSec,activeAudioRatio,silenceRatio,speechCharsPerSec,speechRatio,speechCoverageRatio,unclassifiedActiveAudioRatio,sceneThreshold,videos`。切点阈值 `sceneThreshold` 默认 0.30（范围 0–1）。音频活动检测阈值 `silenceDb` 默认 −40 dB（范围 −90 至 −1），`silenceMinSec` 默认 0.25 秒（范围 0.01–10 秒）。 `videos[]` 含按输入顺序排列的各片时长、切点、镜头数和平均镜头时长，以及 `hasAudioTrack,activeAudioSec,speechSec,speechCharCount,speechCharsPerSec,speechDetected,speechEngine`。总体镜头均长按镜头数加权，音频比率按相应有效时长加权，字速按 ASR 语音区间加权。`speechSampledSec`（片级和汇总）是实际送入且成功转写的 PCM 秒数，`speechSampleRatio` 是该时长除以对应视频总时长。`speechCoverageRatio` 的分母是全体参考片总时长，分子为成功转写的采样秒数加上整片已判定静音的参考片时长。`speechRatio` 的分子是采样中识别出的语音秒数，分母是该覆盖时长。`videos[].speechSec` 和 `speechCharCount` 为实际样本统计值。`unclassifiedActiveAudioRatio` 包含未送入 ASR 的活跃音频。环境声、音乐和解说角色的占比为 `null`，字幕和构图分析标为 `missing`。
 - `sampleTextStats` 含 `charCount,sentenceCount,avgSentenceChars`，仅用于样本长度统计。返回结果及回调不含样本文本、ASR 原文和原始媒体。此任务复用任务队列、鉴权、NDJSON、取消和状态回调。
 
 #### 风格约束与文案

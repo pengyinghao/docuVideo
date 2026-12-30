@@ -462,6 +462,8 @@ export interface RustAppSettings {
   exportLoudnessNorm?: boolean
   exportBgmDucking?: boolean
   exportEncoder?: 'libx264' | 'h264_videotoolbox'
+  exportQualityPreset?: 'fast' | 'balanced' | 'high'
+  dataRetentionDays?: number
   activeVlmModelId?: string | null
   activeLlmModelId?: string | null
   activeAsrModelId?: string | null
@@ -598,6 +600,18 @@ export interface ClearTempCacheResult {
   storage: StorageSummary
 }
 
+export interface MaintenanceReport {
+  retentionDays: number
+  cutoffIso: string | null
+  removedCallbackEvents: number
+  removedTasks: number
+  removedVoicePreviewFiles: number
+  removedThumbFiles: number
+  removedThumbDirs: number
+  removedPeakFiles: number
+  freedCacheBytes: number
+}
+
 export type ExternalAgentId = 'codex' | 'agy'
 export type ExternalAgentLoginStatus = 'logged_in' | 'logged_out' | 'unknown'
 
@@ -728,6 +742,9 @@ export interface ExportOptionsInput {
   loudnessNorm?: boolean
   bgmDucking?: boolean
   encoder?: 'libx264' | 'h264_videotoolbox'
+  qualityPreset?: 'fast' | 'balanced' | 'high'
+  preset?: string
+  crf?: number
 }
 
 export interface MediaPeaksResult {
@@ -1302,6 +1319,7 @@ export interface TauriCommands {
   open_models_dir: { args: Record<string, never>; result: string }
   get_storage_summary: { args: Record<string, never>; result: StorageSummary }
   clear_temp_cache: { args: Record<string, never>; result: ClearTempCacheResult }
+  cleanup_history_and_cache: { args: Record<string, never>; result: MaintenanceReport }
   list_external_agents: { args: Record<string, never>; result: ExternalAgentInfo[] }
   update_external_agent_config: {
     args: { agentId: string; patch: ExternalAgentPatch }

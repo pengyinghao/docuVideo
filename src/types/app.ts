@@ -270,6 +270,8 @@ export interface AppSettings {
   exportLoudnessNorm?: boolean
   exportBgmDucking?: boolean
   exportEncoder?: 'libx264' | 'h264_videotoolbox'
+  exportQualityPreset?: 'fast' | 'balanced' | 'high'
+  dataRetentionDays?: number
   activeVlmModelId?: string | null
   activeLlmModelId?: string | null
   activeAsrModelId?: string | null

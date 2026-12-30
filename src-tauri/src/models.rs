@@ -1016,6 +1016,101 @@ pub fn default_export_encoder() -> String {
     "libx264".to_string()
 }
 
+/// Allowed canonical YouTube crawl quality presets aligned with Python sidecar.
+pub const ALLOWED_YT_QUALITIES: [&str; 4] = ["1080p", "4k", "720p", "best"];
+
+/// Allowed x264 presets accepted by Python sidecar `media/ffmpeg.py`.
+pub const ALLOWED_X264_PRESETS: [&str; 10] = [
+    "ultrafast",
+    "superfast",
+    "veryfast",
+    "faster",
+    "fast",
+    "medium",
+    "slow",
+    "slower",
+    "veryslow",
+    "placebo",
+];
+
+/// High-level export quality tiers mapped to `(x264_preset, crf)`.
+pub const ALLOWED_EXPORT_QUALITY_PRESETS: [&str; 3] = ["fast", "balanced", "high"];
+
+pub fn default_export_quality_preset() -> String {
+    "balanced".to_string()
+}
+
+pub fn default_data_retention_days() -> u32 {
+    30
+}
+
+/// Normalizes legacy Chinese display labels or aliases into canonical YouTube quality values
+/// (`"1080p"` | `"4k"` | `"720p"` | `"best"`). Unknown/invalid inputs fall back to `"1080p"`.
+pub fn normalize_yt_quality(raw: &str) -> String {
+    let norm = raw.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "1080p" | "4k" | "720p" | "best" => norm,
+        _ if norm.contains("4k") || norm.contains("2160") => "4k".to_string(),
+        _ if norm.contains("720") => "720p".to_string(),
+        _ if norm.contains("1080") => "1080p".to_string(),
+        _ if norm.contains("best") || raw.contains("最高") => "best".to_string(),
+        _ => "1080p".to_string(),
+    }
+}
+
+fn deserialize_yt_quality<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(normalize_yt_quality(raw.as_deref().unwrap_or("1080p")))
+}
+
+/// Maps a high-level export quality tier (`fast` / `balanced` / `high`) to
+/// `(canonical_tier, x264_preset, crf)`.
+pub fn resolve_export_quality_preset(
+    raw: &str,
+) -> crate::error::AppResult<(&'static str, &'static str, i64)> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fast" => Ok(("fast", "veryfast", 23)),
+        "balanced" | "" => Ok(("balanced", "fast", 20)),
+        "high" => Ok(("high", "medium", 18)),
+        other => Err(crate::error::AppError::new(
+            crate::error::ErrorCode::ValidationError,
+            format!(
+                "不支持的导出质量档：'{other}'（仅允许 {}）",
+                ALLOWED_EXPORT_QUALITY_PRESETS.join(" / ")
+            ),
+        )),
+    }
+}
+
+pub fn validate_x264_preset(preset: &str) -> crate::error::AppResult<&str> {
+    let trimmed = preset.trim();
+    if ALLOWED_X264_PRESETS.contains(&trimmed) {
+        Ok(trimmed)
+    } else {
+        Err(crate::error::AppError::new(
+            crate::error::ErrorCode::BadRequest,
+            format!(
+                "不支持的 x264 preset：'{trimmed}'（仅允许 {}）",
+                ALLOWED_X264_PRESETS.join(" / ")
+            ),
+        ))
+    }
+}
+
+pub fn validate_crf(crf: i64) -> crate::error::AppResult<i64> {
+    if (0..=51).contains(&crf) {
+        Ok(crf)
+    } else {
+        Err(crate::error::AppError::new(
+            crate::error::ErrorCode::BadRequest,
+            format!("render.crf 必须在 0–51 之间（当前：{crf}）"),
+        ))
+    }
+}
+
 pub fn validate_export_encoder(encoder: &str) -> crate::error::AppResult<&str> {
     let trimmed = encoder.trim();
     if ALLOWED_EXPORT_ENCODERS.contains(&trimmed) {
@@ -1050,6 +1145,9 @@ pub struct ExportOptionsInput {
     pub loudness_norm: Option<bool>,
     pub bgm_ducking: Option<bool>,
     pub encoder: Option<String>,
+    pub quality_preset: Option<String>,
+    pub preset: Option<String>,
+    pub crf: Option<i64>,
 }
 
 /// Normalized YouTube candidate returned by `search_youtube_candidates` / `parse_youtube_url` (IN-03).
@@ -1176,7 +1274,7 @@ pub struct AppSettings {
     pub sidecar_binary_path: Option<String>,
     pub ffmpeg_binary_path: Option<String>,
     pub max_heavy_concurrency: usize,
-    #[serde(default = "default_yt_quality")]
+    #[serde(default = "default_yt_quality", deserialize_with = "deserialize_yt_quality")]
     pub yt_quality: String,
     #[serde(default = "default_true")]
     pub yt_manual_fallback: bool,
@@ -1203,6 +1301,10 @@ pub struct AppSettings {
     pub export_bgm_ducking: bool,
     #[serde(default = "default_export_encoder")]
     pub export_encoder: String,
+    #[serde(default = "default_export_quality_preset")]
+    pub export_quality_preset: String,
+    #[serde(default = "default_data_retention_days")]
+    pub data_retention_days: u32,
     #[serde(default)]
     pub active_vlm_model_id: Option<String>,
     #[serde(default)]
@@ -1296,6 +1398,8 @@ impl Default for AppSettings {
             export_loudness_norm: true,
             export_bgm_ducking: true,
             export_encoder: default_export_encoder(),
+            export_quality_preset: default_export_quality_preset(),
+            data_retention_days: default_data_retention_days(),
             active_vlm_model_id: None,
             active_llm_model_id: None,
             active_asr_model_id: None,

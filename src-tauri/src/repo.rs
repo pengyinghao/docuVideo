@@ -2481,7 +2481,7 @@ impl Repository {
         }
     }
 
-    pub fn update_settings(&self, settings: AppSettings) -> AppResult<AppSettings> {
+    pub fn update_settings(&self, mut settings: AppSettings) -> AppResult<AppSettings> {
         let url_trimmed = settings.local_inference_url.trim();
         if url_trimmed.is_empty() {
             return Err(AppError::validation(
@@ -2540,6 +2540,16 @@ impl Repository {
             }
         }
         crate::models::validate_export_encoder(&settings.export_encoder)?;
+        let (canonical_quality_preset, _, _) =
+            crate::models::resolve_export_quality_preset(&settings.export_quality_preset)?;
+        settings.export_quality_preset = canonical_quality_preset.to_string();
+        settings.yt_quality = crate::models::normalize_yt_quality(&settings.yt_quality);
+        if settings.data_retention_days > crate::maintenance::MAX_DATA_RETENTION_DAYS {
+            return Err(AppError::validation(format!(
+                "dataRetentionDays must be between 0 and {}",
+                crate::maintenance::MAX_DATA_RETENTION_DAYS
+            )));
+        }
 
         let json = serde_json::to_string(&settings)?;
         let now = now_iso8601();

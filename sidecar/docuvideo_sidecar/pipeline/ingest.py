@@ -20,7 +20,22 @@ from ..lifecycle import staging_directory
 from ..runner import CommandFailed, check_cancel
 from .cache import ByteCache, file_revision
 
+QUALITY_HEIGHT = {"720p": 720, "1080p": 1080, "4k": 2160}
+QUALITY_ALIASES = {
+    "720": "720p", "720p 省流": "720p",
+    "1080": "1080p", "1080p(推荐)": "1080p", "1080p（推荐）": "1080p",
+    "4k 超清": "4k", "2160p": "4k", "2160": "4k",
+}
+
 _fingerprints = ByteCache(16 * 1024, max_entries=256)
+
+
+def normalize_quality(quality):
+    require(isinstance(quality, str), "quality must be 720p, 1080p, 4k, or best")
+    value = " ".join(quality.casefold().split())
+    value = QUALITY_ALIASES.get(value, value)
+    require(value == "best" or value in QUALITY_HEIGHT, "quality must be 720p, 1080p, 4k, or best")
+    return value
 
 
 def canonical_url(url):
@@ -232,9 +247,10 @@ class Ingest:
 
     def download(self, url, dest, progress_cb=None, cancel_event=None, *, rights,
                  known_fingerprints=(), known_source_ids=(), resume_identity=None,
-                 known_raw_fingerprints=()):
+                 known_raw_fingerprints=(), quality="best"):
         from threading import Event
 
+        quality = normalize_quality(quality)
         validate_rights(rights, platform=True)
         cancel_event = cancel_event or Event()
         url = canonical_url(url)
@@ -261,7 +277,7 @@ class Ingest:
                     and not dest.exists(), "Acquisition checkpoint has been replaced", "INVALID_TRANSITION")
             try:
                 result = self._download(url, dest, checkpoint, progress_cb, cancel_event,
-                                        known_fingerprints, resume_identity, known_raw_fingerprints)
+                                        known_fingerprints, resume_identity, known_raw_fingerprints, quality)
             except SidecarError as exc:
                 if (exc.code not in ("CANCELLED", "INGEST_NETWORK", "INGEST_RATE_LIMITED")
                         or not (isinstance(resume_identity, dict) and resume_identity.get("rangeSupported") is True
@@ -276,12 +292,17 @@ class Ingest:
             shutil.rmtree(checkpoint, ignore_errors=True)
             return result
 
-    def _download(self, url, dest, checkpoint, progress, cancel, known, resume_identity, known_raw):
+    def _download(self, url, dest, checkpoint, progress, cancel, known, resume_identity, known_raw, quality):
         marker, staged = checkpoint / "identity", checkpoint / "video"
-        selector = ["-f", "bestvideo[acodec=none][protocol=https]"]
-        size_options = ["--max-filesize", str(self.file_limit)]
+        direct = "[acodec=none][protocol=https]"
+        best = f"bestvideo{direct}"
         if self.max_bytes is not None:
-            selector = ["-f", "worstvideo[acodec=none][protocol=https]"]
+            selector = ["-f", f"worstvideo{direct}"]
+        else:
+            height = QUALITY_HEIGHT.get(quality)
+            selector = ["-f", f"{best}[height<={height}]/{best}" if height else best,
+                        "--format-sort-force", "-S", "height"]
+        size_options = ["--max-filesize", str(self.file_limit)]
         for attempt in range(self.attempts):
             try:
                 check_cancel(cancel)
@@ -326,7 +347,7 @@ class Ingest:
 
                 if not staged.exists():
                     self._run(url, [
-                        "-f", info["format_id"] + "[acodec=none][protocol=https]",
+                        "-f", info["format_id"] + direct,
                         *size_options, "-c", "--newline", "--progress",
                         "--progress-template", "download:transfer:%(progress._percent_str)s",
                         "-o", str(staged).replace("%", "%%"),

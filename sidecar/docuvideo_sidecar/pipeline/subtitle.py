@@ -4,6 +4,7 @@ import math
 import os
 import shutil
 import sys
+import wave
 from importlib.util import find_spec
 import re
 from pathlib import Path
@@ -60,6 +61,15 @@ def whisper_revisions(model):
     return tuple(file_revision(model / name) for name in (
         *ASR_CORE_FILES, *(name for name in optional if (model / name).is_file()),
     ))
+
+
+def asr_timeout(audio):
+    try:
+        with wave.open(str(audio), "rb") as pcm:
+            duration = pcm.getnframes() / pcm.getframerate()
+    except (wave.Error, EOFError, OSError):
+        duration = 0
+    return max(240, duration * 1.5)
 
 
 class FasterWhisperProvider:
@@ -126,16 +136,17 @@ class FasterWhisperProvider:
                     "MODEL_MISSING")
             command = [self.python, "-B", "-m", "docuvideo_sidecar.asr_worker", str(model.resolve()), str(audio)]
             env = os.environ | {"HF_HUB_OFFLINE": "1", "HF_HOME": str(self.models_dir / "asr/.hf")}
+            timeout = asr_timeout(audio)
             if os.environ.get("DOCUVIDEO_ASR_PERSISTENT", "1") != "0":
                 result = asr_worker.request(
                     [*command[:-1], "--serve"], (revisions, runtime, env["HF_HOME"]),
-                    [str(audio), self.reset_context], timeout=180, cancel_event=cancel_event, env=env,
+                    [str(audio), self.reset_context], timeout=timeout, cancel_event=cancel_event, env=env,
                 )
                 data = json.dumps(result, ensure_ascii=False).encode()
             else:
                 if self.reset_context:
                     command.append("--reset-context")
-                data = ProcessRunner()(command, timeout=180, cancel_event=cancel_event,
+                data = ProcessRunner()(command, timeout=timeout, cancel_event=cancel_event,
                                        missing_code="MODEL_MISSING", env=env)
                 result = json.loads(data)
             if file_revision(audio) == audio_revision and revisions == whisper_revisions(model):

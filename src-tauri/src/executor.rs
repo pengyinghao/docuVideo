@@ -248,6 +248,10 @@ impl TaskExecutor {
 
         if let Ok(meta) = std::fs::metadata(&out_path) {
             if meta.is_file() && meta.len() > 44 {
+                // Touch mtime on cache hit so LRU eviction preserves actively previewed voices.
+                if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&out_path) {
+                    let _ = f.set_modified(std::time::SystemTime::now());
+                }
                 return Ok(crate::models::VoicePreviewResult {
                     voice_id: preset.id,
                     audio_path: out_path.display().to_string(),
@@ -307,6 +311,14 @@ impl TaskExecutor {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .or(Some(preset.source_model));
+
+        // Enforce voice preview cache LRU bounds while protecting the newly generated file.
+        let _ = crate::maintenance::prune_voice_previews_cache_dir(
+            &cache_dir,
+            crate::maintenance::VOICE_PREVIEW_CACHE_MAX_FILES,
+            crate::maintenance::VOICE_PREVIEW_CACHE_MAX_BYTES,
+            std::slice::from_ref(&out_path),
+        );
 
         Ok(crate::models::VoicePreviewResult {
             voice_id: preset.id,
@@ -399,7 +411,7 @@ impl TaskExecutor {
                     "dest": dest.display().to_string(),
                     "rights": rights,
                     "rightsGateEnabled": settings.rights_gate_enabled,
-                    "quality": settings.yt_quality,
+                    "quality": crate::models::normalize_yt_quality(&settings.yt_quality),
                     "manualFallback": settings.yt_manual_fallback,
                     "maxConcurrency": settings.max_heavy_concurrency,
                     "knownSourceIds": known_source_ids,
@@ -1856,6 +1868,22 @@ impl TaskExecutor {
             .filter(|s| !s.is_empty())
             .unwrap_or(settings.export_encoder.as_str());
         let encoder = crate::models::validate_export_encoder(raw_encoder)?.to_string();
+        let raw_quality_preset = opts
+            .quality_preset
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(settings.export_quality_preset.as_str());
+        let (quality_tier, tier_preset, tier_crf) =
+            crate::models::resolve_export_quality_preset(raw_quality_preset)?;
+        let x264_preset = match opts.preset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => crate::models::validate_x264_preset(p)?.to_string(),
+            None => tier_preset.to_string(),
+        };
+        let x264_crf = match opts.crf {
+            Some(c) => crate::models::validate_crf(c)?,
+            None => tier_crf,
+        };
 
         // Enforce BGM authorization gate & copy user-picked BGM into imports/bgm/ (allowed root)
         let imported_bgm_path: Option<String> = if let Some(bgm_raw) = raw_bgm {
@@ -1936,6 +1964,12 @@ impl TaskExecutor {
         render_map.insert("loudnessNorm".to_string(), serde_json::json!(loudness_norm));
         render_map.insert("bgmDucking".to_string(), serde_json::json!(bgm_ducking));
         render_map.insert("encoder".to_string(), serde_json::json!(encoder));
+        render_map
+            .entry("preset".to_string())
+            .or_insert_with(|| serde_json::json!(x264_preset));
+        render_map
+            .entry("crf".to_string())
+            .or_insert_with(|| serde_json::json!(x264_crf));
         if let Some(b) = opts.burn_subtitles {
             render_map.insert("burnSubtitles".to_string(), serde_json::json!(b));
         } else {
@@ -2021,6 +2055,10 @@ impl TaskExecutor {
                 "bgmVolume": bgm_volume,
                 "bgmFadeSec": bgm_fade_sec,
                 "bgmApproved": imported_bgm_path.is_some() && bgm_approved,
+                "encoder": encoder,
+                "qualityPreset": quality_tier,
+                "preset": x264_preset,
+                "crf": x264_crf,
             }),
         )?;
 
@@ -2190,6 +2228,14 @@ impl TaskExecutor {
             }
         }
         let _ = std::fs::remove_dir_all(&batch_dir);
+
+        // Enforce thumbnail cache LRU bounds while protecting the active material's directory.
+        let _ = crate::maintenance::prune_thumbs_cache_dir(
+            &self.data_dir.join("cache").join("thumbs"),
+            crate::maintenance::THUMBS_CACHE_MAX_FILES,
+            crate::maintenance::THUMBS_CACHE_MAX_BYTES,
+            std::slice::from_ref(&thumb_root),
+        );
 
         self.repo.get_workbench_summary(material_id)
     }
@@ -2748,7 +2794,7 @@ fn extract_first_script_candidate(result: &serde_json::Value) -> Option<String> 
         .filter(|s| !s.is_empty())
 }
 
-fn sanitize_path_component(raw: &str) -> String {
+pub fn sanitize_path_component(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| match c {

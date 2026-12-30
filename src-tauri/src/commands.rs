@@ -519,6 +519,19 @@ pub async fn ensure_segment_thumbnails(
 }
 
 #[tauri::command]
+pub async fn get_media_peaks(
+    state: State<'_, AppState>,
+    material_id: String,
+    buckets: Option<usize>,
+    audio_path: Option<String>,
+) -> AppResult<crate::models::MediaPeaksResult> {
+    state
+        .executor
+        .get_media_peaks(&material_id, buckets, audio_path.as_deref())
+        .await
+}
+
+#[tauri::command]
 pub fn update_segment_speed(
     state: State<'_, AppState>,
     segment_id: String,
@@ -1209,6 +1222,51 @@ pub async fn verify_model(
         .model_manager
         .start_model_operation(&client, &model_id, "verify", true, cb_info.as_ref())
         .await
+}
+
+#[tauri::command]
+pub async fn set_active_model(
+    state: State<'_, AppState>,
+    role: String,
+    model_id: String,
+) -> AppResult<crate::model_manager::SetActiveModelResult> {
+    let client = state.executor.sidecar_client()?;
+    let (norm_role, active_id, settings) = state
+        .model_manager
+        .validate_and_persist_active_model(&client, &role, &model_id)
+        .await?;
+
+    let was_running = state
+        .sidecar
+        .status(TRUSTED_SIDECAR_NAME)
+        .map(|s| s.state == crate::sidecar::SidecarState::Running)
+        .unwrap_or(false);
+    let mut sidecar_restarted = false;
+    let role_upper = norm_role.to_ascii_uppercase();
+    let message = if was_running {
+        state.sidecar.stop_all();
+        match state.try_start_sidecar() {
+            Ok(_) => {
+                sidecar_restarted = true;
+                spawn_post_start_reconcile(state.executor.clone());
+                format!("已将 {role_upper} 默认模型切换为「{active_id}」，并已重启本地推理服务生效")
+            }
+            Err(err) => format!(
+                "已将 {role_upper} 默认模型保存为「{active_id}」，但自动重启 sidecar 失败（{}），请手动重启生效",
+                err.message
+            ),
+        }
+    } else {
+        format!("已将 {role_upper} 默认模型切换为「{active_id}」，下次启动本地推理服务时生效")
+    };
+
+    Ok(crate::model_manager::SetActiveModelResult {
+        role: norm_role,
+        model_id: active_id,
+        settings,
+        sidecar_restarted,
+        message,
+    })
 }
 
 #[tauri::command]

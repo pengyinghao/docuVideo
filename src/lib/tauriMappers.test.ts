@@ -20,6 +20,7 @@ import {
   mapYoutubeCandidateToItem,
   materialStatusToFrontend,
   materialStatusToRust,
+  normalizeExportEncoder,
   parseClockDurationSec,
   parseExportResolutionValue,
   parseSpeedString,
@@ -447,5 +448,106 @@ describe('tauriMappers entity conversions', () => {
       '搜索失败'
     )
     assert.ok(errMsg.includes('频率受限'))
+  })
+
+  it('maps export loudnessNorm/bgmDucking/encoder and active model IDs round-trip', () => {
+    assert.equal(normalizeExportEncoder('h264_videotoolbox'), 'h264_videotoolbox')
+    assert.equal(normalizeExportEncoder('libx264'), 'libx264')
+    assert.equal(normalizeExportEncoder('unknown_codec'), 'libx264')
+
+    const rustSettings: RustAppSettings = {
+      localInferenceUrl: 'http://127.0.0.1:8766',
+      localServicePort: 8765,
+      models: [],
+      cloudApiEnabled: false,
+      defaultVoicePresetId: 'voice-docu-male',
+      defaultVoiceSpeed: 1.0,
+      defaultPauseLevel: 55,
+      defaultEmotionLevel: 60,
+      outputDir: '~/Movies/docuVideo/exports',
+      cacheDir: '~/Library/Caches/com.docuvideo.desktop',
+      sidecarBinaryPath: null,
+      ffmpegBinaryPath: null,
+      maxHeavyConcurrency: 1,
+      rightsGateEnabled: true,
+      episodeBudgetLimit: 1.5,
+      monthlyBudgetLimit: 50,
+      exportLoudnessNorm: false,
+      exportBgmDucking: true,
+      exportEncoder: 'h264_videotoolbox',
+      activeVlmModelId: 'qwen3-vl-4b',
+      activeLlmModelId: 'qwen3-4b',
+      activeAsrModelId: 'faster-whisper-large-v3-turbo',
+    }
+    const baseUi: AppSettings = {
+      voiceProfile: '',
+      voiceSpeed: '1.0×（正常）',
+      defaultVoiceId: 'voice-docu-male',
+      defaultPauseLevel: 55,
+      defaultEmotionLevel: 60,
+      episodeBudgetLimit: 1.5,
+      monthlyBudgetLimit: 50,
+      monthlyBudgetUsed: 0,
+      apiConfigured: false,
+      cloudApiEnabled: false,
+      deviceProfile: 'Apple Silicon',
+      localServiceRunning: true,
+      localServicePort: 8765,
+      localModels: [],
+      ytQuality: '1080p（推荐）',
+      ytConcurrency: '1 路（本地单槽约束）',
+      ytManualFallback: true,
+      exportResolution: '1920 × 1080（跟随源视频 16:9）',
+      rightsGateEnabled: true,
+      cacheGb: 0,
+      cachePercent: 0,
+      modelCacheGb: 0,
+    }
+
+    const ui = mapSettingsFromRust(rustSettings, baseUi)
+    assert.equal(ui.exportLoudnessNorm, false)
+    assert.equal(ui.exportBgmDucking, true)
+    assert.equal(ui.exportEncoder, 'h264_videotoolbox')
+    assert.equal(ui.activeVlmModelId, 'qwen3-vl-4b')
+    assert.equal(ui.activeLlmModelId, 'qwen3-4b')
+    assert.equal(ui.activeAsrModelId, 'faster-whisper-large-v3-turbo')
+
+    const back = mapSettingsToRust(
+      {
+        ...ui,
+        exportLoudnessNorm: true,
+        exportBgmDucking: false,
+        exportEncoder: 'libx264',
+        activeVlmModelId: 'qwen3-vl-2b',
+      },
+      rustSettings
+    )
+    assert.equal(back.exportLoudnessNorm, true)
+    assert.equal(back.exportBgmDucking, false)
+    assert.equal(back.exportEncoder, 'libx264')
+    assert.equal(back.activeVlmModelId, 'qwen3-vl-2b')
+    assert.equal(back.activeLlmModelId, 'qwen3-4b')
+    assert.equal(back.activeAsrModelId, 'faster-whisper-large-v3-turbo')
+
+    const mappedOptional = mapModelItemFromRust({
+      id: 'qwen3-vl-4b',
+      role: 'vlm',
+      name: 'Qwen3-VL 4B',
+      description: '增强视觉模型',
+      required: false,
+      license: 'Apache-2.0',
+      source: 'test',
+      version: 'v1',
+      totalBytes: 3_000_000_000,
+      installed: true,
+      status: 'installed',
+      installedBytes: 3_000_000_000,
+      files: [],
+      ollamaModel: 'docuvideo-qwen3-vl:4b',
+      active: true,
+    })
+    assert.equal(mappedOptional.required, false)
+    assert.equal(mappedOptional.active, true)
+    assert.equal(mappedOptional.ollamaModel, 'docuvideo-qwen3-vl:4b')
   })
 })

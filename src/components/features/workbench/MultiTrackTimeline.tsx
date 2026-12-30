@@ -41,6 +41,8 @@ interface MultiTrackTimelineProps {
   keptTotalSec: number
   sourceDurationSec: number
   sourceAudioSrc?: string
+  materialId?: string
+  isTauri?: boolean
   isDemoMedia?: boolean
   deletedCount: number
   compressionRatio: number
@@ -86,6 +88,8 @@ export function MultiTrackTimeline({
   keptTotalSec,
   sourceDurationSec,
   sourceAudioSrc,
+  materialId,
+  isTauri = false,
   isDemoMedia = true,
   deletedCount,
   compressionRatio,
@@ -157,13 +161,17 @@ export function MultiTrackTimeline({
       }
     }
     const fallbackJson = isDemoMedia ? DEMO_PEAKS_SRC : undefined
-    loadAudioPeaks(targetSrc, fallbackJson, 320).then((data) => {
+    loadAudioPeaks(targetSrc, fallbackJson, 320, {
+      materialId: !isDemoMedia ? materialId : undefined,
+      isTauri,
+      durationHintSec: maxDuration,
+    }).then((data) => {
       if (active) setSourcePeaks(data)
     })
     return () => {
       active = false
     }
-  }, [isDemoMedia, sourceAudioSrc])
+  }, [isDemoMedia, isTauri, materialId, maxDuration, sourceAudioSrc])
 
   // Load real narration audio waveforms for each clip's audioSrc (attempted cache prevents retry storms)
   React.useEffect(() => {
@@ -174,7 +182,14 @@ export function MultiTrackTimeline({
     uniqueSrcs.forEach((src) => {
       if (narrationPeaks[src] || attemptedPeaksRef.current.has(src)) return
       attemptedPeaksRef.current.add(src)
-      loadAudioPeaks(src, undefined, 96).then((data) => {
+      const matched = chapters.find((c) => c.audioSrc === src)
+      const hintDuration = matched ? Math.max(0.1, matched.srcOut - matched.srcIn) : 0
+      loadAudioPeaks(src, undefined, 96, {
+        materialId: !isDemoMedia ? materialId : undefined,
+        audioPath: !isDemoMedia && !src.startsWith('http') && !src.startsWith('/demo/') ? src : undefined,
+        isTauri,
+        durationHintSec: hintDuration,
+      }).then((data) => {
         if (!active || data.peaks.length === 0) return
         setNarrationPeaks((prev) => (prev[src] ? prev : { ...prev, [src]: data }))
       })
@@ -182,7 +197,7 @@ export function MultiTrackTimeline({
     return () => {
       active = false
     }
-  }, [chapters, narrationPeaks])
+  }, [chapters, isDemoMedia, isTauri, materialId, narrationPeaks])
 
   const trackWidthPx = Math.max(560, Math.ceil(Math.max(keptTotalSec, 8) * pxPerSec) + 28)
 

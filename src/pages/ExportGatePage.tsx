@@ -39,6 +39,9 @@ interface ExportGatePageProps {
   bgmVolume?: number
   bgmFadeSec?: number
   bgmApproved?: boolean
+  exportLoudnessNorm?: boolean
+  exportBgmDucking?: boolean
+  exportEncoder?: 'libx264' | 'h264_videotoolbox'
   exportsList?: ExportRecord[]
   exportQuality?: ExportQualityReport | null
   batchTasks?: BatchTaskItem[]
@@ -52,6 +55,9 @@ interface ExportGatePageProps {
     bgmVolume?: number
     bgmFadeSec?: number
     bgmApproved?: boolean
+    exportLoudnessNorm?: boolean
+    exportBgmDucking?: boolean
+    exportEncoder?: 'libx264' | 'h264_videotoolbox'
   }) => void
   onConfirmExport?: (
     publishMeta?: PublishMetadataInput,
@@ -80,6 +86,9 @@ export function ExportGatePage({
   bgmVolume = 0.15,
   bgmFadeSec = 0,
   bgmApproved = false,
+  exportLoudnessNorm = true,
+  exportBgmDucking = true,
+  exportEncoder = 'libx264',
   exportsList = [],
   exportQuality = null,
   batchTasks = [],
@@ -182,6 +191,9 @@ export function ExportGatePage({
   const buildExportOptions = (): ExportOptionsInput => ({
     speed: exportSpeed,
     vertical: exportVertical,
+    loudnessNorm: exportLoudnessNorm,
+    bgmDucking: exportBgmDucking,
+    encoder: exportEncoder,
     ...(bgmPath.trim()
       ? {
           bgmPath: bgmPath.trim(),
@@ -265,6 +277,9 @@ export function ExportGatePage({
             exportVertical={exportVertical}
             bgmEnabled={Boolean(bgmPath.trim())}
             bgmApproved={bgmApproved}
+            loudnessNorm={exportLoudnessNorm}
+            bgmDucking={exportBgmDucking}
+            encoder={exportEncoder}
           />
         </div>
 
@@ -283,6 +298,9 @@ export function ExportGatePage({
             bgmVolume={bgmVolume}
             bgmFadeSec={bgmFadeSec}
             bgmApproved={bgmApproved}
+            loudnessNorm={exportLoudnessNorm}
+            bgmDucking={exportBgmDucking}
+            encoder={exportEncoder}
             isTauri={isTauri}
             onPickCover={onPickFile ? () => onPickFile('image') : undefined}
             onPickBgm={onPickFile ? () => onPickFile('audio') : undefined}
@@ -298,6 +316,9 @@ export function ExportGatePage({
             onChangeBgmVolume={(val) => onUpdateExportOptions?.({ bgmVolume: val })}
             onChangeBgmFadeSec={(val) => onUpdateExportOptions?.({ bgmFadeSec: val })}
             onChangeBgmApproved={(val) => onUpdateExportOptions?.({ bgmApproved: val })}
+            onChangeLoudnessNorm={(val) => onUpdateExportOptions?.({ exportLoudnessNorm: val })}
+            onChangeBgmDucking={(val) => onUpdateExportOptions?.({ exportBgmDucking: val })}
+            onChangeEncoder={(val) => onUpdateExportOptions?.({ exportEncoder: val })}
             onAddTag={(tag) => setTags((prev) => (prev.includes(tag) ? prev : [...prev, tag]))}
             onRemoveTag={(tag) => setTags((prev) => prev.filter((t) => t !== tag))}
             onSaveMeta={isTauri ? handleSaveMeta : undefined}

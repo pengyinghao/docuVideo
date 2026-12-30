@@ -422,3 +422,30 @@ def test_kokoro_catalog_and_synthesis_routes(tmp_path, monkeypatch):
             assert terminal["status"] == "completed"
             assert terminal["result"]["modelVersion"] == voices[voice_id]["sourceModel"]
             assert spoken[-1] == (voice_id, speaker_id)
+
+
+def test_media_peaks_task_contract(source, tmp_path):
+    from docuvideo_sidecar.media.ffmpeg import Media
+
+    silent = tmp_path / "video-only.mp4"
+    Media().ffmpeg(["-i", str(source), "-an", "-c:v", "copy", str(silent)])
+    outside = tmp_path.parent / "outside-peaks.mp4"
+    outside.write_bytes(source.read_bytes())
+    link = tmp_path / "escape.mp4"
+    link.symlink_to(outside)
+
+    with serving(SidecarServer(Config(port=0, token="test-token", allowed_roots=str(tmp_path),
+                                      work_dir=tmp_path))) as base:
+        def submit(path, buckets):
+            return get_json(base, "/tasks", {"kind": "media.peaks",
+                            "payload": {"path": str(path), "buckets": buckets}})
+
+        result = terminal(base, submit(source, 200)["taskId"])["result"]
+        assert set(result) == {"peaks"}
+        assert len(result["peaks"]) == 200
+        assert all(0 < peak <= 1 for peak in result["peaks"])
+        assert terminal(base, submit(silent, 200)["taskId"])["result"] == {"peaks": []}
+        assert terminal(base, submit(source, True)["taskId"])["error"]["code"] == "BAD_REQUEST"
+        with pytest.raises(HTTPError) as error:
+            submit(link, 200)
+        assert error.value.code == 403 and json.load(error.value)["code"] == "PATH_FORBIDDEN"

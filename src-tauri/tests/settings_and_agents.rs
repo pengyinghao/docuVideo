@@ -511,6 +511,17 @@ async fn test_voice_sync_preview_cache_and_storage_cleanup() {
     fs::create_dir_all(&kokoro_dir).unwrap();
     fs::write(kokoro_dir.join("model.int8.onnx"), vec![1u8; 20_000_000]).unwrap();
     fs::write(kokoro_dir.join("voices.bin"), vec![1u8; 100]).unwrap();
+    for extra in [
+        "tokens.txt",
+        "lexicon-zh.txt",
+        "lexicon-us-en.txt",
+        "date-zh.fst",
+        "number-zh.fst",
+        "phone-zh.fst",
+        "LICENSE",
+    ] {
+        fs::write(kokoro_dir.join(extra), b"ok").unwrap();
+    }
     fs::create_dir_all(dir.path().join("tmp")).unwrap();
     fs::write(dir.path().join("tmp/scratch.bin"), vec![2u8; 4096]).unwrap();
     fs::create_dir_all(dir.path().join("exports")).unwrap();

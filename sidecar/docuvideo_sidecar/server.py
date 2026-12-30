@@ -43,9 +43,10 @@ def operations(media, cloud=None):
     kokoro = KokoroProvider(config, media)
     asr_cache = ByteCache(8 * 1024 * 1024)
     alignment_cache = ByteCache(4 * 1024 * 1024)
-    asr = FasterWhisperProvider(config.whisper_path, config.asr_model, config.asr_python, cache=asr_cache)
+    asr = FasterWhisperProvider(config.whisper_path, config.asr_model, config.asr_python,
+                                cache=asr_cache, models_dir=config.models_dir)
     subtitle_asr = FasterWhisperProvider(config.whisper_path, config.asr_model, config.asr_python,
-                                        reset_context=True, cache=asr_cache)
+                                        reset_context=True, cache=asr_cache, models_dir=config.models_dir)
 
     def voice_provider(voice_id, rights_approved):
         if voice_id == DEFAULT_VOICE:

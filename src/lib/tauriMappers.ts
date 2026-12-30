@@ -523,6 +523,12 @@ const VALID_FRAMEWORKS = new Set<LocalModelItem['framework']>([
   'CoreML',
 ])
 
+export type ExportEncoder = 'libx264' | 'h264_videotoolbox'
+
+export function normalizeExportEncoder(raw?: string | null): ExportEncoder {
+  return raw === 'h264_videotoolbox' ? 'h264_videotoolbox' : 'libx264'
+}
+
 export function mapModelItemFromRust(m: ModelItem): LocalModelItem {
   const upperRole = m.role.toUpperCase()
   const role: LocalModelItem['role'] = VALID_ROLES.has(upperRole as LocalModelItem['role'])
@@ -572,6 +578,7 @@ export function mapModelItemFromRust(m: ModelItem): LocalModelItem {
     stage: m.stage ?? undefined,
     errorMessage: m.errorMessage ?? undefined,
     taskId: m.taskId ?? null,
+    active: Boolean(m.active),
   }
 }
 
@@ -636,6 +643,12 @@ export function mapSettingsFromRust(
     bgmVolume: rust.bgmVolume ?? base.bgmVolume ?? 0.15,
     bgmFadeSec: rust.bgmFadeSec ?? base.bgmFadeSec ?? 0,
     bgmApproved: rust.bgmApproved ?? base.bgmApproved ?? false,
+    exportLoudnessNorm: rust.exportLoudnessNorm ?? base.exportLoudnessNorm ?? true,
+    exportBgmDucking: rust.exportBgmDucking ?? base.exportBgmDucking ?? true,
+    exportEncoder: normalizeExportEncoder(rust.exportEncoder ?? base.exportEncoder),
+    activeVlmModelId: rust.activeVlmModelId ?? base.activeVlmModelId ?? null,
+    activeLlmModelId: rust.activeLlmModelId ?? base.activeLlmModelId ?? null,
+    activeAsrModelId: rust.activeAsrModelId ?? base.activeAsrModelId ?? null,
     showCodexQuota: rust.showCodexQuota ?? base.showCodexQuota ?? true,
     showGeminiQuota: rust.showGeminiQuota ?? base.showGeminiQuota ?? true,
   }
@@ -669,6 +682,21 @@ export function mapSettingsToRust(
     bgmVolume: ui.bgmVolume ?? baseRust.bgmVolume ?? 0.15,
     bgmFadeSec: ui.bgmFadeSec ?? baseRust.bgmFadeSec ?? 0,
     bgmApproved: ui.bgmApproved ?? baseRust.bgmApproved ?? false,
+    exportLoudnessNorm: ui.exportLoudnessNorm ?? baseRust.exportLoudnessNorm ?? true,
+    exportBgmDucking: ui.exportBgmDucking ?? baseRust.exportBgmDucking ?? true,
+    exportEncoder: normalizeExportEncoder(ui.exportEncoder ?? baseRust.exportEncoder),
+    activeVlmModelId:
+      ui.activeVlmModelId !== undefined
+        ? ui.activeVlmModelId
+        : (baseRust.activeVlmModelId ?? null),
+    activeLlmModelId:
+      ui.activeLlmModelId !== undefined
+        ? ui.activeLlmModelId
+        : (baseRust.activeLlmModelId ?? null),
+    activeAsrModelId:
+      ui.activeAsrModelId !== undefined
+        ? ui.activeAsrModelId
+        : (baseRust.activeAsrModelId ?? null),
     showCodexQuota: ui.showCodexQuota ?? baseRust.showCodexQuota ?? true,
     showGeminiQuota: ui.showGeminiQuota ?? baseRust.showGeminiQuota ?? true,
     models: ui.localModels.map((m) => ({

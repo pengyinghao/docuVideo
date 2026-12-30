@@ -22,9 +22,15 @@ pub const EVENT_MODEL_PROGRESS: &str = "model://progress";
 /// Required subdirectories inside the unified `<modelsRoot>` directory.
 pub const MODEL_SUBDIRS: [&str; 5] = ["vlm", "llm", "asr", "tts", "ollama"];
 
-/// Canonical default Ollama model tags passed to the sidecar.
+/// Canonical default model IDs & Ollama model tags passed to the sidecar.
+pub const DEFAULT_VLM_MODEL_ID: &str = "qwen3-vl-2b";
+pub const DEFAULT_LLM_MODEL_ID: &str = "qwen3-1.7b";
+pub const DEFAULT_ASR_MODEL_ID: &str = "faster-whisper-small";
 pub const DEFAULT_VLM_MODEL_TAG: &str = "docuvideo-qwen3-vl:2b";
 pub const DEFAULT_LLM_MODEL_TAG: &str = "docuvideo-qwen3:1.7b";
+
+/// Selectable roles supporting default model switching (`vlm`, `llm`, `asr`).
+pub const SELECTABLE_MODEL_ROLES: [&str; 3] = ["vlm", "llm", "asr"];
 
 /// Canonical default local inference endpoints for managed Ollama and Bridge runtimes.
 pub const DEFAULT_OLLAMA_PORT: u16 = 11435;
@@ -98,6 +104,8 @@ pub struct ModelItem {
     pub stage: Option<String>,
     #[serde(default)]
     pub task_id: Option<String>,
+    #[serde(default)]
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +147,286 @@ pub struct ModelStatusSummary {
     pub total_installed_bytes: u64,
     pub disk_free_bytes: u64,
     pub message: String,
+    #[serde(default)]
+    pub active_vlm_model_id: String,
+    #[serde(default)]
+    pub active_llm_model_id: String,
+    #[serde(default)]
+    pub active_asr_model_id: String,
+    #[serde(default)]
+    pub fallback_notices: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetActiveModelResult {
+    pub role: String,
+    pub model_id: String,
+    pub settings: AppSettings,
+    pub sidecar_restarted: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveModelResolution {
+    pub vlm_model_id: String,
+    pub vlm_tag: String,
+    pub vlm_fallback_from: Option<String>,
+    pub llm_model_id: String,
+    pub llm_tag: String,
+    pub llm_fallback_from: Option<String>,
+    pub asr_model_id: String,
+    pub whisper_path: String,
+    pub asr_fallback_from: Option<String>,
+}
+
+impl ActiveModelResolution {
+    pub fn fallback_notices(&self) -> Vec<String> {
+        let mut notices = Vec::new();
+        if let Some(ref orig) = self.vlm_fallback_from {
+            notices.push(format!(
+                "所选 VLM 模型「{orig}」尚未安装，已回退至「{}」",
+                self.vlm_model_id
+            ));
+        }
+        if let Some(ref orig) = self.llm_fallback_from {
+            notices.push(format!(
+                "所选 LLM 模型「{orig}」尚未安装，已回退至「{}」",
+                self.llm_model_id
+            ));
+        }
+        if let Some(ref orig) = self.asr_fallback_from {
+            notices.push(format!(
+                "所选 ASR 模型「{orig}」尚未安装，已回退至「{}」",
+                self.asr_model_id
+            ));
+        }
+        notices
+    }
+}
+
+pub fn normalize_selectable_role(role: &str) -> AppResult<&'static str> {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "vlm" => Ok("vlm"),
+        "llm" => Ok("llm"),
+        "asr" => Ok("asr"),
+        other => Err(AppError::validation(format!(
+            "不支持切换默认模型的角色 '{other}'，仅支持：{}",
+            SELECTABLE_MODEL_ROLES.join(" / ")
+        ))),
+    }
+}
+
+pub fn requested_model_id_for_role(settings: &AppSettings, role: &str) -> String {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "vlm" => settings
+            .active_vlm_model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_VLM_MODEL_ID)
+            .to_string(),
+        "llm" => settings
+            .active_llm_model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_LLM_MODEL_ID)
+            .to_string(),
+        "asr" => settings
+            .active_asr_model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_ASR_MODEL_ID)
+            .to_string(),
+        _ => String::new(),
+    }
+}
+
+pub fn is_model_installed(item: &ModelItem) -> bool {
+    item.installed || item.status == "installed" || item.status == "ready"
+}
+
+fn default_tag_for_role(role: &str) -> &'static str {
+    match role {
+        "vlm" => DEFAULT_VLM_MODEL_TAG,
+        "llm" => DEFAULT_LLM_MODEL_TAG,
+        _ => "",
+    }
+}
+
+fn default_id_for_role(role: &str) -> &'static str {
+    match role {
+        "vlm" => DEFAULT_VLM_MODEL_ID,
+        "llm" => DEFAULT_LLM_MODEL_ID,
+        _ => DEFAULT_ASR_MODEL_ID,
+    }
+}
+
+fn resolve_role_entry(
+    role: &str,
+    requested_id: &str,
+    catalog: &[ModelItem],
+) -> (String, String, Option<String>) {
+    let default_id = default_id_for_role(role);
+    let default_tag = default_tag_for_role(role);
+    let role_items: Vec<&ModelItem> = catalog
+        .iter()
+        .filter(|m| m.role.eq_ignore_ascii_case(role))
+        .collect();
+
+    let requested_item = role_items.iter().copied().find(|m| m.id == requested_id);
+    if let Some(item) = requested_item {
+        if is_model_installed(item) {
+            let tag = item
+                .ollama_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&item.id)
+                .to_string();
+            return (item.id.clone(), tag, None);
+        }
+        // Selected model exists in catalog but is not installed.
+        if requested_id != default_id {
+            if let Some(fallback) = role_items
+                .iter()
+                .copied()
+                .find(|m| m.id == default_id && is_model_installed(m))
+                .or_else(|| {
+                    role_items
+                        .iter()
+                        .copied()
+                        .find(|m| m.required && is_model_installed(m))
+                })
+                .or_else(|| role_items.iter().copied().find(|m| is_model_installed(m)))
+            {
+                let tag = fallback
+                    .ollama_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&fallback.id)
+                    .to_string();
+                return (
+                    fallback.id.clone(),
+                    tag,
+                    Some(requested_id.to_string()),
+                );
+            }
+            return (
+                default_id.to_string(),
+                default_tag.to_string(),
+                Some(requested_id.to_string()),
+            );
+        }
+        let tag = item
+            .ollama_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&item.id)
+            .to_string();
+        return (item.id.clone(), tag, None);
+    }
+
+    // Requested id not present in catalog: if it is non-default and catalog is known non-empty,
+    // fall back to default installed model; if catalog is empty, pass requested id directly.
+    if catalog.is_empty() {
+        let tag = if requested_id == default_id {
+            default_tag.to_string()
+        } else {
+            requested_id.to_string()
+        };
+        return (requested_id.to_string(), tag, None);
+    }
+    if requested_id != default_id {
+        if let Some(fallback) = role_items
+            .iter()
+            .copied()
+            .find(|m| m.id == default_id && is_model_installed(m))
+            .or_else(|| role_items.iter().copied().find(|m| m.required && is_model_installed(m)))
+            .or_else(|| role_items.iter().copied().find(|m| is_model_installed(m)))
+        {
+            let tag = fallback
+                .ollama_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&fallback.id)
+                .to_string();
+            return (
+                fallback.id.clone(),
+                tag,
+                Some(requested_id.to_string()),
+            );
+        }
+        return (
+            default_id.to_string(),
+            default_tag.to_string(),
+            Some(requested_id.to_string()),
+        );
+    }
+    (default_id.to_string(), default_tag.to_string(), None)
+}
+
+/// Resolves effective VLM, LLM, and ASR models for sidecar/bridge env injection and status display.
+/// Falls back to installed default models whenever an optional selected model is not installed.
+pub fn resolve_active_models(
+    models_root: &Path,
+    settings: &AppSettings,
+    catalog: &[ModelItem],
+) -> ActiveModelResolution {
+    let req_vlm = requested_model_id_for_role(settings, "vlm");
+    let req_llm = requested_model_id_for_role(settings, "llm");
+    let req_asr = requested_model_id_for_role(settings, "asr");
+
+    let (vlm_model_id, vlm_tag, vlm_fallback_from) = resolve_role_entry("vlm", &req_vlm, catalog);
+    let (llm_model_id, llm_tag, llm_fallback_from) = resolve_role_entry("llm", &req_llm, catalog);
+    let (asr_model_id, _asr_tag, asr_fallback_from) = resolve_role_entry("asr", &req_asr, catalog);
+
+    let custom_whisper = settings
+        .whisper_model_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(expand_home_path);
+
+    // Explicit `whisperModelPath` override is preserved when using the default ASR model ID.
+    let whisper_path = if asr_model_id == DEFAULT_ASR_MODEL_ID {
+        custom_whisper
+            .unwrap_or_else(|| models_root.join(DEFAULT_WHISPER_REL_PATH))
+            .display()
+            .to_string()
+    } else {
+        models_root
+            .join("asr")
+            .join(&asr_model_id)
+            .display()
+            .to_string()
+    };
+
+    ActiveModelResolution {
+        vlm_model_id,
+        vlm_tag,
+        vlm_fallback_from,
+        llm_model_id,
+        llm_tag,
+        llm_fallback_from,
+        asr_model_id,
+        whisper_path,
+        asr_fallback_from,
+    }
+}
+
+/// Marks `item.active = true` for the resolved active VLM/LLM/ASR model items.
+pub fn annotate_active_models(resp: &mut ModelsListResponse, resolved: &ActiveModelResolution) {
+    for item in &mut resp.models {
+        item.active = (item.role.eq_ignore_ascii_case("vlm") && item.id == resolved.vlm_model_id)
+            || (item.role.eq_ignore_ascii_case("llm") && item.id == resolved.llm_model_id)
+            || (item.role.eq_ignore_ascii_case("asr") && item.id == resolved.asr_model_id);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -330,10 +618,23 @@ pub fn build_bridge_env_vars(
     cb_info: Option<&CallbackEndpointInfo>,
 ) -> Vec<(String, String)> {
     let models_root = resolve_models_root(data_dir, settings);
+    let scanned = scan_local_models(&models_root, &HashMap::new(), None);
+    build_bridge_env_vars_with_models(data_dir, settings, ollama_url, cb_info, &scanned.models)
+}
+
+pub fn build_bridge_env_vars_with_models(
+    data_dir: &Path,
+    settings: &AppSettings,
+    ollama_url: &str,
+    cb_info: Option<&CallbackEndpointInfo>,
+    catalog: &[ModelItem],
+) -> Vec<(String, String)> {
+    let models_root = resolve_models_root(data_dir, settings);
     let _ = ensure_model_dirs(&models_root);
     let ollama_dir = models_root.join("ollama");
     let work_dir = data_dir.join("tmp");
     let _ = std::fs::create_dir_all(&work_dir);
+    let resolved = resolve_active_models(&models_root, settings, catalog);
 
     let mut envs = vec![
         (
@@ -354,14 +655,8 @@ pub fn build_bridge_env_vars(
             work_dir.display().to_string(),
         ),
         ("TMPDIR".to_string(), work_dir.display().to_string()),
-        (
-            "DOCUVIDEO_VLM_MODEL".to_string(),
-            DEFAULT_VLM_MODEL_TAG.to_string(),
-        ),
-        (
-            "DOCUVIDEO_LLM_MODEL".to_string(),
-            DEFAULT_LLM_MODEL_TAG.to_string(),
-        ),
+        ("DOCUVIDEO_VLM_MODEL".to_string(), resolved.vlm_tag),
+        ("DOCUVIDEO_LLM_MODEL".to_string(), resolved.llm_tag),
     ];
     if let Some(info) = cb_info {
         envs.push(("DOCUVIDEO_TOKEN".to_string(), info.token.clone()));
@@ -376,7 +671,19 @@ pub fn build_sidecar_env_vars(
     cb_info: Option<&CallbackEndpointInfo>,
 ) -> Vec<(String, String)> {
     let models_root = resolve_models_root(data_dir, settings);
+    let scanned = scan_local_models(&models_root, &HashMap::new(), None);
+    build_sidecar_env_vars_with_models(data_dir, settings, cb_info, &scanned.models)
+}
+
+pub fn build_sidecar_env_vars_with_models(
+    data_dir: &Path,
+    settings: &AppSettings,
+    cb_info: Option<&CallbackEndpointInfo>,
+    catalog: &[ModelItem],
+) -> Vec<(String, String)> {
+    let models_root = resolve_models_root(data_dir, settings);
     let _ = ensure_model_dirs(&models_root);
+    let resolved = resolve_active_models(&models_root, settings, catalog);
 
     let piper_path = settings
         .piper_model_path
@@ -386,13 +693,7 @@ pub fn build_sidecar_env_vars(
         .and_then(expand_home_path)
         .unwrap_or_else(|| models_root.join(DEFAULT_PIPER_REL_PATH));
 
-    let whisper_path = settings
-        .whisper_model_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(expand_home_path)
-        .unwrap_or_else(|| models_root.join(DEFAULT_WHISPER_REL_PATH));
+    let whisper_path = PathBuf::from(&resolved.whisper_path);
 
     let ollama_dir = models_root.join("ollama");
     let work_dir = data_dir.join("tmp");
@@ -462,14 +763,8 @@ pub fn build_sidecar_env_vars(
         whisper_path.display().to_string(),
     ));
     envs.push(("OLLAMA_MODELS".to_string(), ollama_dir.display().to_string()));
-    envs.push((
-        "DOCUVIDEO_VLM_MODEL".to_string(),
-        DEFAULT_VLM_MODEL_TAG.to_string(),
-    ));
-    envs.push((
-        "DOCUVIDEO_LLM_MODEL".to_string(),
-        DEFAULT_LLM_MODEL_TAG.to_string(),
-    ));
+    envs.push(("DOCUVIDEO_VLM_MODEL".to_string(), resolved.vlm_tag));
+    envs.push(("DOCUVIDEO_LLM_MODEL".to_string(), resolved.llm_tag));
     envs.push(("DOCUVIDEO_ALLOWED_ROOTS".to_string(), allowed_roots));
     envs
 }
@@ -592,7 +887,73 @@ const FALLBACK_CATALOG: &[FallbackModelSpec] = &[
     },
 ];
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifestFileEntry {
+    path: String,
+    #[serde(default)]
+    size_bytes: u64,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifestModelEntry {
+    id: String,
+    role: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    required: bool,
+    #[serde(default)]
+    license: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    total_bytes: u64,
+    #[serde(default)]
+    files: Vec<ManifestFileEntry>,
+    #[serde(default)]
+    ollama_model: Option<String>,
+}
+
+/// Attempts to read an on-disk `models_manifest.json` (from `DOCUVIDEO_MODELS_MANIFEST`,
+/// `<modelsRoot>/models_manifest.json`, or repo dev path) so offline fallback stays synced
+/// with any newly added `required: false` optional models instead of hardcoding 5 items.
+fn load_manifest_entries_if_present(models_root: &Path) -> Vec<ManifestModelEntry> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(env_path) = std::env::var("DOCUVIDEO_MODELS_MANIFEST") {
+        if !env_path.trim().is_empty() {
+            candidates.push(PathBuf::from(env_path.trim()));
+        }
+    }
+    candidates.push(models_root.join("models_manifest.json"));
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("sidecar/docuvideo_sidecar/models_manifest.json"));
+        candidates.push(cwd.join("../sidecar/docuvideo_sidecar/models_manifest.json"));
+    }
+    for path in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(entries) = serde_json::from_str::<Vec<ManifestModelEntry>>(&raw) {
+                if !entries.is_empty() {
+                    return entries;
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
 /// Scans the local `<modelsRoot>` subdirectories when the Python sidecar is unavailable.
+/// Prefers an on-disk `models_manifest.json` when available, falls back to `FALLBACK_CATALOG`
+/// as baseline seed, and discovers any extra installed model folders under `asr/`.
 pub fn scan_local_models(
     models_root: &Path,
     active_task_ids: &HashMap<String, String>,
@@ -600,51 +961,181 @@ pub fn scan_local_models(
 ) -> ModelsListResponse {
     let _ = ensure_model_dirs(models_root);
     let mut total_installed_bytes = 0u64;
-    let mut models = Vec::with_capacity(FALLBACK_CATALOG.len());
+    let mut models: Vec<ModelItem> = Vec::new();
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
 
-    for spec in FALLBACK_CATALOG {
-        let base_dir = models_root.join(spec.subdir);
-        let (found_bytes, files) = match_files_in_dir(&base_dir, spec.match_hints);
-        let installed = !files.is_empty() && found_bytes >= (spec.total_bytes / 10).max(1);
-        let status = if let Some(tid) = active_task_ids.get(spec.id) {
-            let _ = tid;
-            "downloading".to_string()
-        } else if installed {
-            "installed".to_string()
-        } else if found_bytes > 0 {
-            "partial".to_string()
-        } else {
-            "missing".to_string()
-        };
-
-        if installed {
-            total_installed_bytes = total_installed_bytes.saturating_add(found_bytes);
+    let manifest_entries = load_manifest_entries_if_present(models_root);
+    if !manifest_entries.is_empty() {
+        for entry in manifest_entries {
+            seen_ids.insert(entry.id.clone());
+            let mut found_bytes = 0u64;
+            let mut files = Vec::with_capacity(entry.files.len());
+            let mut missing_files = Vec::new();
+            for f in &entry.files {
+                let p = models_root.join(&f.path);
+                let exists = p.is_file();
+                let sz = if exists {
+                    dir_size_bytes(&p)
+                } else {
+                    0
+                };
+                if exists {
+                    found_bytes = found_bytes.saturating_add(sz);
+                } else {
+                    missing_files.push(f.path.clone());
+                }
+                files.push(ModelFileInfo {
+                    name: Path::new(&f.path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&f.path)
+                        .to_string(),
+                    path: Some(f.path.clone()),
+                    size_bytes: if exists { sz } else { f.size_bytes },
+                    sha256: f.sha256.clone(),
+                    exists: Some(exists),
+                    downloaded: Some(exists),
+                });
+            }
+            let installed = !entry.files.is_empty() && missing_files.is_empty();
+            let status = if active_task_ids.contains_key(&entry.id) {
+                "downloading".to_string()
+            } else if installed {
+                "installed".to_string()
+            } else if found_bytes > 0 {
+                "partial".to_string()
+            } else {
+                "missing".to_string()
+            };
+            if installed {
+                total_installed_bytes = total_installed_bytes.saturating_add(found_bytes);
+            }
+            models.push(ModelItem {
+                id: entry.id.clone(),
+                role: entry.role,
+                name: entry.name,
+                description: entry.description,
+                required: entry.required,
+                license: entry.license,
+                source: entry.source,
+                version: entry.version,
+                total_bytes: entry.total_bytes,
+                installed,
+                status,
+                installed_bytes: found_bytes,
+                files,
+                ollama_model: entry.ollama_model,
+                ollama_imported: None,
+                missing_files,
+                invalid_files: Vec::new(),
+                sha256_verified: None,
+                error_message: None,
+                progress: active_task_ids.get(&entry.id).map(|_| 0),
+                stage: active_task_ids.get(&entry.id).map(|_| "queued".to_string()),
+                task_id: active_task_ids.get(&entry.id).cloned(),
+                active: false,
+            });
         }
+    } else {
+        for spec in FALLBACK_CATALOG {
+            seen_ids.insert(spec.id.to_string());
+            let base_dir = models_root.join(spec.subdir);
+            let (found_bytes, files) = match_files_in_dir(&base_dir, spec.match_hints);
+            let installed = !files.is_empty() && found_bytes >= (spec.total_bytes / 10).max(1);
+            let status = if active_task_ids.contains_key(spec.id) {
+                "downloading".to_string()
+            } else if installed {
+                "installed".to_string()
+            } else if found_bytes > 0 {
+                "partial".to_string()
+            } else {
+                "missing".to_string()
+            };
 
-        models.push(ModelItem {
-            id: spec.id.to_string(),
-            role: spec.role.to_string(),
-            name: spec.name.to_string(),
-            description: spec.description.to_string(),
-            required: spec.required,
-            license: spec.license.to_string(),
-            source: spec.source.to_string(),
-            version: spec.version.to_string(),
-            total_bytes: spec.total_bytes,
-            installed,
-            status,
-            installed_bytes: found_bytes,
-            files,
-            ollama_model: spec.ollama_model.map(|s| s.to_string()),
-            ollama_imported: None,
-            missing_files: Vec::new(),
-            invalid_files: Vec::new(),
-            sha256_verified: None,
-            error_message: None,
-            progress: active_task_ids.get(spec.id).map(|_| 0),
-            stage: active_task_ids.get(spec.id).map(|_| "queued".to_string()),
-            task_id: active_task_ids.get(spec.id).cloned(),
-        });
+            if installed {
+                total_installed_bytes = total_installed_bytes.saturating_add(found_bytes);
+            }
+
+            models.push(ModelItem {
+                id: spec.id.to_string(),
+                role: spec.role.to_string(),
+                name: spec.name.to_string(),
+                description: spec.description.to_string(),
+                required: spec.required,
+                license: spec.license.to_string(),
+                source: spec.source.to_string(),
+                version: spec.version.to_string(),
+                total_bytes: spec.total_bytes,
+                installed,
+                status,
+                installed_bytes: found_bytes,
+                files,
+                ollama_model: spec.ollama_model.map(|s| s.to_string()),
+                ollama_imported: None,
+                missing_files: Vec::new(),
+                invalid_files: Vec::new(),
+                sha256_verified: None,
+                error_message: None,
+                progress: active_task_ids.get(spec.id).map(|_| 0),
+                stage: active_task_ids.get(spec.id).map(|_| "queued".to_string()),
+                task_id: active_task_ids.get(spec.id).cloned(),
+                active: false,
+            });
+        }
+    }
+
+    // Dynamically discover any extra locally placed ASR model folders under `<modelsRoot>/asr/`.
+    let asr_root = models_root.join("asr");
+    if let Ok(entries) = std::fs::read_dir(&asr_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let dir_name = entry.file_name().to_string_lossy().to_string();
+            if seen_ids.contains(&dir_name) {
+                continue;
+            }
+            let model_bin = path.join("model.bin");
+            if !model_bin.is_file() {
+                continue;
+            }
+            let sz = dir_size_bytes(&path);
+            total_installed_bytes = total_installed_bytes.saturating_add(sz);
+            seen_ids.insert(dir_name.clone());
+            models.push(ModelItem {
+                id: dir_name.clone(),
+                role: "asr".to_string(),
+                name: format!("本地 Whisper 模型 ({dir_name})"),
+                description: "从本地 asr/ 目录自动发现的可选语音识别模型。".to_string(),
+                required: false,
+                license: "本地导入".to_string(),
+                source: "local".to_string(),
+                version: "local".to_string(),
+                total_bytes: sz,
+                installed: true,
+                status: "installed".to_string(),
+                installed_bytes: sz,
+                files: vec![ModelFileInfo {
+                    name: "model.bin".to_string(),
+                    path: Some(model_bin.display().to_string()),
+                    size_bytes: dir_size_bytes(&model_bin),
+                    sha256: None,
+                    exists: Some(true),
+                    downloaded: Some(true),
+                }],
+                ollama_model: None,
+                ollama_imported: None,
+                missing_files: Vec::new(),
+                invalid_files: Vec::new(),
+                sha256_verified: None,
+                error_message: None,
+                progress: None,
+                stage: None,
+                task_id: None,
+                active: false,
+            });
+        }
     }
 
     let disk_free = disk_free_bytes(models_root);
@@ -695,22 +1186,55 @@ fn match_files_in_dir(dir: &Path, hints: &[&str]) -> (u64, Vec<ModelFileInfo>) {
 
 /// Summarizes required model readiness from a `ModelsListResponse`.
 pub fn summarize_models(resp: &ModelsListResponse) -> ModelStatusSummary {
+    summarize_models_with_settings(resp, &AppSettings::default())
+}
+
+/// Summarizes model readiness using the user's selected active models (with fallback to required defaults).
+pub fn summarize_models_with_settings(
+    resp: &ModelsListResponse,
+    settings: &AppSettings,
+) -> ModelStatusSummary {
+    let models_root = Path::new(&resp.models_root);
+    let resolved = resolve_active_models(models_root, settings, &resp.models);
     let required: Vec<&ModelItem> = resp.models.iter().filter(|m| m.required).collect();
     let required_total = required.len();
-    let required_installed = required.iter().filter(|m| m.installed).count();
-    let missing_required_ids: Vec<String> = required
-        .iter()
-        .filter(|m| !m.installed)
-        .map(|m| m.id.clone())
-        .collect();
-    let missing_required_names: Vec<String> = required
-        .iter()
-        .filter(|m| !m.installed)
-        .map(|m| m.name.clone())
-        .collect();
+    let required_installed = required.iter().filter(|m| is_model_installed(m)).count();
+
+    // A role is considered missing only if neither its selected active model nor any required/installed model for that role is installed.
+    let mut missing_required_ids = Vec::new();
+    let mut missing_required_names = Vec::new();
+    for m in &required {
+        if is_model_installed(m) {
+            continue;
+        }
+        let role_lower = m.role.to_ascii_lowercase();
+        let active_id_for_role = match role_lower.as_str() {
+            "vlm" => Some(resolved.vlm_model_id.as_str()),
+            "llm" => Some(resolved.llm_model_id.as_str()),
+            "asr" => Some(resolved.asr_model_id.as_str()),
+            _ => None,
+        };
+        let satisfied_by_active = active_id_for_role.is_some_and(|aid| {
+            resp.models
+                .iter()
+                .any(|cand| cand.id == aid && is_model_installed(cand))
+        });
+        if !satisfied_by_active {
+            missing_required_ids.push(m.id.clone());
+            missing_required_names.push(m.name.clone());
+        }
+    }
+    let fallback_notices = resolved.fallback_notices();
     let all_required_ready = missing_required_ids.is_empty();
     let message = if all_required_ready {
-        format!("全部 {required_total} 个必需模型已就绪")
+        if fallback_notices.is_empty() {
+            format!("全部 {required_total} 个必需模型角色已就绪")
+        } else {
+            format!(
+                "全部 {required_total} 个必需模型角色已就绪（{}）",
+                fallback_notices.join("；")
+            )
+        }
     } else {
         format!(
             "还缺 {} 个必需模型（{}），请前往「设置 → 模型与推理」下载",
@@ -729,6 +1253,10 @@ pub fn summarize_models(resp: &ModelsListResponse) -> ModelStatusSummary {
         total_installed_bytes: resp.total_installed_bytes,
         disk_free_bytes: resp.disk_free_bytes,
         message,
+        active_vlm_model_id: resolved.vlm_model_id,
+        active_llm_model_id: resolved.llm_model_id,
+        active_asr_model_id: resolved.asr_model_id,
+        fallback_notices,
     }
 }
 
@@ -750,18 +1278,44 @@ pub fn check_required_models_for_roles(
     roles: &[&str],
     action_label: &str,
 ) -> AppResult<()> {
+    check_required_models_for_roles_with_settings(list, &AppSettings::default(), roles, action_label)
+}
+
+/// Checks whether each required role has either its selected active model or a required fallback model installed.
+pub fn check_required_models_for_roles_with_settings(
+    list: &ModelsListResponse,
+    settings: &AppSettings,
+    roles: &[&str],
+    action_label: &str,
+) -> AppResult<()> {
     if roles.is_empty() {
         return Ok(());
     }
-    let missing: Vec<&ModelItem> = list
-        .models
-        .iter()
-        .filter(|m| {
-            m.required
-                && !m.installed
-                && roles.iter().any(|r| m.role.eq_ignore_ascii_case(r))
-        })
-        .collect();
+    let resolved = resolve_active_models(Path::new(&list.models_root), settings, &list.models);
+    let mut missing: Vec<&ModelItem> = Vec::new();
+    for m in &list.models {
+        if !m.required || is_model_installed(m) {
+            continue;
+        }
+        if !roles.iter().any(|r| m.role.eq_ignore_ascii_case(r)) {
+            continue;
+        }
+        let role_lower = m.role.to_ascii_lowercase();
+        let active_id_for_role = match role_lower.as_str() {
+            "vlm" => Some(resolved.vlm_model_id.as_str()),
+            "llm" => Some(resolved.llm_model_id.as_str()),
+            "asr" => Some(resolved.asr_model_id.as_str()),
+            _ => None,
+        };
+        let satisfied_by_active = active_id_for_role.is_some_and(|aid| {
+            list.models
+                .iter()
+                .any(|cand| cand.id == aid && is_model_installed(cand))
+        });
+        if !satisfied_by_active {
+            missing.push(m);
+        }
+    }
     if missing.is_empty() {
         return Ok(());
     }
@@ -863,6 +1417,7 @@ pub struct ModelManager {
     log_forwarder: Option<Arc<dyn LogForwarder>>,
     emitter: Arc<dyn ModelProgressEmitter>,
     active_tasks: Arc<Mutex<HashMap<String, String>>>, // modelId -> sidecarTaskId
+    cached_models: Arc<Mutex<Vec<ModelItem>>>,
 }
 
 impl ModelManager {
@@ -883,7 +1438,74 @@ impl ModelManager {
             log_forwarder,
             emitter,
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
+            cached_models: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn cached_models_snapshot(&self) -> Vec<ModelItem> {
+        self.cached_models
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_cached_models(&self, models: Vec<ModelItem>) {
+        if let Ok(mut guard) = self.cached_models.lock() {
+            *guard = models;
+        }
+    }
+
+    /// Resolves effective models catalog for env injection (prefers live cached `/models`, else local scan).
+    pub fn effective_catalog_for_env(&self, settings: &AppSettings) -> Vec<ModelItem> {
+        let cached = self.cached_models_snapshot();
+        if !cached.is_empty() {
+            return cached;
+        }
+        let root = resolve_models_root(&self.data_dir, settings);
+        scan_local_models(&root, &self.active_tasks_snapshot(), None).models
+    }
+
+    /// Validates and persists a newly selected active model for `vlm` / `llm` / `asr`.
+    /// Requires the model to exist in the catalog, match `role`, and already be installed.
+    pub async fn validate_and_persist_active_model(
+        &self,
+        client: &SidecarClient,
+        role: &str,
+        model_id: &str,
+    ) -> AppResult<(String, String, AppSettings)> {
+        let norm_role = normalize_selectable_role(role)?;
+        let model_id = model_id.trim();
+        if model_id.is_empty() {
+            return Err(AppError::validation("modelId 不能为空"));
+        }
+        let list = self.list_models(client).await?;
+        let target = list
+            .models
+            .iter()
+            .find(|m| m.id == model_id)
+            .ok_or_else(|| AppError::not_found("Model", model_id))?;
+        if !target.role.eq_ignore_ascii_case(norm_role) {
+            return Err(AppError::validation(format!(
+                "模型「{model_id}」的角色是 {}，不能设为 {} 默认模型",
+                target.role, norm_role
+            )));
+        }
+        if !is_model_installed(target) {
+            return Err(AppError::model_missing(format!(
+                "模型「{}」尚未安装，请先下载完成并校验后再设为默认",
+                target.name
+            )));
+        }
+
+        let mut settings = self.repo.get_settings().unwrap_or_default();
+        match norm_role {
+            "vlm" => settings.active_vlm_model_id = Some(model_id.to_string()),
+            "llm" => settings.active_llm_model_id = Some(model_id.to_string()),
+            "asr" => settings.active_asr_model_id = Some(model_id.to_string()),
+            _ => unreachable!(),
+        }
+        let saved = self.repo.update_settings(settings)?;
+        Ok((norm_role.to_string(), model_id.to_string(), saved))
     }
 
     pub fn get_models_dir_info(&self) -> AppResult<ModelsDirInfo> {
@@ -974,22 +1596,32 @@ impl ModelManager {
                         }
                     }
                 }
+                let resolved = resolve_active_models(&root, &settings, &resp.models);
+                annotate_active_models(&mut resp, &resolved);
+                self.set_cached_models(resp.models.clone());
                 Ok(resp)
             }
-            Err(err) => Ok(scan_local_models(
-                &root,
-                &active,
-                Some(format!(
-                    "本地推理服务未就绪（{}），已显示本地目录扫描状态",
-                    err.message
-                )),
-            )),
+            Err(err) => {
+                let mut scanned = scan_local_models(
+                    &root,
+                    &active,
+                    Some(format!(
+                        "本地推理服务未就绪（{}），已显示本地目录扫描状态",
+                        err.message
+                    )),
+                );
+                let resolved = resolve_active_models(&root, &settings, &scanned.models);
+                annotate_active_models(&mut scanned, &resolved);
+                self.set_cached_models(scanned.models.clone());
+                Ok(scanned)
+            }
         }
     }
 
     pub async fn get_model_status(&self, client: &SidecarClient) -> AppResult<ModelStatusSummary> {
+        let settings = self.repo.get_settings().unwrap_or_default();
         let list = self.list_models(client).await?;
-        Ok(summarize_models(&list))
+        Ok(summarize_models_with_settings(&list, &settings))
     }
 
     pub async fn ensure_roles_ready(
@@ -998,8 +1630,9 @@ impl ModelManager {
         roles: &[&str],
         action_label: &str,
     ) -> AppResult<()> {
+        let settings = self.repo.get_settings().unwrap_or_default();
         let list = self.list_models(client).await?;
-        check_required_models_for_roles(&list, roles, action_label)
+        check_required_models_for_roles_with_settings(&list, &settings, roles, action_label)
     }
 
     /// Ensures the sidecar is reachable (attempts auto-start of the sole trusted binary if stopped).
@@ -1048,6 +1681,30 @@ impl ModelManager {
         let model_id = model_id.trim();
         if model_id.is_empty() {
             return Err(AppError::validation("modelId cannot be empty"));
+        }
+
+        if operation == "delete" {
+            let settings = self.repo.get_settings().unwrap_or_default();
+            let root = resolve_models_root(&self.data_dir, &settings);
+            let catalog = self.effective_catalog_for_env(&settings);
+            let resolved = resolve_active_models(&root, &settings, &catalog);
+            let in_use_role = if model_id == resolved.vlm_model_id {
+                Some("VLM")
+            } else if model_id == resolved.llm_model_id {
+                Some("LLM")
+            } else if model_id == resolved.asr_model_id {
+                Some("ASR")
+            } else {
+                None
+            };
+            if let Some(role_label) = in_use_role {
+                return Err(AppError::new(
+                    crate::error::ErrorCode::Conflict,
+                    format!(
+                        "无法删除模型「{model_id}」：当前正被设为默认 {role_label} 在用模型，请先切换到其他已安装模型后再删除"
+                    ),
+                ));
+            }
         }
 
         if operation == "download" {

@@ -7,8 +7,9 @@ use crate::error::AppResult;
 use crate::executor::TaskExecutor;
 use crate::file_picker::FilePicker;
 use crate::model_manager::{
-    build_bridge_env_vars, build_ollama_env_vars, build_sidecar_env_vars, resolve_bridge_endpoint,
-    resolve_models_root, ModelManager, DEFAULT_OLLAMA_HOST, DEFAULT_OLLAMA_PORT, DEFAULT_OLLAMA_URL,
+    build_bridge_env_vars_with_models, build_ollama_env_vars, build_sidecar_env_vars_with_models,
+    resolve_bridge_endpoint, resolve_models_root, ModelManager, DEFAULT_OLLAMA_HOST,
+    DEFAULT_OLLAMA_PORT, DEFAULT_OLLAMA_URL,
 };
 use crate::repo::Repository;
 use crate::secrets::SecretService;
@@ -154,14 +155,20 @@ impl AppState {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
 
-        let mut bridge_pairs = build_bridge_env_vars(
+        let catalog = self.model_manager.effective_catalog_for_env(&settings);
+        let mut bridge_pairs = build_bridge_env_vars_with_models(
             &self.data_dir,
             &settings,
             DEFAULT_OLLAMA_URL,
             cb_info.as_ref(),
+            &catalog,
         );
-        let mut engine_pairs =
-            build_sidecar_env_vars(&self.data_dir, &settings, cb_info.as_ref());
+        let mut engine_pairs = build_sidecar_env_vars_with_models(
+            &self.data_dir,
+            &settings,
+            cb_info.as_ref(),
+            &catalog,
+        );
 
         // Inject OpenAI-compatible cloud fallback env vars ONLY when explicitly enabled
         // and baseUrl + model + OS Keychain key are all present. Never logged or stored in SQLite.

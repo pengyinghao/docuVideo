@@ -60,6 +60,9 @@ interface ExportSettingsCardProps {
   bgmVolume: number
   bgmFadeSec: number
   bgmApproved: boolean
+  loudnessNorm: boolean
+  bgmDucking: boolean
+  encoder: 'libx264' | 'h264_videotoolbox'
   isTauri?: boolean
   onPickCover?: () => Promise<string | null>
   onPickBgm?: () => Promise<string | null>
@@ -75,6 +78,9 @@ interface ExportSettingsCardProps {
   onChangeBgmVolume: (val: number) => void
   onChangeBgmFadeSec: (val: number) => void
   onChangeBgmApproved: (val: boolean) => void
+  onChangeLoudnessNorm: (val: boolean) => void
+  onChangeBgmDucking: (val: boolean) => void
+  onChangeEncoder: (val: 'libx264' | 'h264_videotoolbox') => void
   onAddTag: (tag: string) => void
   onRemoveTag: (tag: string) => void
   onSaveMeta?: () => void
@@ -95,6 +101,9 @@ export function ExportSettingsCard({
   bgmVolume,
   bgmFadeSec,
   bgmApproved,
+  loudnessNorm,
+  bgmDucking,
+  encoder,
   isTauri = false,
   onPickCover,
   onPickBgm,
@@ -110,6 +119,9 @@ export function ExportSettingsCard({
   onChangeBgmVolume,
   onChangeBgmFadeSec,
   onChangeBgmApproved,
+  onChangeLoudnessNorm,
+  onChangeBgmDucking,
+  onChangeEncoder,
   onAddTag,
   onRemoveTag,
   onSaveMeta,
@@ -545,6 +557,83 @@ export function ExportSettingsCard({
                 )}
               </div>
             )}
+          </div>
+
+          {/* Loudness normalization */}
+          <div className="flex items-start justify-between gap-2 border-t border-[#ebf3ef] pt-2.5">
+            <div className="space-y-0.5">
+              <label
+                htmlFor="export-loudness-switch"
+                className="text-xs font-medium text-[#46616e]"
+              >
+                响度规范化（默认开）
+              </label>
+              <p className="text-[10px] text-[#7a929e]">
+                按 −14 LUFS 统一成片音量，适配主流短视频/中视频平台播放。
+              </p>
+            </div>
+            <Switch
+              id="export-loudness-switch"
+              checked={loudnessNorm}
+              onCheckedChange={(checked) => onChangeLoudnessNorm(Boolean(checked))}
+              aria-label="开启响度规范化（-14 LUFS）"
+            />
+          </div>
+
+          {/* BGM auto ducking */}
+          <div className="flex items-start justify-between gap-2 border-t border-[#ebf3ef] pt-2.5">
+            <div className="space-y-0.5">
+              <label
+                htmlFor="export-ducking-switch"
+                className="text-xs font-medium text-[#46616e]"
+              >
+                BGM 自动闪避（默认开）
+              </label>
+              <p className="text-[10px] text-[#7a929e]">
+                {bgmPath.trim()
+                  ? '口播发声时自动压低背景音乐音量，停顿后恢复。'
+                  : '仅在启用背景音乐（BGM）时生效，当前无 BGM。'}
+              </p>
+            </div>
+            <Switch
+              id="export-ducking-switch"
+              checked={bgmDucking}
+              onCheckedChange={(checked) => onChangeBgmDucking(Boolean(checked))}
+              aria-label="开启 BGM 自动闪避"
+            />
+          </div>
+
+          {/* Video encoder selection */}
+          <div className="space-y-1.5 border-t border-[#ebf3ef] pt-2.5">
+            <div className="flex items-center justify-between gap-3">
+              <label
+                htmlFor="export-encoder-select"
+                className="shrink-0 text-xs font-medium text-[#46616e]"
+              >
+                视频编码器
+              </label>
+              <Select
+                value={encoder}
+                onValueChange={(v) =>
+                  onChangeEncoder(v === 'h264_videotoolbox' ? 'h264_videotoolbox' : 'libx264')
+                }
+              >
+                <SelectTrigger id="export-encoder-select" className="h-8 w-52 text-xs">
+                  <SelectValue>
+                    {encoder === 'h264_videotoolbox'
+                      ? 'h264_videotoolbox（硬件加速）'
+                      : 'libx264（兼容推荐）'}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="libx264">libx264（兼容推荐）</SelectItem>
+                  <SelectItem value="h264_videotoolbox">h264_videotoolbox（硬件加速）</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <p className="text-[10px] text-[#7a929e]">
+              选择 Apple 硬件加速（h264_videotoolbox）若不可用或编码失败，sidecar 将自动回退至 libx264 并记录于 meta.json。
+            </p>
           </div>
         </div>
       </div>

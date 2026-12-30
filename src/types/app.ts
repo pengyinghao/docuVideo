@@ -234,6 +234,7 @@ export interface LocalModelItem {
   stage?: string
   errorMessage?: string
   taskId?: string | null
+  active?: boolean
 }
 
 export interface AppSettings {
@@ -266,6 +267,12 @@ export interface AppSettings {
   bgmVolume?: number
   bgmFadeSec?: number
   bgmApproved?: boolean
+  exportLoudnessNorm?: boolean
+  exportBgmDucking?: boolean
+  exportEncoder?: 'libx264' | 'h264_videotoolbox'
+  activeVlmModelId?: string | null
+  activeLlmModelId?: string | null
+  activeAsrModelId?: string | null
   cacheGb: number
   cachePercent: number
   modelCacheGb: number

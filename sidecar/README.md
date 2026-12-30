@@ -79,7 +79,7 @@ FFmpeg 测试需要 `libx264`、AAC 与 libass（烧录字幕）。测试生成�
 | `models.download`、`models.verify`、`models.delete` | `{modelId}`，返回模型状态或带错误码的终态。下载阶段为 `download`、`verify`、`import` |
 | `media.probe` | `path`，返回 `duration,width,height,fps,frameRate,hasAudio,hasVideo,codec,audioCodec,videoStreamIndex,timeBase,nominalFrameRate,frameCount,videoDuration` |
 | `media.thumbnails` | `path,times,outputDir`，可选 `width,imageFormat`，新目录内生成帧，返回与输入顺序一致的 `[{time,path}]`（1–1000 个时间点） |
-| `media.peaks` | `path,buckets`，返回 `peaks`，无音轨为空数组 |
+| `media.peaks` | `{path,buckets}`，终态返回 `{peaks:[...]}`，无音轨返回 `{peaks:[]}` |
 | `edl.preview` | `sourceDuration,segments` 或 Rust `originalDurationSec,clips`，可选 `fullFidelity,sourceTimes,outputTimes`，返回摘要、连续 `clips` 和双向 seek 查询结果 |
 | `ingest.parse` | `url`，返回白名单中的候选元数据 |
 | `ingest.search` | `query`，可选 `limit,projectId`，返回 `{candidates:[...]}` |
@@ -92,6 +92,8 @@ FFmpeg 测试需要 `libx264`、AAC 与 libass（烧录字幕）。测试生成�
 | `pipeline.naturalness` | `path`，可选 `text`，返回静音比例、响度范围、削波、估计字速与试听提示 |
 | `pipeline.subtitle` | `text,confirmed` 与 `audioPath` 或 `audioDuration`，可选 `outputStart,clipDuration` 或 `edl,sourceStart`，可选 `checkAsr,alignment`。返回 `cues,srt,asrCues,syncReview` |
 | `export` | `sourcePath,edl,outputDir,project,collection,episode,revision,editPlanVersion,source,rights,quality,planConfirmed,budgetApproved,cues`，可选 `exportId,render`，返回包路径、文件清单和元数据 |
+
+`media.peaks` 可作为 WKWebView 波形兜底。提交鉴权的 `POST /tasks` 后，从完成事件的 `result.peaks` 读取结果。`path` 是允许根目录下的绝对本地路径，受理和 worker 执行时均解析路径，越出允许根的路径及符号链接返回 `PATH_FORBIDDEN`。`buckets` 接受 1–100000 的整数。对第一条音轨按单声道 8 kHz PCM 顺序分桶，每桶返回绝对振幅峰值除以 32768，范围 0–1，保留最多五位小数。音轨存在时返回请求的桶数，无样本的桶为 0。返回字段只有 `peaks`，媒体时长可取 `media.probe` 的 `duration`，桶覆盖解码后的音轨。sidecar 每次请求重新探测和解码，无波形缓存。Apple M4、FFmpeg 9.1 下对 5 分钟合成 WAV 请求 200 桶，连续五次耗时 237–265 ms，中位数 243 ms，包含探测、解码和分桶。基准数据见 `.tmp/optimize2/peaks-benchmark.json`。
 
 EDL 段为 `{id,srcIn,srcOut,order,status}`。按 `order` 排列 `keep/pending`，`removed/deleted/delete` 表示确认删减。Rust `EdlDocument` 使用 `originalDurationSec` 和 `clips[].{segmentId,order,srcInSec,srcOutSec}`。支持 `srcIn/srcOut` 简写。全部 clips 均省略 `order` 时按数组顺序，全部提供时按唯一非负整数排序，允许跳号。示例 `clips:[{srcIn:4,srcOut:8,order:1},{srcIn:0,srcOut:4,order:2}]` 的成片先播放 4–8 秒，然后播放 0–4 秒。源区间单独校验无重叠、无越界且 `srcIn < srcOut`。预览的 `timelineIn/timelineOut`（兼容别名 `outputIn/outputOut`）、成片时长和双向映射均由时间线重算。时间为秒，按微秒取整并用半开区间，落在删除段或最终边界时返回 `null`。未覆盖源区间计入删减。 `fullFidelity:true` 恢复整段源时间线。
 
@@ -180,7 +182,17 @@ HTTP 路由错误和任务事件错误使用 `{"code":"MODEL_MISSING","message":
   ollama/                Ollama 模型清单和 blob
 ```
 
-`docuvideo_sidecar/models_manifest.json` 定义四个必需模型和可选 Kokoro 中文预置。条目字段为 `id,role,name,description,required,source,license,version,files,totalBytes`，Ollama 条目另有 `ollamaModel`。下载文件字段为 `path,url,sizeBytes,sha256`，路径相对于模型根目录。归档资源可带 `outputs`，为每个允许解包的成员记录 `member,path,sizeBytes,sha256`。`scripts/model-sha256.txt` 是用 `.venv/bin/python -m docuvideo_sidecar.models checksums` 生成的校验索引。Huayan 的许可待核实。
+`docuvideo_sidecar/models_manifest.json` 定义四个必需模型、可选 Kokoro 中文预置及三款按需安装的较大模型。条目字段为 `id,role,name,description,required,source,license,version,files,totalBytes`，Ollama 条目另有 `ollamaModel`。下载文件字段为 `path,url,sizeBytes,sha256`，路径相对于模型根目录。归档资源可带 `outputs`，为每个允许解包的成员记录 `member,path,sizeBytes,sha256`。`scripts/model-sha256.txt` 是用 `.venv/bin/python -m docuvideo_sidecar.models checksums` 生成的校验索引。Huayan 的许可待核实。
+
+| 可选模型 ID | 文件及下载大小 | 固定版本及上游声明 |
+|---|---|---|
+| `qwen3-vl-4b` | Q4_K_M + F16 mmproj，共 3,333,462,976 字节 | Apache-2.0，[Unsloth 固定版本](https://huggingface.co/unsloth/Qwen3-VL-4B-Instruct-GGUF/tree/00c00da0690c4b14b5539b02c4ea5d7c9102b35e) |
+| `qwen3-4b` | Q4_K_M，共 2,497,280,256 字节 | Apache-2.0，[Qwen 固定版本](https://huggingface.co/Qwen/Qwen3-4B-GGUF/tree/bc640142c66e1fdd12af0bd68f40445458f3869b) |
+| `faster-whisper-large-v3-turbo` | CTranslate2 权重、配置、tokenizer、`vocabulary.json` 与预处理配置，共 1,621,665,983 字节 | MIT，[Mobius Labs 固定版本模型卡](https://huggingface.co/mobiuslabsgmbh/faster-whisper-large-v3-turbo/blob/0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf/README.md) |
+
+用户按需用 `models.download` 或 `scripts/download_models.sh download MODEL_ID` 安装。默认仍用 Qwen3-VL 2B、Qwen3 1.7B 及 Faster Whisper Small。选择 4B 后设置 `DOCUVIDEO_VLM_MODEL=docuvideo-qwen3-vl:4b` 或 `DOCUVIDEO_LLM_MODEL=docuvideo-qwen3:4b`。桥按实际标签和模型能力提供健康状态，推理优先尝试选定标签，默认分别回退 2B、1.7B。选择 Turbo 后设置 `DOCUVIDEO_WHISPER_PATH=<modelsRoot>/asr/faster-whisper-large-v3-turbo`。托管 ASR 在文件齐全且辅助运行时可用时报告可用。
+
+固定 revision 的模型卡和 Hugging Face tree 元数据已核对。大文件 SHA-256 来自 LFS 元数据，普通 Git 文件从固定版本读取并计算。逐文件的 SHA-256、字节数及来源见 `.tmp/optimize2/verified-models.json` 和仓库校验索引。上游许可声明已核实，发布时仍需落实适用的许可与通知随包分发。三款大模型的完整下载、真实推理、显存或内存峰值和速度待目标机器验收。VLM 需实测目标 Ollama 版本能导入分离的 GGUF 与 mmproj，并成功完成首个图像请求。
 
 `GET /models` 需要 `X-Internal-Token`，返回 `{modelsRoot,diskFreeBytes,totalInstalledBytes,totalDiskBytes,models}`。模型含清单字段、`installed,status,installedBytes,missingFiles,invalidFiles,ollamaImported,sha256Verified`。返回的 `files[]` 含 `path,sizeBytes,sha256,downloaded`，也列出解包产物。快速扫描按文件存在和大小判定 `missing/partial/installed/invalid/downloading`。VLM/LLM 所需文件及 Ollama 模型清单和 blob 齐全才标为 `installed`。GGUF 已下载但等待 Ollama 导入时为 `partial`，重试相同任务会复用已校验文件。`installedBytes` 和 `totalInstalledBytes` 统计已发布的清单文件及解包产物的逻辑大小，`totalDiskBytes` 统计根目录中的所有普通文件，包括 Ollama blob 和未完成的 `.part`，同一 inode 只统计一次。只有 `?verify=1` 或显式校验任务会全量读文件计算 SHA-256。`/health.models` 的 `installed` 指托管模型安装状态，`available` 指当前配置和运行时可用性。显式配置的兼容权重可用时，托管模型仍可显示缺失。
 

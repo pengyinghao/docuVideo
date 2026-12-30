@@ -9,9 +9,9 @@ import re
 from pathlib import Path
 from typing import Protocol
 
+from .. import models
 from ..contracts import US, local_file, seconds_to_us
 from ..errors import SidecarError, require
-from ..models import models_root
 from ..media.edl import from_request, map_interval, source_to_output
 from ..runner import CommandFailed, ProcessRunner, check_cancel
 from .cache import ByteCache, file_revision
@@ -26,7 +26,10 @@ class SubtitleProvider(Protocol):
     def transcribe(self, path: Path, cancel_event=None) -> list[dict]: ...
 
 
-ASR_FILES = ("model.bin", "config.json", "tokenizer.json", "vocabulary.txt")
+ASR_CORE_FILES = ("model.bin", "config.json", "tokenizer.json")
+ASR_FILES = (*ASR_CORE_FILES, "vocabulary.txt")
+ASR_VOCABULARIES = ("vocabulary.txt", "vocabulary.json")
+ASR_PREPROCESSOR = "preprocessor_config.json"
 
 
 def whisper_model_path(path, model):
@@ -47,23 +50,47 @@ def whisper_model_path(path, model):
 
 
 def whisper_files_present(model):
-    return bool(model and all((model / name).is_file() for name in ASR_FILES))
+    return bool(model and all((model / name).is_file() for name in ASR_CORE_FILES)
+                and any((model / name).is_file() for name in ASR_VOCABULARIES))
+
+
+def whisper_revisions(model):
+    optional = (*ASR_VOCABULARIES, ASR_PREPROCESSOR)
+    return tuple(file_revision(model / name) for name in (
+        *ASR_CORE_FILES, *(name for name in optional if (model / name).is_file()),
+    ))
 
 
 class FasterWhisperProvider:
-    def __init__(self, model_path, model="", python="", *, reset_context=False, cache=None):
+    def __init__(self, model_path, model="", python="", *, reset_context=False, cache=None,
+                 models_dir=None):
         self.path = model_path
         self.model = model
         self.python = python or sys.executable
         self.reset_context = reset_context
         self.cache = cache if cache is not None else ByteCache(8 * 1024 * 1024)
+        self.models_dir = models.models_root(models_dir)
 
     @property
     def model_path(self):
         return whisper_model_path(self.path, self.model)
 
+    def managed_model(self, path):
+        if path is None:
+            return None
+        return next((entry for entry in models.manifest() if entry["role"] == "asr"
+                     and path.absolute() == (self.models_dir / entry["files"][0]["path"]).parent),
+                    None)
+
+    def files_present(self, path):
+        if not whisper_files_present(path):
+            return False
+        entry = self.managed_model(path)
+        return entry is None or all((self.models_dir / asset["path"]).is_file()
+                                    for asset in models.all_files(entry))
+
     def ready(self):
-        if not whisper_files_present(self.model_path):
+        if not self.files_present(self.model_path):
             return False
         if self.python == sys.executable:
             return not getattr(sys, "frozen", False) and find_spec("faster_whisper") is not None
@@ -81,12 +108,12 @@ class FasterWhisperProvider:
     def transcribe(self, path, cancel_event=None):
         check_cancel(cancel_event)
         model, audio = self.model_path, local_file(path)
-        require(whisper_files_present(model), "Download the faster-whisper model and install the local ASR runtime",
+        require(self.files_present(model), "Download the faster-whisper model and install the local ASR runtime",
                 "MODEL_MISSING")
         interpreter = shutil.which(self.python)
         require(interpreter, "ASR runtime unavailable", "MODEL_MISSING")
         try:
-            revisions = tuple(file_revision(model / name) for name in ASR_FILES)
+            revisions = whisper_revisions(model)
             audio_revision = file_revision(audio)
             key = (fingerprint(audio, cancel_event), revisions, file_revision(Path(interpreter)),
                    self.reset_context)
@@ -102,11 +129,9 @@ class FasterWhisperProvider:
             data = ProcessRunner()(command, timeout=180, cancel_event=cancel_event,
                                    missing_code="MODEL_MISSING",
                                    env=os.environ | {"HF_HUB_OFFLINE": "1", "HF_HOME": str(
-                                       models_root() / "asr/.hf")})
+                                       self.models_dir / "asr/.hf")})
             result = json.loads(data)
-            if file_revision(audio) == audio_revision and revisions == tuple(
-                file_revision(model / name) for name in ASR_FILES
-            ):
+            if file_revision(audio) == audio_revision and revisions == whisper_revisions(model):
                 self.cache.put(key, data, cancel_event)
             return result
         except CommandFailed as exc:

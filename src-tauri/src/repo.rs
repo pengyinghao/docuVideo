@@ -2539,6 +2539,7 @@ impl Repository {
                 validate_settings_path(fp, "ffmpegBinaryPath", true)?;
             }
         }
+        crate::models::validate_export_encoder(&settings.export_encoder)?;
 
         let json = serde_json::to_string(&settings)?;
         let now = now_iso8601();

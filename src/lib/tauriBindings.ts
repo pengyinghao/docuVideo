@@ -459,6 +459,12 @@ export interface RustAppSettings {
   bgmVolume?: number
   bgmFadeSec?: number
   bgmApproved?: boolean
+  exportLoudnessNorm?: boolean
+  exportBgmDucking?: boolean
+  exportEncoder?: 'libx264' | 'h264_videotoolbox'
+  activeVlmModelId?: string | null
+  activeLlmModelId?: string | null
+  activeAsrModelId?: string | null
   showCodexQuota?: boolean
   showGeminiQuota?: boolean
 }
@@ -719,6 +725,18 @@ export interface ExportOptionsInput {
   sourceVolume?: number
   narrationVolume?: number
   fadeSec?: number
+  loudnessNorm?: boolean
+  bgmDucking?: boolean
+  encoder?: 'libx264' | 'h264_videotoolbox'
+}
+
+export interface MediaPeaksResult {
+  materialId: string
+  path: string
+  buckets: number
+  peaks: number[]
+  durationSec: number
+  cached: boolean
 }
 
 export interface YoutubeCandidate {
@@ -917,6 +935,7 @@ export interface ModelItem {
   progress?: number | null
   stage?: string | null
   taskId?: string | null
+  active?: boolean
 }
 
 export interface ModelsListResponse {
@@ -948,6 +967,18 @@ export interface ModelStatusSummary {
   allRequiredReady: boolean
   totalInstalledBytes: number
   diskFreeBytes: number
+  message: string
+  activeVlmModelId?: string
+  activeLlmModelId?: string
+  activeAsrModelId?: string
+  fallbackNotices?: string[]
+}
+
+export interface SetActiveModelResult {
+  role: 'vlm' | 'llm' | 'asr' | string
+  modelId: string
+  settings: RustAppSettings
+  sidecarRestarted: boolean
   message: string
 }
 
@@ -1127,6 +1158,10 @@ export interface TauriCommands {
   get_latest_style_profile: { args: { projectId: string }; result: StyleProfile | null }
   list_workbench_segments: { args: { materialId: string }; result: WorkbenchSummary }
   ensure_segment_thumbnails: { args: { materialId: string }; result: WorkbenchSummary }
+  get_media_peaks: {
+    args: { materialId: string; buckets?: number; audioPath?: string }
+    result: MediaPeaksResult
+  }
   set_segment_status: {
     args: { segmentId: string; status: SegmentStatus }
     result: WorkbenchSummary
@@ -1263,6 +1298,7 @@ export interface TauriCommands {
   cancel_model_download: { args: { modelId: string }; result: ModelActionResult }
   delete_model: { args: { modelId: string }; result: ModelActionResult }
   verify_model: { args: { modelId: string }; result: ModelActionResult }
+  set_active_model: { args: { role: string; modelId: string }; result: SetActiveModelResult }
   open_models_dir: { args: Record<string, never>; result: string }
   get_storage_summary: { args: Record<string, never>; result: StorageSummary }
   clear_temp_cache: { args: Record<string, never>; result: ClearTempCacheResult }

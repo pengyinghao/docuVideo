@@ -69,7 +69,8 @@ class Config:
         from .pipeline.subtitle import FasterWhisperProvider
         from .pipeline.voice import KokoroProvider, PiperProvider
 
-        asr = FasterWhisperProvider(self.whisper_path, self.asr_model, self.asr_python)
+        asr = FasterWhisperProvider(self.whisper_path, self.asr_model, self.asr_python,
+                                    models_dir=self.models_dir)
         bridge = {}
         if self.inference_url:
             try:
@@ -112,8 +113,7 @@ class Config:
                          and entry.get("ollamaModel") == tag), None)
 
         asr_path = asr.model_path
-        asr_entry = next((entry for entry in manifest() if entry["role"] == "asr"
-                          and asr_path == (self.models_dir / entry["files"][0]["path"]).parent), None)
+        asr_entry = asr.managed_model(asr_path)
         vlm = available(self.vlm_model, "segment") if self.vlm_model else None
         llm = available(self.llm_model, "script") if self.llm_model else None
         piper_ready = PiperProvider(self).ready()

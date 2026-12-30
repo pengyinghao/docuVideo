@@ -32,6 +32,7 @@ import {
   type ExternalAgentPatch,
   type Material,
   type MaterialStatus,
+  type MediaPeaksResult,
   type ModelActionResult,
   type ModelProgressEvent,
   type ModelsDirInfo,
@@ -52,6 +53,7 @@ import {
   type SecretInfo,
   type SegmentSnapshotInput,
   type SegmentStatus,
+  type SetActiveModelResult,
   type SidecarHealth,
   type SidecarLogEvent,
   type SidecarStatusInfo,
@@ -202,6 +204,16 @@ export const tauriApi = {
     tauriInvoke('list_workbench_segments', { materialId }),
   ensureSegmentThumbnails: (materialId: string): Promise<WorkbenchSummary> =>
     tauriInvoke('ensure_segment_thumbnails', { materialId }),
+  getMediaPeaks: (params: {
+    materialId: string
+    buckets?: number
+    audioPath?: string
+  }): Promise<MediaPeaksResult> =>
+    tauriInvoke('get_media_peaks', {
+      materialId: params.materialId,
+      ...(params.buckets !== undefined ? { buckets: params.buckets } : {}),
+      ...(params.audioPath ? { audioPath: params.audioPath } : {}),
+    }),
   setSegmentStatus: (segmentId: string, status: SegmentStatus): Promise<WorkbenchSummary> =>
     tauriInvoke('set_segment_status', { segmentId, status }),
   deleteSegment: (segmentId: string): Promise<WorkbenchSummary> =>
@@ -373,6 +385,8 @@ export const tauriApi = {
     tauriInvoke('delete_model', { modelId }),
   verifyModel: (modelId: string): Promise<ModelActionResult> =>
     tauriInvoke('verify_model', { modelId }),
+  setActiveModel: (role: 'vlm' | 'llm' | 'asr', modelId: string): Promise<SetActiveModelResult> =>
+    tauriInvoke('set_active_model', { role, modelId }),
   openModelsDir: (): Promise<string> => tauriInvoke('open_models_dir'),
   getStorageSummary: (): Promise<StorageSummary> => tauriInvoke('get_storage_summary'),
   clearTempCache: (): Promise<ClearTempCacheResult> => tauriInvoke('clear_temp_cache'),

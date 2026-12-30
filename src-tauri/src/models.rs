@@ -1009,6 +1009,29 @@ fn default_bgm_volume() -> f64 {
     0.15
 }
 
+/// Allowed FFmpeg video encoders for export (whitelist).
+pub const ALLOWED_EXPORT_ENCODERS: [&str; 2] = ["libx264", "h264_videotoolbox"];
+
+pub fn default_export_encoder() -> String {
+    "libx264".to_string()
+}
+
+pub fn validate_export_encoder(encoder: &str) -> crate::error::AppResult<&str> {
+    let trimmed = encoder.trim();
+    if ALLOWED_EXPORT_ENCODERS.contains(&trimmed) {
+        Ok(trimmed)
+    } else {
+        Err(crate::error::AppError::new(
+            crate::error::ErrorCode::BadRequest,
+            format!(
+                "不支持的编码器 '{}'，仅支持：{}",
+                trimmed,
+                ALLOWED_EXPORT_ENCODERS.join(" / ")
+            ),
+        ))
+    }
+}
+
 /// Advanced export options passed to `start_export_task` (ED-03).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -1024,6 +1047,9 @@ pub struct ExportOptionsInput {
     pub source_volume: Option<f64>,
     pub narration_volume: Option<f64>,
     pub fade_sec: Option<f64>,
+    pub loudness_norm: Option<bool>,
+    pub bgm_ducking: Option<bool>,
+    pub encoder: Option<String>,
 }
 
 /// Normalized YouTube candidate returned by `search_youtube_candidates` / `parse_youtube_url` (IN-03).
@@ -1172,6 +1198,18 @@ pub struct AppSettings {
     #[serde(default)]
     pub bgm_approved: bool,
     #[serde(default = "default_true")]
+    pub export_loudness_norm: bool,
+    #[serde(default = "default_true")]
+    pub export_bgm_ducking: bool,
+    #[serde(default = "default_export_encoder")]
+    pub export_encoder: String,
+    #[serde(default)]
+    pub active_vlm_model_id: Option<String>,
+    #[serde(default)]
+    pub active_llm_model_id: Option<String>,
+    #[serde(default)]
+    pub active_asr_model_id: Option<String>,
+    #[serde(default = "default_true")]
     pub show_codex_quota: bool,
     #[serde(default = "default_true")]
     pub show_gemini_quota: bool,
@@ -1255,6 +1293,12 @@ impl Default for AppSettings {
             bgm_volume: 0.15,
             bgm_fade_sec: 0.0,
             bgm_approved: false,
+            export_loudness_norm: true,
+            export_bgm_ducking: true,
+            export_encoder: default_export_encoder(),
+            active_vlm_model_id: None,
+            active_llm_model_id: None,
+            active_asr_model_id: None,
             show_codex_quota: true,
             show_gemini_quota: true,
         }
@@ -1405,4 +1449,19 @@ pub struct ExportQualityReport {
     pub subtitle_anchored_count: Option<i64>,
     pub subtitle_fallback_count: Option<i64>,
     pub notes: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// WKWebView Audio Waveform Fallback (`media.peaks`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaPeaksResult {
+    pub material_id: String,
+    pub path: String,
+    pub buckets: usize,
+    pub peaks: Vec<f64>,
+    pub duration_sec: f64,
+    pub cached: bool,
 }

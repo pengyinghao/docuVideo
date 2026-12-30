@@ -54,6 +54,7 @@ interface LocalModelCardProps {
   onCancelModelDownload?: (modelId: string) => void
   onVerifyModel?: (modelId: string) => void
   onDeleteModel?: (modelId: string) => void
+  onSelectActiveModel?: (role: 'vlm' | 'llm' | 'asr', modelId: string) => void
   onOpenModelsDir?: () => void
   onChangeModelsDir?: (path: string) => Promise<boolean>
   onStartSidecar?: () => void
@@ -100,6 +101,7 @@ export function LocalModelCard({
   onCancelModelDownload,
   onVerifyModel,
   onDeleteModel,
+  onSelectActiveModel,
   onOpenModelsDir,
   onChangeModelsDir,
   onStartSidecar,
@@ -142,6 +144,22 @@ export function LocalModelCard({
     () => (roleFilter === 'ALL' ? models : models.filter((m) => m.role === roleFilter)),
     [models, roleFilter]
   )
+  const filteredRequired = React.useMemo(
+    () => filteredModels.filter((m) => m.required !== false),
+    [filteredModels]
+  )
+  const filteredOptional = React.useMemo(
+    () => filteredModels.filter((m) => m.required === false),
+    [filteredModels]
+  )
+
+  const fallbackNotices = modelStatus?.fallbackNotices ?? []
+  const getActiveIdForRole = (role: LocalModelItem['role']): string | null => {
+    if (role === 'VLM') return modelStatus?.activeVlmModelId || settings.activeVlmModelId || 'qwen3-vl-2b'
+    if (role === 'LLM') return modelStatus?.activeLlmModelId || settings.activeLlmModelId || 'qwen3-1.7b'
+    if (role === 'ASR') return modelStatus?.activeAsrModelId || settings.activeAsrModelId || 'faster-whisper-small'
+    return null
+  }
 
   const activeDownloadCount = models.filter(
     (m) => m.status === 'downloading' || m.status === 'verifying' || m.status === 'deleting'
@@ -417,6 +435,21 @@ export function LocalModelCard({
         </div>
       )}
 
+      {/* Fallback notice when an optional selected model is not installed */}
+      {fallbackNotices.length > 0 && (
+        <div
+          role="status"
+          className="flex items-start gap-2 rounded-xl border border-[#c9e0f5] bg-[#f2f8fe] px-3.5 py-2.5 text-xs text-[#23527c]"
+        >
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#2d7ff9]" />
+          <div className="space-y-0.5">
+            {fallbackNotices.map((notice) => (
+              <div key={notice}>{notice}</div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Role filter pills */}
       <div className="flex flex-wrap items-center gap-1.5">
         {ROLE_FILTERS.map((f) => {
@@ -443,9 +476,9 @@ export function LocalModelCard({
         })}
       </div>
 
-      {/* Model list grid */}
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-        {filteredModels.map((model) => {
+      {/* Model list grouped: Required vs Optional */}
+      {(() => {
+        const renderModelCard = (model: LocalModelItem) => {
           const liveEvt = modelProgressMap[model.id]
           const status = liveEvt?.status ?? model.status
           const progress = Math.max(
@@ -463,6 +496,17 @@ export function LocalModelCard({
           const isPartial = status === 'partial'
           const isInvalid = status === 'invalid' || status === 'failed'
           const isConfirmingDelete = confirmDeleteId === model.id
+          const selectableRole =
+            model.role === 'VLM'
+              ? 'vlm'
+              : model.role === 'LLM'
+                ? 'llm'
+                : model.role === 'ASR'
+                  ? 'asr'
+                  : null
+          const isActiveModel = Boolean(
+            selectableRole && (model.active || getActiveIdForRole(model.role) === model.id)
+          )
 
           const displayTotal =
             model.totalBytes && model.totalBytes > 0
@@ -479,13 +523,15 @@ export function LocalModelCard({
             <div
               key={model.id}
               className={`flex flex-col justify-between gap-2.5 rounded-2xl border p-3.5 transition-colors ${
-                isInstalled
-                  ? 'border-[#d6ebe2] bg-[#fafefd]'
-                  : isInvalid
-                    ? 'border-[#f1c4c4] bg-[#fffafa]'
-                    : isDownloading
-                      ? 'border-[#9ad8cc] bg-[#f2fbf8]'
-                      : 'border-[#e7ecea] bg-white'
+                isActiveModel && isInstalled
+                  ? 'border-[#0e9f8a] bg-[#f4fcf9] ring-1 ring-[#0e9f8a]/25'
+                  : isInstalled
+                    ? 'border-[#d6ebe2] bg-[#fafefd]'
+                    : isInvalid
+                      ? 'border-[#f1c4c4] bg-[#fffafa]'
+                      : isDownloading
+                        ? 'border-[#9ad8cc] bg-[#f2fbf8]'
+                        : 'border-[#e7ecea] bg-white'
               }`}
             >
               <div className="flex items-start justify-between gap-3">
@@ -495,9 +541,18 @@ export function LocalModelCard({
                       {model.role}
                     </Badge>
                     <span className="text-sm font-bold text-[#173342]">{model.name}</span>
-                    {model.required !== false && (
+                    {model.required !== false ? (
                       <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
                         必需
+                      </Badge>
+                    ) : (
+                      <Badge variant="neutral" className="px-1.5 py-0 text-[10px]">
+                        可选
+                      </Badge>
+                    )}
+                    {isActiveModel && (
+                      <Badge variant="default" className="px-1.5 py-0 text-[10px]">
+                        当前默认
                       </Badge>
                     )}
                     <Badge variant="neutral" className="px-1.5 py-0 text-[10px]">
@@ -598,6 +653,18 @@ export function LocalModelCard({
                   </Button>
                 ) : isInstalled ? (
                   <>
+                    {selectableRole && !isActiveModel && onSelectActiveModel && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        className="h-7 px-2.5 text-[11px]"
+                        disabled={isBusy}
+                        onClick={() => onSelectActiveModel(selectableRole, model.id)}
+                      >
+                        <Check className="h-3 w-3" />
+                        设为默认
+                      </Button>
+                    )}
                     <Button
                       size="sm"
                       variant="outline"
@@ -608,7 +675,18 @@ export function LocalModelCard({
                       <ShieldCheck className="h-3 w-3" />
                       校验
                     </Button>
-                    {isConfirmingDelete ? (
+                    {isActiveModel ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-7 px-2.5 text-[11px] text-[#9aaeb7]"
+                        disabled
+                        title="当前正被设为默认在用模型，请先切换到其他已安装模型后再删除"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        使用中
+                      </Button>
+                    ) : isConfirmingDelete ? (
                       <div className="inline-flex items-center gap-1">
                         <Button
                           size="sm"
@@ -672,8 +750,42 @@ export function LocalModelCard({
               </div>
             </div>
           )
-        })}
-      </div>
+        }
+
+        return (
+          <div className="space-y-4">
+            {filteredRequired.length > 0 && (
+              <div className="space-y-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#173342]">
+                  <span>必需模型</span>
+                  <span className="text-[11px] font-normal text-[#617981]">
+                    缺失会阻塞对应 AI 功能
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  {filteredRequired.map(renderModelCard)}
+                </div>
+              </div>
+            )}
+            {filteredOptional.length > 0 && (
+              <div className="space-y-2 border-t border-[#ebf3ef] pt-3">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#173342]">
+                  <span>可选增强模型</span>
+                  <Badge variant="neutral" className="px-1.5 py-0 text-[10px]">
+                    非必需
+                  </Badge>
+                  <span className="text-[11px] font-normal text-[#617981]">
+                    缺失不阻塞使用；已安装后可点击「设为默认」切换并自动重启推理服务
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  {filteredOptional.map(renderModelCard)}
+                </div>
+              </div>
+            )}
+          </div>
+        )
+      })()}
 
       {/* Sidecar supervision controls (Tauri mode) */}
       {isTauri && (

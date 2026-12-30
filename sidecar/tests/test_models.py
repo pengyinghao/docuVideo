@@ -180,16 +180,21 @@ def test_archive_only_publishes_listed_members(tmp_path):
 
 
 @pytest.mark.parametrize("manifest_v2", [False, True])
-def test_ollama_import_commands_and_storage_probe(tmp_path, monkeypatch, manifest_v2):
+@pytest.mark.parametrize("model_id", ["qwen3-vl-4b", "qwen3-4b"])
+def test_ollama_import_commands_and_storage_probe(tmp_path, monkeypatch, manifest_v2, model_id):
     root = tmp_path
     ollama = root / "ollama"
-    data = b"sample GGUF"
-    model = {"ollamaModel": "local-model:2b", "files": [
-        asset("vlm/base.gguf", data), asset("vlm/mmproj-F16.gguf", data + b" projection"),
-    ]}
-    (root / "vlm").mkdir()
-    (root / "vlm/base.gguf").write_bytes(data)
-    (root / "vlm/mmproj-F16.gguf").write_bytes(data + b" projection")
+    model = models.get_model(model_id).copy()
+    files = []
+    for item in model["files"]:
+        relative = item["path"]
+        data = relative.encode()
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        files.append(asset(relative, data))
+    model.update(files=files, totalBytes=sum(f["sizeBytes"] for f in files))
+    monkeypatch.setattr(models, "manifest", lambda: [model])
     requests = []
     allow_probe = False
 
@@ -210,7 +215,7 @@ def test_ollama_import_commands_and_storage_probe(tmp_path, monkeypatch, manifes
                 self.end_headers()
                 return
             create = json.loads(payload)
-            assert create == {"model": "local-model:2b", "stream": False, "files": {
+            assert create == {"model": model["ollamaModel"], "stream": False, "files": {
                 Path(f["path"]).name: "sha256:" + f["sha256"] for f in model["files"]}}
             markers = models.ollama_manifest_paths(root, model["ollamaModel"])
             marker = markers[0] if manifest_v2 else markers[1]
@@ -244,13 +249,16 @@ def test_ollama_import_commands_and_storage_probe(tmp_path, monkeypatch, manifes
             models.import_ollama(root, model, lambda *_: None, None)
         assert not requests and not list((ollama / "blobs").iterdir())
         allow_probe = True
-        models.import_ollama(root, model, lambda *_: None, None)
-        assert requests[-1] == "/api/create" and len(requests) == 3
-        assert models.ollama_imported(root, model)
-        model.update(id="local-model", totalBytes=sum(f["sizeBytes"] for f in model["files"]))
-        monkeypatch.setattr(models, "manifest", lambda: [model])
-        assert models.delete_model("local-model", root)["status"] == "missing"
+        before = models.list_models(root)["models"][0]
+        assert before["status"] == "partial" and not before["ollamaImported"]
+        assert models.download_model(model_id, root)["installed"]
+        assert requests[-1] == "/api/create" and len(requests) == len(files) + 1
+        listing = models.list_models(root)["models"][0]
+        assert listing["installed"] and listing["ollamaImported"]
+        assert models.verify_model(model_id, root)["sha256Verified"]
+        assert models.delete_model(model_id, root)["status"] == "missing"
         assert not models.ollama_imported(root, model)
+
 
 
 def test_defaults_overrides_and_dynamic_legacy_fallback(tmp_path, monkeypatch):
@@ -319,39 +327,113 @@ def test_model_http_contract(tmp_path, weights, required):
         assert task(base, "delete", "tiny")[-1]["result"]["status"] == "missing"
 
 
-def test_configured_optional_model_health(tmp_path, monkeypatch):
-    from docuvideo_sidecar import bridge, config
+@pytest.mark.parametrize(("role", "model_id", "operation", "capability"), [
+    ("vlm", "qwen3-vl-4b", "segment", "vision"),
+    ("llm", "qwen3-4b", "script", "completion"),
+])
+def test_configured_optional_model_health(tmp_path, monkeypatch, role, model_id, operation, capability):
+    from docuvideo_sidecar import bridge
     from docuvideo_sidecar.pipeline import providers
 
-    optional = {**models.default_model("llm"), "required": False, "id": "optional-test",
-                "ollamaModel": "optional-test:latest"}
-    entries = [*models.manifest(), optional]
-    monkeypatch.setattr(config, "manifest", lambda: entries)
-    monkeypatch.setattr(bridge, "manifest", lambda: entries)
+    model = models.get_model(model_id)
+    tag = model["ollamaModel"]
+    fallback = models.default_model(role)["ollamaModel"]
     monkeypatch.setenv("DOCUVIDEO_WORK_DIR", str(tmp_path))
-    installed = {"optional-test:latest"}
-    monkeypatch.setattr(bridge, "local_request", lambda *_args, **_kwargs: {
-        "models": [{"name": tag} for tag in installed],
-    })
-    monkeypatch.setattr(bridge, "ollama_imported", lambda _root, model: model == optional)
-    assert bridge.OllamaBridge().installed() == ["optional-test:latest"]
+    monkeypatch.setenv("DOCUVIDEO_MODELS_DIR", str(tmp_path))
+    monkeypatch.setenv("DOCUVIDEO_INFERENCE_URL", "http://127.0.0.1:9999/infer")
+    monkeypatch.setenv(f"DOCUVIDEO_{role.upper()}_MODEL", tag)
+    monkeypatch.delenv(f"DOCUVIDEO_{role.upper()}_FALLBACK", raising=False)
+    ollama = bridge.OllamaBridge()
+    assert ollama.fallbacks[operation] == fallback
+    capabilities = {tag: [capability]}
 
-    def health(*_args, **_kwargs):
-        return {"installedModels": list(installed),
-                "modelCapabilities": {tag: ["completion"] for tag in installed},
-                "fallbacks": {"script": models.default_model("llm")["ollamaModel"]}}
+    def ollama_request(url, body, **_kwargs):
+        if url.endswith("/api/tags"):
+            return {"models": [{"name": name} for name in capabilities]}
+        assert url.endswith("/api/show")
+        return {"capabilities": capabilities[body["model"]]}
+
+    monkeypatch.setattr(bridge, "local_request", ollama_request)
+    monkeypatch.setattr(bridge, "ollama_imported", lambda _root, entry: entry["ollamaModel"] in capabilities)
+
+    def health(url, *_args, **_kwargs):
+        from urllib.parse import parse_qs, urlsplit
+
+        preferred = parse_qs(urlsplit(url).query)["model"]
+        assert tag in preferred
+        installed = ollama.installed()
+        return {"installedModels": installed, "fallbacks": ollama.fallbacks,
+                "modelCapabilities": ollama.capabilities(installed, preferred)}
 
     monkeypatch.setattr(providers, "local_request", health)
-    cfg = Config(inference_url="http://127.0.0.1:9999/infer", llm_model="optional-test",
-                 models_dir=tmp_path, work_dir=tmp_path)
-    llm = cfg.models()["llm"]
-    assert llm["available"] and llm["modelId"] == optional["id"]
-    installed.clear()
-    llm = cfg.models()["llm"]
-    assert not llm["available"] and llm["modelId"] == optional["id"]
-    installed.add(models.default_model("llm")["ollamaModel"])
-    llm = cfg.models()["llm"]
-    assert llm["available"] and llm["modelId"] == models.default_model("llm")["id"]
+    cfg = Config.from_env()
+    state = cfg.models()[role]
+    assert state["available"] and state["modelId"] == model_id and state["model"] == tag
+    capabilities[tag] = []
+    state = cfg.models()[role]
+    assert not state["available"] and state["modelId"] == model_id
+    capabilities[fallback] = [capability]
+    state = cfg.models()[role]
+    assert state["available"] and state["modelId"] == models.default_model(role)["id"]
+
+
+def test_optional_asr_installation_health_and_worker(tmp_path, monkeypatch):
+    from docuvideo_sidecar import config
+    from docuvideo_sidecar.pipeline import subtitle
+
+    model_id = "faster-whisper-large-v3-turbo"
+    model = models.get_model(model_id).copy()
+    model_dir = tmp_path / "asr" / model_id
+    model_dir.mkdir(parents=True)
+    model["files"] = [asset(f["path"], Path(f["path"]).name.encode()) for f in model["files"]]
+    model["totalBytes"] = sum(f["sizeBytes"] for f in model["files"])
+    entries = [m for m in models.manifest() if m["id"] != model_id] + [model]
+    monkeypatch.setattr(config, "manifest", lambda: entries)
+    monkeypatch.setattr(models, "manifest", lambda: entries)
+    monkeypatch.setenv("DOCUVIDEO_MODELS_DIR", str(tmp_path))
+    monkeypatch.setenv("DOCUVIDEO_WHISPER_PATH", str(model_dir))
+    monkeypatch.delenv("DOCUVIDEO_ASR_PYTHON", raising=False)
+    monkeypatch.setattr(subtitle, "find_spec", lambda _: object())
+    cfg = Config.from_env()
+    assert cfg.models()["asr"]["modelId"] == model_id
+    assert cfg.models()["asr"]["status"] == "missing"
+
+    for file in model["files"]:
+        path = tmp_path / file["path"]
+        if path.name == "preprocessor_config.json":
+            assert not cfg.models()["asr"]["available"]
+        path.write_bytes(path.name.encode())
+        if path.name == "model.bin":
+            assert cfg.models()["asr"]["status"] == "partial"
+            assert not cfg.models()["asr"]["available"]
+    assert cfg.models()["asr"]["installed"] and cfg.models()["asr"]["available"]
+    assert models.verify_model(model_id, tmp_path)["sha256Verified"]
+    with serving(SidecarServer(Config(port=0, token="test-token",
+                                             models_dir=tmp_path, work_dir=tmp_path))) as base:
+        listing = get_json(base, "/models?verify=1")["models"]
+        listed = next(entry for entry in listing if entry["id"] == model_id)
+        assert listed["installed"] and listed["sha256Verified"]
+        assert not listed["ollamaImported"]
+
+    audio = tmp_path / "test.wav"
+    audio.write_bytes(b"stub audio")
+    commands = []
+
+    def run(command, **kwargs):
+        assert command[1:] == ["-B", "-m", "docuvideo_sidecar.asr_worker", str(model_dir), str(audio)]
+        assert kwargs["env"]["HF_HUB_OFFLINE"] == "1"
+        commands.append(command)
+        return b"[]"
+
+    monkeypatch.setattr(subtitle, "ProcessRunner", lambda: run)
+    provider = FasterWhisperProvider(cfg.whisper_path)
+    assert provider.transcribe(audio) == provider.transcribe(audio) == []
+    assert len(commands) == 1
+    (model_dir / "preprocessor_config.json").write_bytes(b"updated processor")
+    assert provider.transcribe(audio) == []
+    assert len(commands) == 2
+    assert models.delete_model(model_id, tmp_path)["status"] == "missing"
+    assert not cfg.models()["asr"]["available"]
 
 
 @pytest.mark.parametrize("failure", ["disk", "404"])

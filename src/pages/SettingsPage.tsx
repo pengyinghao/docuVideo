@@ -46,6 +46,7 @@ interface SettingsPageProps {
   onCancelModelDownload?: (modelId: string) => void
   onVerifyModel?: (modelId: string) => void
   onDeleteModel?: (modelId: string) => void
+  onSelectActiveModel?: (role: 'vlm' | 'llm' | 'asr', modelId: string) => void
   onOpenModelsDir?: () => void
   onChangeModelsDir?: (path: string) => Promise<boolean>
   onClearCache: () => void
@@ -83,6 +84,7 @@ export function SettingsPage({
   onCancelModelDownload,
   onVerifyModel,
   onDeleteModel,
+  onSelectActiveModel,
   onOpenModelsDir,
   onChangeModelsDir,
   onClearCache,
@@ -127,6 +129,7 @@ export function SettingsPage({
           onCancelModelDownload={onCancelModelDownload}
           onVerifyModel={onVerifyModel}
           onDeleteModel={onDeleteModel}
+          onSelectActiveModel={onSelectActiveModel}
           onOpenModelsDir={onOpenModelsDir}
           onChangeModelsDir={onChangeModelsDir}
           onStartSidecar={onStartSidecar}

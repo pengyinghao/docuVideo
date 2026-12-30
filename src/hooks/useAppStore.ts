@@ -2483,6 +2483,39 @@ export function useAppStore() {
     [isTauri, notify, notifyError]
   )
 
+  const selectActiveModel = React.useCallback(
+    async (role: 'vlm' | 'llm' | 'asr', modelId: string) => {
+      const roleUpper = role.toUpperCase()
+      if (!isTauri) {
+        setModels((prev) =>
+          prev.map((m) =>
+            m.role === roleUpper ? { ...m, active: m.id === modelId } : m
+          )
+        )
+        setSettings((prev) => ({
+          ...prev,
+          ...(role === 'vlm'
+            ? { activeVlmModelId: modelId }
+            : role === 'llm'
+              ? { activeLlmModelId: modelId }
+              : { activeAsrModelId: modelId }),
+        }))
+        notify(`演示模式：已将 ${roleUpper} 默认模型切换为 ${modelId}`)
+        return
+      }
+      try {
+        const res = await tauriApi.setActiveModel(role, modelId)
+        rustSettingsRef.current = res.settings
+        setSettings((prev) => mapSettingsFromRust(res.settings, prev))
+        notify(res.message)
+        await refreshModels()
+      } catch (err) {
+        notifyError(err, `切换 ${roleUpper} 默认模型失败`)
+      }
+    },
+    [isTauri, notify, notifyError, refreshModels]
+  )
+
   const downloadAllMissingModels = React.useCallback(async () => {
     const missing = modelsRef.current.filter(
       (m) => m.required !== false && m.status !== 'installed' && m.status !== 'ready'
@@ -2999,6 +3032,7 @@ export function useAppStore() {
     cancelModelDownload,
     verifyModel,
     deleteModel,
+    selectActiveModel,
     openModelsDir,
     changeModelsDir,
     clearCache,

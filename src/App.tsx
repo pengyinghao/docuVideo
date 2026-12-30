@@ -229,6 +229,7 @@ export function App() {
             projectName={store.activeProject.name}
             categoryName={store.activeCategory.name}
             episodeTitle={store.activeEpisode?.title ?? store.activeMaterial?.title}
+            materialId={store.activeMaterial?.id}
             videoSrc={store.activeMaterial?.filePath || undefined}
             sourceDurationSec={store.activeMaterial?.durationSec || undefined}
             isDemoMedia={
@@ -294,6 +295,9 @@ export function App() {
             bgmVolume={store.settings.bgmVolume ?? 0.15}
             bgmFadeSec={store.settings.bgmFadeSec ?? 0}
             bgmApproved={store.settings.bgmApproved ?? false}
+            exportLoudnessNorm={store.settings.exportLoudnessNorm ?? true}
+            exportBgmDucking={store.settings.exportBgmDucking ?? true}
+            exportEncoder={store.settings.exportEncoder ?? 'libx264'}
             exportsList={store.exportsList}
             exportQuality={store.exportQuality}
             batchTasks={store.batchTasks}
@@ -358,6 +362,7 @@ export function App() {
             onCancelModelDownload={(id) => void store.cancelModelDownload(id)}
             onVerifyModel={(id) => void store.verifyModel(id)}
             onDeleteModel={(id) => void store.deleteModel(id)}
+            onSelectActiveModel={(role, id) => void store.selectActiveModel(role, id)}
             onOpenModelsDir={() => void store.openModelsDir()}
             onChangeModelsDir={store.changeModelsDir}
             onClearCache={store.clearCache}

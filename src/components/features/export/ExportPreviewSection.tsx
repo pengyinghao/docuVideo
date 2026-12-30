@@ -110,6 +110,9 @@ interface QualityChecklistCardProps {
   exportVertical?: boolean
   bgmEnabled?: boolean
   bgmApproved?: boolean
+  loudnessNorm?: boolean
+  bgmDucking?: boolean
+  encoder?: 'libx264' | 'h264_videotoolbox'
 }
 
 export function QualityChecklistCard({
@@ -128,6 +131,9 @@ export function QualityChecklistCard({
   exportVertical = false,
   bgmEnabled = false,
   bgmApproved = false,
+  loudnessNorm = true,
+  bgmDucking = true,
+  encoder = 'libx264',
 }: QualityChecklistCardProps) {
   const outputSec = exportSpeed > 0 ? keptTotalSec / exportSpeed : keptTotalSec
   const compressionRatio =
@@ -185,8 +191,12 @@ export function QualityChecklistCard({
     },
     {
       label: '输出规格与配乐',
-      detail: `${exportVertical ? '1080×1920（9:16 竖屏裁切）' : '1920×1080（16:9 横屏）'} · ${exportSpeed.toFixed(2)}× · ${
-        bgmEnabled ? (bgmApproved ? 'BGM 已授权' : 'BGM 未确认授权') : '无 BGM'
+      detail: `${exportVertical ? '1080×1920（9:16 竖屏裁切）' : '1920×1080（16:9 横屏）'} · ${exportSpeed.toFixed(2)}× · ${encoder}${
+        loudnessNorm ? ' · −14 LUFS 响度规范' : ' · 原始响度'
+      } · ${
+        bgmEnabled
+          ? `${bgmApproved ? 'BGM 已授权' : 'BGM 未确认授权'}${bgmDucking ? '（自动闪避开）' : '（自动闪避关）'}`
+          : '无 BGM'
       }`,
       status: bgmEnabled && !bgmApproved ? 'warn' : 'pass',
     },

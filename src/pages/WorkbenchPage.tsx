@@ -13,6 +13,7 @@ interface WorkbenchPageProps {
   projectName: string
   categoryName: string
   episodeTitle?: string
+  materialId?: string
   videoSrc?: string
   sourceDurationSec?: number
   isDemoMedia?: boolean
@@ -86,6 +87,7 @@ export function WorkbenchPage({
   projectName,
   categoryName,
   episodeTitle,
+  materialId,
   videoSrc,
   sourceDurationSec,
   isDemoMedia = true,
@@ -305,6 +307,8 @@ export function WorkbenchPage({
         keptTotalSec={edlTotals.keptTotalSec}
         sourceDurationSec={player.sourceDurationSec}
         sourceAudioSrc={videoSrc}
+        materialId={materialId}
+        isTauri={isTauri}
         isDemoMedia={isDemoMedia}
         deletedCount={edlTotals.deletedCount}
         compressionRatio={edlTotals.compressionRatio}

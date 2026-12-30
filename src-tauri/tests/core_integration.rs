@@ -1862,11 +1862,13 @@ async fn test_models_list_fallback_and_model_missing_gate() {
         Some(new_dir.display().to_string().as_str())
     );
 
-    // Unreachable sidecar port -> graceful local scan fallback.
+    // Unreachable sidecar port -> graceful local scan fallback (reads manifest when present).
     let dead_client = SidecarClient::new("http://127.0.0.1:1", "tok").unwrap();
     let list = mgr.list_models(&dead_client).await.unwrap();
     assert!(!list.sidecar_available);
-    assert_eq!(list.models.len(), 5); // qwen3-vl-2b, qwen3-1.7b, faster-whisper-small, piper-huayan, kokoro-zh
+    assert!(list.models.len() >= 5);
+    assert!(list.models.iter().any(|m| m.id == "qwen3-vl-2b" && m.required));
+    assert!(list.models.iter().any(|m| m.id == "kokoro-zh" && !m.required));
     assert!(list.message.as_deref().unwrap_or("").contains("未就绪"));
 
     let summary = summarize_models(&list);
@@ -3504,4 +3506,412 @@ async fn test_ensure_segment_thumbnails_extracts_caches_and_tolerates_failure() 
     let _ = std::fs::remove_file(&summary.segments[0].thumbnail);
     let non_blocking = exec.ensure_segment_thumbnails(&mat.id).await.unwrap();
     assert_eq!(non_blocking.segments.len(), 2);
+}
+
+#[tokio::test]
+async fn export_advanced_options_loudness_ducking_encoder_passthrough_and_validation() {
+    use docuvideo_lib::models::ExportOptionsInput;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (data_tmp, repo) = setup_seeded_repo();
+
+    // Verify defaults persist & serialize properly
+    let defaults = repo.get_settings().unwrap();
+    assert!(defaults.export_loudness_norm);
+    assert!(defaults.export_bgm_ducking);
+    assert_eq!(defaults.export_encoder, "libx264");
+
+    // Reject unknown encoder in update_settings
+    let mut bad_settings = defaults.clone();
+    bad_settings.export_encoder = "mpeg4_hack".to_string();
+    let err = repo.update_settings(bad_settings).unwrap_err();
+    assert_eq!(err.code, ErrorCode::BadRequest);
+
+    // Persist custom settings: loudnessNorm=false, bgmDucking=true, encoder=h264_videotoolbox
+    let mut updated = defaults;
+    updated.export_loudness_norm = false;
+    updated.export_bgm_ducking = true;
+    updated.export_encoder = "h264_videotoolbox".to_string();
+    let saved = repo.update_settings(updated).unwrap();
+    assert!(!saved.export_loudness_norm);
+    assert_eq!(saved.export_encoder, "h264_videotoolbox");
+
+    // Stub /health endpoint so start_export_task passes sidecar availability check
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let stub = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let resp = r#"{"status":"ok","service":"docuvideo-engine","version":"0.1.0","ffmpegOk":true}"#;
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp.len(),
+                    resp
+                );
+                let _ = socket.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+
+    let emitter = Arc::new(RecordingEmitter::new());
+    let tasks = TaskService::new(repo.clone(), emitter);
+    let exec = TaskExecutor::new(repo.clone(), tasks, data_tmp.path().to_path_buf(), "tok".to_string())
+        .with_base_url(&base_url);
+
+    // Reject invalid encoder override in start_export_task
+    let bad_enc = exec
+        .start_export_task(
+            "proj-batie",
+            "mat-batie-27",
+            Some(data_tmp.path().to_str().unwrap()),
+            None,
+            None,
+            None,
+            None,
+            Some(ExportOptionsInput {
+                encoder: Some("invalid_codec".to_string()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_enc.code, ErrorCode::BadRequest);
+
+    // Inherit persisted settings when ExportOptionsInput omits the three fields
+    let res_inherited = exec
+        .start_export_task(
+            "proj-batie",
+            "mat-batie-27",
+            Some(data_tmp.path().to_str().unwrap()),
+            None,
+            None,
+            None,
+            None,
+            Some(ExportOptionsInput::default()),
+        )
+        .await
+        .unwrap();
+    let req_inherited = exec.build_sidecar_request(&res_inherited.task).unwrap();
+    assert_eq!(req_inherited.payload["render"]["loudnessNorm"], false);
+    assert_eq!(req_inherited.payload["render"]["bgmDucking"], true);
+    assert_eq!(req_inherited.payload["render"]["encoder"], "h264_videotoolbox");
+
+    // Explicit per-export overrides win over settings
+    let res_override = exec
+        .start_export_task(
+            "proj-batie",
+            "mat-batie-27",
+            Some(data_tmp.path().to_str().unwrap()),
+            None,
+            None,
+            None,
+            None,
+            Some(ExportOptionsInput {
+                loudness_norm: Some(true),
+                bgm_ducking: Some(false),
+                encoder: Some("libx264".to_string()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let req_override = exec.build_sidecar_request(&res_override.task).unwrap();
+    assert_eq!(req_override.payload["render"]["loudnessNorm"], true);
+    assert_eq!(req_override.payload["render"]["bgmDucking"], false);
+    assert_eq!(req_override.payload["render"]["encoder"], "libx264");
+
+    stub.abort();
+}
+
+#[tokio::test]
+async fn optional_models_selection_env_injection_fallback_and_delete_protection() {
+    use docuvideo_lib::model_manager::{
+        annotate_active_models, build_bridge_env_vars_with_models,
+        build_sidecar_env_vars_with_models, check_required_models_for_roles_with_settings,
+        resolve_active_models, summarize_models_with_settings, ModelItem, ModelManager,
+        ModelsListResponse, RecordingModelProgressEmitter,
+    };
+    use docuvideo_lib::sidecar::SidecarManager;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (tmp, repo) = setup_seeded_repo();
+    let data_dir = tmp.path().join("app-data");
+    let models_root = data_dir.join("models");
+    std::fs::create_dir_all(&models_root).unwrap();
+
+    // Build a catalog with default required models AND optional larger models (not hardcoded to 5)
+    let make_model = |id: &str, role: &str, required: bool, installed: bool, ollama: Option<&str>| ModelItem {
+        id: id.to_string(),
+        role: role.to_string(),
+        name: id.to_string(),
+        description: String::new(),
+        required,
+        license: "Apache-2.0".to_string(),
+        source: "test".to_string(),
+        version: "v1".to_string(),
+        total_bytes: 1000,
+        installed,
+        status: if installed { "installed" } else { "missing" }.to_string(),
+        installed_bytes: if installed { 1000 } else { 0 },
+        files: Vec::new(),
+        ollama_model: ollama.map(|s| s.to_string()),
+        ollama_imported: None,
+        missing_files: Vec::new(),
+        invalid_files: Vec::new(),
+        sha256_verified: None,
+        error_message: None,
+        progress: None,
+        stage: None,
+        task_id: None,
+        active: false,
+    };
+
+    let catalog = vec![
+        make_model("qwen3-vl-2b", "vlm", true, true, Some("docuvideo-qwen3-vl:2b")),
+        make_model("qwen3-vl-4b", "vlm", false, true, Some("docuvideo-qwen3-vl:4b")),
+        make_model("qwen3-1.7b", "llm", true, true, Some("docuvideo-qwen3:1.7b")),
+        make_model("qwen3-4b", "llm", false, false, Some("docuvideo-qwen3:4b")), // NOT installed -> should fall back!
+        make_model("faster-whisper-small", "asr", true, true, None),
+        make_model("faster-whisper-large-v3-turbo", "asr", false, true, None),
+        make_model("piper-huayan", "tts", true, true, None),
+    ];
+
+    let mut settings = repo.get_settings().unwrap();
+    settings.active_vlm_model_id = Some("qwen3-vl-4b".to_string());
+    settings.active_llm_model_id = Some("qwen3-4b".to_string()); // missing optional
+    settings.active_asr_model_id = Some("faster-whisper-large-v3-turbo".to_string());
+    repo.update_settings(settings.clone()).unwrap();
+
+    let resolved = resolve_active_models(&models_root, &settings, &catalog);
+    assert_eq!(resolved.vlm_model_id, "qwen3-vl-4b");
+    assert_eq!(resolved.vlm_tag, "docuvideo-qwen3-vl:4b");
+    assert!(resolved.vlm_fallback_from.is_none());
+    // LLM fell back to installed default qwen3-1.7b
+    assert_eq!(resolved.llm_model_id, "qwen3-1.7b");
+    assert_eq!(resolved.llm_tag, "docuvideo-qwen3:1.7b");
+    assert_eq!(resolved.llm_fallback_from.as_deref(), Some("qwen3-4b"));
+    // ASR resolved to modelsRoot/asr/faster-whisper-large-v3-turbo
+    assert_eq!(resolved.asr_model_id, "faster-whisper-large-v3-turbo");
+    assert!(resolved
+        .whisper_path
+        .ends_with("asr/faster-whisper-large-v3-turbo"));
+
+    let bridge_env: std::collections::HashMap<_, _> = build_bridge_env_vars_with_models(
+        &data_dir,
+        &settings,
+        "http://127.0.0.1:11435",
+        None,
+        &catalog,
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(bridge_env["DOCUVIDEO_VLM_MODEL"], "docuvideo-qwen3-vl:4b");
+    assert_eq!(bridge_env["DOCUVIDEO_LLM_MODEL"], "docuvideo-qwen3:1.7b");
+
+    let sidecar_env: std::collections::HashMap<_, _> =
+        build_sidecar_env_vars_with_models(&data_dir, &settings, None, &catalog)
+            .into_iter()
+            .collect();
+    assert_eq!(sidecar_env["DOCUVIDEO_VLM_MODEL"], "docuvideo-qwen3-vl:4b");
+    assert!(sidecar_env["DOCUVIDEO_WHISPER_PATH"].ends_with("asr/faster-whisper-large-v3-turbo"));
+
+    let mut resp = ModelsListResponse {
+        models_root: models_root.display().to_string(),
+        disk_free_bytes: 1000,
+        total_installed_bytes: 5000,
+        sidecar_available: true,
+        subdirs: vec!["vlm".into(), "llm".into(), "asr".into(), "tts".into(), "ollama".into()],
+        message: None,
+        models: catalog.clone(),
+    };
+    annotate_active_models(&mut resp, &resolved);
+    let summary = summarize_models_with_settings(&resp, &settings);
+    assert!(summary.all_required_ready);
+    assert_eq!(summary.fallback_notices.len(), 1);
+    assert!(summary.fallback_notices[0].contains("qwen3-4b"));
+    assert!(check_required_models_for_roles_with_settings(&resp, &settings, &["vlm", "llm", "asr"], "test").is_ok());
+
+    // Stub /models endpoint for ModelManager validation + delete protection
+    let models_json = serde_json::to_string(&resp).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let stub = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let body_json = models_json.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_json.len(),
+                    body_json
+                );
+                let _ = socket.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+
+    let mgr = ModelManager::new(
+        data_dir,
+        None,
+        repo,
+        SidecarManager::new(),
+        None,
+        Arc::new(RecordingModelProgressEmitter::new()),
+    );
+    let client = docuvideo_lib::sidecar_client::SidecarClient::new(&base_url, "tok").unwrap();
+
+    // Selecting uninstalled optional model must fail
+    let missing_err = mgr
+        .validate_and_persist_active_model(&client, "llm", "qwen3-4b")
+        .await
+        .unwrap_err();
+    assert_eq!(missing_err.code, ErrorCode::ModelMissing);
+
+    // Selecting installed optional model succeeds and persists
+    let (role, id, saved) = mgr
+        .validate_and_persist_active_model(&client, "vlm", "qwen3-vl-4b")
+        .await
+        .unwrap();
+    assert_eq!(role, "vlm");
+    assert_eq!(id, "qwen3-vl-4b");
+    assert_eq!(saved.active_vlm_model_id.as_deref(), Some("qwen3-vl-4b"));
+
+    // Deleting active in-use model is blocked with Conflict
+    let del_err = mgr
+        .start_model_operation(&client, "qwen3-vl-4b", "delete", false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(del_err.code, ErrorCode::Conflict);
+
+    stub.abort();
+}
+
+#[tokio::test]
+async fn get_media_peaks_stub_success_cache_invalidation_and_failure() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (dir, repo) = setup_seeded_repo();
+    let media_file = dir.path().join("sample.mp4");
+    std::fs::write(&media_file, b"fake-audio-v1").unwrap();
+
+    let mat = repo
+        .add_material_to_pool(AddMaterialInput {
+            project_id: "proj-batie".into(),
+            category_id: Some("cat-truck".into()),
+            episode_id: None,
+            source_url: "local://sample-peaks.mp4".into(),
+            title: "Sample".into(),
+            duration_sec: Some(12.0),
+            thumbnail: None,
+            status: Some(MaterialStatus::Ready),
+            rights_status: Some(RightsStatus::Cc),
+            file_path: Some(media_file.display().to_string()),
+            metadata: None,
+        })
+        .unwrap();
+
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let fail_mode = Arc::new(AtomicBool::new(false));
+    let cc = call_count.clone();
+    let fm = fail_mode.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let stub = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let cc = cc.clone();
+            let fm = fm.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                if path == "/tasks" {
+                    cc.fetch_add(1, Ordering::SeqCst);
+                    let body = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let req: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                    let tid = req["taskId"].as_str().unwrap_or("pk-1").to_string();
+                    let resp = serde_json::json!({ "taskId": tid, "status": "queued", "seq": 0 }).to_string();
+                    let http = format!("HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", resp.len(), resp);
+                    let _ = socket.write_all(http.as_bytes()).await;
+                } else if path.contains("/events") {
+                    let evt = if fm.load(Ordering::SeqCst) {
+                        serde_json::json!({
+                            "taskId": "pk-1",
+                            "seq": 1,
+                            "status": "failed",
+                            "stage": "peaks",
+                            "progress": 0,
+                            "error": { "code": "INVALID_MEDIA", "message": "corrupt stream" }
+                        })
+                    } else {
+                        serde_json::json!({
+                            "taskId": "pk-1",
+                            "seq": 1,
+                            "status": "completed",
+                            "stage": "peaks",
+                            "progress": 100,
+                            "result": { "peaks": [0.1, 0.5, 0.9, 0.3] }
+                        })
+                    }
+                    .to_string();
+                    let http = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}\n", evt.len() + 1, evt);
+                    let _ = socket.write_all(http.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let emitter = Arc::new(RecordingEmitter::new());
+    let tasks = TaskService::new(repo.clone(), emitter);
+    let exec = TaskExecutor::new(repo.clone(), tasks, dir.path().to_path_buf(), "tok".to_string())
+        .with_base_url(&base_url);
+
+    // 1) First call hits stub sidecar
+    let res1 = exec.get_media_peaks(&mat.id, Some(4), None).await.unwrap();
+    assert!(!res1.cached);
+    assert_eq!(res1.peaks, vec![0.1, 0.5, 0.9, 0.3]);
+    assert_eq!(res1.duration_sec, 12.0);
+    assert_eq!(call_count.load(Ordering::SeqCst), 1);
+
+    // 2) Second call returns cached result without calling sidecar
+    let res2 = exec.get_media_peaks(&mat.id, Some(4), None).await.unwrap();
+    assert!(res2.cached);
+    assert_eq!(res2.peaks, vec![0.1, 0.5, 0.9, 0.3]);
+    assert_eq!(call_count.load(Ordering::SeqCst), 1);
+
+    // 3) Modifying file size invalidates cache and triggers sidecar again
+    std::fs::write(&media_file, b"fake-audio-v2-longer-content").unwrap();
+    let res3 = exec.get_media_peaks(&mat.id, Some(4), None).await.unwrap();
+    assert!(!res3.cached);
+    assert_eq!(call_count.load(Ordering::SeqCst), 2);
+
+    // 4) Failure path surfaces sidecar error
+    std::fs::write(&media_file, b"fake-audio-v3-broken-payload-bytes").unwrap();
+    fail_mode.store(true, Ordering::SeqCst);
+    let err = exec.get_media_peaks(&mat.id, Some(4), None).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidMedia);
+    assert_eq!(call_count.load(Ordering::SeqCst), 3);
+
+    stub.abort();
 }

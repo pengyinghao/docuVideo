@@ -1793,6 +1793,15 @@ impl TaskExecutor {
             ));
         }
         let bgm_approved = opts.bgm_approved.unwrap_or(settings.bgm_approved);
+        let loudness_norm = opts.loudness_norm.unwrap_or(settings.export_loudness_norm);
+        let bgm_ducking = opts.bgm_ducking.unwrap_or(settings.export_bgm_ducking);
+        let raw_encoder = opts
+            .encoder
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(settings.export_encoder.as_str());
+        let encoder = crate::models::validate_export_encoder(raw_encoder)?.to_string();
 
         // Enforce BGM authorization gate & copy user-picked BGM into imports/bgm/ (allowed root)
         let imported_bgm_path: Option<String> = if let Some(bgm_raw) = raw_bgm {
@@ -1870,6 +1879,9 @@ impl TaskExecutor {
             .entry("height".to_string())
             .or_insert_with(|| serde_json::json!(default_h));
         render_map.insert("timing".to_string(), serde_json::json!(timing));
+        render_map.insert("loudnessNorm".to_string(), serde_json::json!(loudness_norm));
+        render_map.insert("bgmDucking".to_string(), serde_json::json!(bgm_ducking));
+        render_map.insert("encoder".to_string(), serde_json::json!(encoder));
         if let Some(b) = opts.burn_subtitles {
             render_map.insert("burnSubtitles".to_string(), serde_json::json!(b));
         } else {
@@ -2126,6 +2138,194 @@ impl TaskExecutor {
         let _ = std::fs::remove_dir_all(&batch_dir);
 
         self.repo.get_workbench_summary(material_id)
+    }
+
+    /// Computes or returns cached real audio waveform peaks via sidecar `media.peaks`.
+    /// Cache key includes canonical path, file size, mtime, and requested bucket count so
+    /// modifying or replacing the media file invalidates stale peaks automatically.
+    pub async fn get_media_peaks(
+        &self,
+        material_id: &str,
+        buckets: Option<usize>,
+        audio_path: Option<&str>,
+    ) -> AppResult<crate::models::MediaPeaksResult> {
+        let mat = self.repo.get_material(material_id)?;
+        let requested_buckets = buckets.unwrap_or(320).clamp(1, 2000);
+        let target_raw = audio_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| mat.file_path.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .ok_or_else(|| {
+                AppError::validation(format!("素材「{material_id}」没有可用的音视频文件路径"))
+            })?;
+        if target_raw.starts_with("/demo/") {
+            return Err(AppError::validation("演示资源无需通过 sidecar 提取波形"));
+        }
+
+        let target_path = Path::new(target_raw);
+        let meta = std::fs::metadata(target_path).map_err(|e| {
+            AppError::io(format!(
+                "无法读取媒体文件元信息 '{}': {e}",
+                target_path.display()
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(AppError::validation(format!(
+                "媒体路径不是普通文件: '{}'",
+                target_path.display()
+            )));
+        }
+
+        let canonical_str = std::fs::canonicalize(target_path)
+            .unwrap_or_else(|_| target_path.to_path_buf())
+            .display()
+            .to_string();
+        let size_bytes = meta.len();
+        let modified_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+
+        let peaks_dir = self.data_dir.join("cache").join("peaks");
+        let path_hash = {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            canonical_str.hash(&mut h);
+            h.finish()
+        };
+        let cache_file = peaks_dir.join(format!(
+            "{}-{:016x}-b{}.json",
+            sanitize_path_component(material_id),
+            path_hash,
+            requested_buckets
+        ));
+
+        #[derive(serde::Serialize, serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct CachedPeaksPayload {
+            path: String,
+            size_bytes: u64,
+            modified_ns: u128,
+            buckets: usize,
+            duration_sec: f64,
+            peaks: Vec<f64>,
+        }
+
+        if let Ok(raw) = std::fs::read_to_string(&cache_file) {
+            if let Ok(cached) = serde_json::from_str::<CachedPeaksPayload>(&raw) {
+                if cached.path == canonical_str
+                    && cached.size_bytes == size_bytes
+                    && cached.modified_ns == modified_ns
+                    && cached.buckets == requested_buckets
+                {
+                    return Ok(crate::models::MediaPeaksResult {
+                        material_id: material_id.to_string(),
+                        path: canonical_str,
+                        buckets: cached.buckets,
+                        peaks: cached.peaks,
+                        duration_sec: cached.duration_sec,
+                        cached: true,
+                    });
+                }
+            }
+        }
+
+        let client = self.sidecar_client()?;
+        let task_id = format!("peaks-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let payload = serde_json::json!({
+            "path": target_raw,
+            "buckets": requested_buckets,
+        });
+        let snap = client.submit_task(&task_id, "media.peaks", payload).await?;
+        let evt = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            client.stream_events(&snap.task_id, 0, |_| {}),
+        )
+        .await
+        .map_err(|_| {
+            AppError::new(
+                crate::error::ErrorCode::ProcessTimeout,
+                "提取音频波形超时（media.peaks > 30s）",
+            )
+        })??
+        .ok_or_else(|| AppError::sidecar_unavailable("media.peaks 事件流意外结束"))?;
+
+        if evt.status != "completed" {
+            let msg = evt
+                .error
+                .as_ref()
+                .map(|e| e.message.clone())
+                .or_else(|| evt.message.clone())
+                .unwrap_or_else(|| format!("media.peaks 状态为 {}", evt.status));
+            let code = evt
+                .error
+                .as_ref()
+                .map(|e| crate::sidecar_client::map_sidecar_error_code(&e.code))
+                .unwrap_or(crate::error::ErrorCode::ProcessFailed);
+            return Err(AppError::new(code, msg));
+        }
+
+        let peaks: Vec<f64> = evt
+            .result
+            .as_ref()
+            .and_then(|r| r.get("peaks"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_f64())
+                    .map(|n| if n.is_finite() { n.clamp(0.0, 1.0) } else { 0.0 })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Keep fallback duration from material if audio path matches material file;
+        // otherwise let caller/UI keep decoded or clip duration.
+        let duration_sec = evt
+            .result
+            .as_ref()
+            .and_then(|r| r.get("durationSec"))
+            .and_then(|v| v.as_f64())
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or_else(|| {
+                if audio_path.is_none() || audio_path == mat.file_path.as_deref() {
+                    mat.duration_sec
+                } else {
+                    0.0
+                }
+            });
+
+        if std::fs::create_dir_all(&peaks_dir).is_ok() {
+            let cached = CachedPeaksPayload {
+                path: canonical_str.clone(),
+                size_bytes,
+                modified_ns,
+                buckets: requested_buckets,
+                duration_sec,
+                peaks: peaks.clone(),
+            };
+            if let Ok(json) = serde_json::to_string(&cached) {
+                let tmp_path = peaks_dir.join(format!(
+                    ".tmp-{}-{}.json",
+                    sanitize_path_component(material_id),
+                    &Uuid::new_v4().simple().to_string()[..8]
+                ));
+                if std::fs::write(&tmp_path, json).is_ok() {
+                    let _ = std::fs::rename(&tmp_path, &cache_file);
+                }
+            }
+        }
+
+        Ok(crate::models::MediaPeaksResult {
+            material_id: material_id.to_string(),
+            path: canonical_str,
+            buckets: requested_buckets,
+            peaks,
+            duration_sec,
+            cached: false,
+        })
     }
 
     fn apply_terminal_artifacts(&self, task: &TaskRecord, result: &serde_json::Value) -> AppResult<()> {

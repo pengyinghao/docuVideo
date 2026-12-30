@@ -29,6 +29,7 @@ import { isTauriRuntime, tauriApi } from '@/lib/tauriBridge'
 import type {
   AppInfo,
   BudgetSummary,
+  CliQuotasResponse,
   CreationStatsSummary,
   CreatorProfile,
   DeviceInfo,
@@ -188,6 +189,49 @@ export function useAppStore() {
     isTauri ? [] : INITIAL_BATCH_TASKS.map((t) => ({ ...t, isDemo: true }))
   )
   const [settings, setSettings] = React.useState<AppSettings>(INITIAL_SETTINGS)
+  const [cliQuotas, setCliQuotas] = React.useState<CliQuotasResponse | null>(() =>
+    isTauri
+      ? null
+      : {
+          codex: {
+            status: 'ok',
+            plan: 'plus',
+            email: null,
+            groups: [
+              {
+                name: 'Codex',
+                buckets: [
+                  {
+                    id: 'demo-codex-5h',
+                    name: '5h',
+                    window: '5h',
+                    remainingPercent: 93,
+                    resetTime: String(Math.floor(Date.now() / 1000) + 3 * 3600),
+                  },
+                  {
+                    id: 'demo-codex-week',
+                    name: '本周',
+                    window: '本周',
+                    remainingPercent: 59,
+                    resetTime: String(Math.floor(Date.now() / 1000) + 5 * 86400),
+                  },
+                ],
+              },
+            ],
+            fetchedAt: new Date().toISOString(),
+            message: '浏览器预览模式演示数据；请在 Tauri 桌面端实时查询本机 Codex CLI。',
+          },
+          gemini: {
+            status: 'unauthenticated',
+            plan: null,
+            email: null,
+            groups: [],
+            fetchedAt: new Date().toISOString(),
+            message: '浏览器预览模式演示状态（AGY 未登录）；桌面端将实时调用 agy usage --json。',
+          },
+        }
+  )
+  const [quotasLoading, setQuotasLoading] = React.useState(false)
   const [userProfile, setUserProfile] = React.useState<UserProfile>(INITIAL_USER_PROFILE)
   const [toast, setToast] = React.useState<ToastNotice | null>(null)
   const routeRef = React.useRef(initialRoute)
@@ -2743,6 +2787,55 @@ export function useAppStore() {
     [isTauri, notify, notifyError]
   )
 
+  const refreshCliQuotas = React.useCallback(
+    async (force = false) => {
+      if (!isTauri) {
+        setQuotasLoading(false)
+        if (force) {
+          notify('浏览器预览模式显示演示额度，请在 Tauri 桌面端执行实时查询', 'info')
+        }
+        return
+      }
+      const curSettings = settingsRef.current
+      if (!force && !(curSettings.showCodexQuota ?? true) && !(curSettings.showGeminiQuota ?? true)) {
+        return
+      }
+      setQuotasLoading(true)
+      try {
+        const res = await tauriApi.getCliQuotas(force)
+        setCliQuotas(res)
+        if (force) {
+          notify('已刷新 Codex / Gemini 剩余额度')
+        }
+      } catch (err) {
+        if (force) {
+          notifyError(err, '刷新剩余额度失败')
+        }
+      } finally {
+        setQuotasLoading(false)
+      }
+    },
+    [isTauri, notify, notifyError]
+  )
+
+  const showCodexQuota = settings.showCodexQuota ?? true
+  const showGeminiQuota = settings.showGeminiQuota ?? true
+
+  React.useEffect(() => {
+    if (!isTauri) return
+    if (!showCodexQuota && !showGeminiQuota) return
+    void refreshCliQuotas(false)
+    const timer = window.setInterval(() => {
+      void refreshCliQuotas(false)
+    }, 4 * 60 * 1000)
+    return () => window.clearInterval(timer)
+  }, [isTauri, showCodexQuota, showGeminiQuota, refreshCliQuotas])
+
+  const activeEpisode = React.useMemo(
+    () => episodes.find((e) => e.id === activeEpisodeId) ?? null,
+    [episodes, activeEpisodeId]
+  )
+
   const updateProfile = (patch: Partial<UserProfile>, message?: string) => {
     if (!isTauri) {
       setUserProfile((prev) => ({ ...prev, ...patch }))
@@ -2808,6 +2901,7 @@ export function useAppStore() {
     activeMaterialId,
     activeMaterialRightsStatus,
     activeEpisodeId,
+    activeEpisode,
     setActiveEpisodeId,
     voicePresets,
     setVoicePresets,
@@ -2868,6 +2962,9 @@ export function useAppStore() {
     voiceSegments,
     batchTasks,
     settings,
+    cliQuotas,
+    quotasLoading,
+    refreshCliQuotas,
     userProfile,
     toast,
     notify,

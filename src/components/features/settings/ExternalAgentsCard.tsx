@@ -85,9 +85,21 @@ function formatCheckedTime(iso: string | null): string {
 
 export function ExternalAgentsSection({
   isTauri = false,
+  showCodexQuota = true,
+  showGeminiQuota = true,
+  quotasLoading = false,
+  onToggleCodexQuota,
+  onToggleGeminiQuota,
+  onRefreshQuotas,
   onNotify,
 }: {
   isTauri?: boolean
+  showCodexQuota?: boolean
+  showGeminiQuota?: boolean
+  quotasLoading?: boolean
+  onToggleCodexQuota?: (checked: boolean) => void
+  onToggleGeminiQuota?: (checked: boolean) => void
+  onRefreshQuotas?: () => void
   onNotify?: (message: string, tone?: 'success' | 'info' | 'warning' | 'error') => void
 }) {
   const [agents, setAgents] = React.useState<ExternalAgentInfo[]>(isTauri ? [] : DEMO_AGENTS)
@@ -284,6 +296,43 @@ export function ExternalAgentsSection({
           {errorMsg}
         </div>
       )}
+
+      <Card className="flex flex-wrap items-center justify-between gap-4 border-[#d7ebe2] bg-[#f6fcf9] px-5 py-3.5">
+        <div className="space-y-0.5">
+          <div className="text-xs font-bold text-[#173342]">侧栏底部额度显示</div>
+          <p className="text-[11px] text-[#617981]">
+            额度来自本机官方 CLI 实时查询，不读取或保存令牌；两个都关闭时隐藏底部额度区域
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-4">
+          <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-[#173342]">
+            <Switch
+              checked={showCodexQuota}
+              onCheckedChange={(checked) => onToggleCodexQuota?.(Boolean(checked))}
+              aria-label="底部显示 Codex 剩余额度"
+            />
+            <span>底部显示 Codex 剩余额度</span>
+          </label>
+          <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-[#173342]">
+            <Switch
+              checked={showGeminiQuota}
+              onCheckedChange={(checked) => onToggleGeminiQuota?.(Boolean(checked))}
+              aria-label="底部显示 Gemini 剩余额度"
+            />
+            <span>底部显示 Gemini 剩余额度</span>
+          </label>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={quotasLoading}
+            onClick={() => onRefreshQuotas?.()}
+            className="h-8 gap-1.5"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${quotasLoading ? 'animate-spin' : ''}`} />
+            立即刷新
+          </Button>
+        </div>
+      </Card>
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         {agents.map((agent) => {

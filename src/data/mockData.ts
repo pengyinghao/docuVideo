@@ -876,6 +876,8 @@ export const INITIAL_SETTINGS: AppSettings = {
   cacheGb: 0,
   cachePercent: 0,
   modelCacheGb: 4.4,
+  showCodexQuota: true,
+  showGeminiQuota: true,
 }
 
 export const INITIAL_USER_PROFILE: UserProfile = {

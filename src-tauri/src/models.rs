@@ -1161,6 +1161,10 @@ pub struct AppSettings {
     pub bgm_fade_sec: f64,
     #[serde(default)]
     pub bgm_approved: bool,
+    #[serde(default = "default_true")]
+    pub show_codex_quota: bool,
+    #[serde(default = "default_true")]
+    pub show_gemini_quota: bool,
 }
 
 impl Default for AppSettings {
@@ -1241,6 +1245,8 @@ impl Default for AppSettings {
             bgm_volume: 0.15,
             bgm_fade_sec: 0.0,
             bgm_approved: false,
+            show_codex_quota: true,
+            show_gemini_quota: true,
         }
     }
 }

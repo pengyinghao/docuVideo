@@ -5,17 +5,22 @@ import { formatMmSs } from '@/lib/workbench'
 
 export function ExportPreviewCard({
   projectName,
+  episodeLabel,
+  thumbnail,
   keptTotalSec,
   exportSpeed = 1,
   exportVertical = false,
 }: {
   projectName: string
+  episodeLabel?: string
+  thumbnail?: string
   keptTotalSec: number
   exportSpeed?: number
   exportVertical?: boolean
 }) {
   const [playing, setPlaying] = React.useState(false)
   const outputSec = exportSpeed > 0 ? keptTotalSec / exportSpeed : keptTotalSec
+  const previewSrc = thumbnail || '/demo/frames/ch-1.jpg'
 
   return (
     <Card className="p-5">
@@ -39,7 +44,7 @@ export function ExportPreviewCard({
       </div>
       <div className="relative overflow-hidden rounded-2xl bg-[#10222c]">
         <img
-          src="/demo/frames/ch-1.jpg"
+          src={previewSrc}
           alt={`${projectName} 成片预览`}
           className="aspect-video w-full object-cover"
         />
@@ -50,12 +55,14 @@ export function ExportPreviewCard({
           >
             {projectName}
           </div>
-          <div
-            className="mt-1 text-xl font-black text-white"
-            style={{ textShadow: '0 2px 10px rgba(0,0,0,0.75)' }}
-          >
-            第27集
-          </div>
+          {episodeLabel && (
+            <div
+              className="mt-1 text-xl font-black text-white"
+              style={{ textShadow: '0 2px 10px rgba(0,0,0,0.75)' }}
+            >
+              {episodeLabel}
+            </div>
+          )}
           <div className="mt-3 inline-block rounded bg-[#f5d32c] px-2.5 py-0.5 text-xs font-extrabold text-[#173342]">
             纯画面原创中文解说
           </div>

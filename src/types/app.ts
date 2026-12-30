@@ -8,7 +8,6 @@ export type PageId =
   | 'export'
   | 'tasks'
   | 'settings'
-  | 'profile'
 
 export type PlanTier = 'free' | 'pro' | 'studio'
 
@@ -344,6 +343,8 @@ export interface AppSettings {
   cacheGb: number
   cachePercent: number
   modelCacheGb: number
+  showCodexQuota?: boolean
+  showGeminiQuota?: boolean
 }
 
 export interface ToastNotice {

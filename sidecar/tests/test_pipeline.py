@@ -203,7 +203,7 @@ def test_ingest_failure_classification(error, code):
     assert classify(error).code == code
 
 
-def test_subtitle_asr_sync_flags_large_error(media, tmp_path):
+def test_subtitle_asr_sync_keeps_large_coarse_shift_advisory(media, tmp_path):
     audio = tmp_path / "narration.wav"
     media.ffmpeg(["-f", "lavfi", "-i", "sine=frequency=600", "-t", "1", str(audio)])
 
@@ -215,11 +215,12 @@ def test_subtitle_asr_sync_flags_large_error(media, tmp_path):
     result = align_segment(media, {"audioPath": str(audio), "text": "画面改变。",
                                    "confirmed": True, "checkAsr": True, "outputStart": 2},
                            provider=Asr())
-    assert result["cues"][0]["needsReview"]
+    assert not result["cues"][0]["needsReview"]
     assert result["asrCues"][0]["start"] == 2.4
     assert result["syncReview"]["matchedCueCount"] == 1
-    assert result["syncReview"]["p95Ms"] == 400
-    assert result["syncReview"]["hardThresholdExceeded"]
+    assert result["syncReview"]["baselineP95Ms"] == 400
+    assert result["syncReview"]["p95Ms"] == 0
+    assert not result["syncReview"]["hardThresholdExceeded"]
 
 
 @pytest.mark.parametrize(("local_change", "actual", "reuses", "verified"), [

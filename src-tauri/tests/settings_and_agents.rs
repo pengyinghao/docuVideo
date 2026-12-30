@@ -556,3 +556,202 @@ async fn test_live_host_codex_and_agy_detection() {
         );
     }
 }
+
+#[test]
+fn test_parse_codex_and_agy_usage_parsers() {
+    use docuvideo_lib::quotas::{parse_agy_usage_json, parse_codex_usage};
+    use serde_json::json;
+
+    // Codex rateLimitsByLimitId primary + secondary
+    let codex_val = json!({
+        "rateLimitsByLimitId": {
+            "codex": {
+                "limitName": "Codex",
+                "primary": { "usedPercent": 7, "windowDurationMins": 300, "resetsAt": 1798607210 },
+                "secondary": { "usedPercent": 41.5, "windowDurationMins": 10080, "resetsAt": 1799106291 }
+            }
+        }
+    });
+    let groups = parse_codex_usage(&codex_val).unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].name, "Codex");
+    assert_eq!(groups[0].buckets.len(), 2);
+    assert_eq!(groups[0].buckets[0].window, "5h");
+    assert_eq!(groups[0].buckets[0].remaining_percent, 93.0);
+    assert_eq!(groups[0].buckets[0].reset_time.as_deref(), Some("1798607210"));
+    assert_eq!(groups[0].buckets[1].window, "本周");
+    assert_eq!(groups[0].buckets[1].remaining_percent, 58.5);
+
+    // Codex fallback to rateLimits
+    let fallback_val = json!({
+        "rateLimits": {
+            "primary": { "usedPercent": 20, "windowDurationMins": 60 }
+        }
+    });
+    let fg = parse_codex_usage(&fallback_val).unwrap();
+    assert_eq!(fg.len(), 1);
+    assert_eq!(fg[0].buckets[0].window, "1h");
+    assert_eq!(fg[0].buckets[0].remaining_percent, 80.0);
+    assert!(fg[0].buckets[0].reset_time.is_none());
+
+    // Invalid percentage rejected
+    assert!(parse_codex_usage(&json!({
+        "rateLimits": { "primary": { "usedPercent": 150, "windowDurationMins": 300 } }
+    }))
+    .is_err());
+
+    // AGY nested response wrapper + ANSI + remaining_fraction & remaining_percent
+    let agy_raw = "\x1b[32mnotice\x1b[0m\n{\"response\":{\"command\":{\"data\":{\"groups\":[{\"name\":\"Gemini\",\"buckets\":[{\"id\":\"g-5h\",\"name\":\"5h\",\"window\":\"5h\",\"remaining_fraction\":0.753,\"reset_time\":\"2026-12-30T10:00:00Z\"},{\"id\":\"g-wk\",\"name\":\"本周\",\"window\":\"7d\",\"remaining_percent\":42.2,\"resetTime\":\"2027-01-05T00:00:00Z\"}]}]}}}}\n";
+    let ag = parse_agy_usage_json(agy_raw).unwrap();
+    assert_eq!(ag.len(), 1);
+    assert_eq!(ag[0].name, "Gemini");
+    assert_eq!(ag[0].buckets[0].remaining_percent, 75.3);
+    assert_eq!(ag[0].buckets[0].reset_time.as_deref(), Some("2026-12-30T10:00:00Z"));
+    assert_eq!(ag[0].buckets[1].remaining_percent, 42.2);
+    assert_eq!(ag[0].buckets[1].reset_time.as_deref(), Some("2027-01-05T00:00:00Z"));
+
+    // Invalid JSON / missing groups rejected
+    assert!(parse_agy_usage_json("not json").is_err());
+    assert!(parse_agy_usage_json("{\"foo\":1}").is_err());
+}
+
+#[tokio::test]
+async fn test_cli_quotas_stubs_cache_force_redaction_and_toggles() {
+    use docuvideo_lib::quotas::{fetch_cli_quotas, query_gemini_quota_with_config, QuotaCacheEntry};
+    use std::sync::Mutex;
+
+    let (dir, repo) = setup_repo();
+    let codex_home = dir.path().join("codex-q-home");
+    let agy_home = dir.path().join("agy-q-home");
+    let counter_file = dir.path().join("codex-calls.txt");
+    let codex_stub = dir.path().join("codex-quota-stub");
+    let agy_stub = dir.path().join("agy-quota-stub");
+
+    write_exec_script(
+        &codex_stub,
+        &format!(
+            r#"#!/usr/bin/env python3
+import sys, json, os
+if os.environ.get("CODEX_HOME") != os.environ.get("CODEX_SQLITE_HOME"):
+    sys.exit(2)
+with open({counter:?}, "a") as f:
+    f.write("1\n")
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({{"id": mid, "result": {{"userAgent": "stub"}}}}), flush=True)
+    elif m == "account/read":
+        print(json.dumps({{"id": mid, "result": {{"account": {{"email": "dev@example.com", "planType": "plus"}}}}}}), flush=True)
+    elif m == "account/rateLimits/read":
+        print(json.dumps({{"id": mid, "result": {{"rateLimitsByLimitId": {{"codex": {{
+            "limitName": "Codex",
+            "primary": {{"usedPercent": 12, "windowDurationMins": 300, "resetsAt": 1798607210}},
+            "secondary": {{"usedPercent": 35, "windowDurationMins": 10080, "resetsAt": 1799106291}}
+        }}}}}}}}), flush=True)
+        break
+"#,
+            counter = counter_file.display().to_string()
+        ),
+    );
+
+    // AGY stub that exits 0 with unauthenticated message (matches real CLI behavior!)
+    write_exec_script(
+        &agy_stub,
+        r#"#!/bin/sh
+echo "Error: Please sign in to view account usage. sk-secret-1234567890"
+exit 0
+"#,
+    );
+
+    update_external_agent_config(
+        &repo,
+        "codex",
+        ExternalAgentPatch {
+            executable_path: Some(codex_stub.display().to_string()),
+            home_dir: Some(codex_home.display().to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    update_external_agent_config(
+        &repo,
+        "agy",
+        ExternalAgentPatch {
+            executable_path: Some(agy_stub.display().to_string()),
+            home_dir: Some(agy_home.display().to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Default settings have both toggles enabled
+    let mut settings = repo.get_settings().unwrap();
+    assert!(settings.show_codex_quota);
+    assert!(settings.show_gemini_quota);
+
+    let cache: Mutex<Option<QuotaCacheEntry>> = Mutex::new(None);
+    let q1 = fetch_cli_quotas(&repo, &cache, false, 10).await.unwrap();
+    assert_eq!(q1.codex.status, "ok");
+    assert_eq!(q1.codex.plan.as_deref(), Some("plus"));
+    assert_eq!(q1.codex.groups[0].buckets[0].remaining_percent, 88.0);
+    assert_eq!(q1.gemini.status, "unauthenticated");
+    let gmsg = q1.gemini.message.unwrap_or_default();
+    assert!(gmsg.contains("AGY_UNLOGGED"));
+    assert!(!gmsg.contains("sk-secret-1234567890"));
+    assert!(gmsg.contains("***"));
+
+    // Cached call must not spawn codex again
+    let q2 = fetch_cli_quotas(&repo, &cache, false, 10).await.unwrap();
+    assert_eq!(q2.codex.status, "ok");
+    let calls_after_cache = fs::read_to_string(&counter_file).unwrap().lines().count();
+    assert_eq!(calls_after_cache, 1);
+
+    // Force bypasses cache
+    let _q3 = fetch_cli_quotas(&repo, &cache, true, 10).await.unwrap();
+    let calls_after_force = fs::read_to_string(&counter_file).unwrap().lines().count();
+    assert_eq!(calls_after_force, 2);
+
+    // Toggle persistence & disabled status invalidates cache
+    settings.show_codex_quota = false;
+    repo.update_settings(settings.clone()).unwrap();
+    let reloaded = repo.get_settings().unwrap();
+    assert!(!reloaded.show_codex_quota);
+    assert!(reloaded.show_gemini_quota);
+
+    let q4 = fetch_cli_quotas(&repo, &cache, false, 10).await.unwrap();
+    assert_eq!(q4.codex.status, "disabled");
+    assert_eq!(q4.gemini.status, "unauthenticated");
+
+    // Timeout stub check for AGY
+    let slow_stub = dir.path().join("agy-slow-stub");
+    write_exec_script(&slow_stub, "#!/bin/sh\nsleep 5\n");
+    let slow_res = query_gemini_quota_with_config(
+        Some(&slow_stub.display().to_string()),
+        None,
+        1,
+    )
+    .await;
+    assert_eq!(slow_res.status, "unavailable");
+    assert!(slow_res.message.unwrap_or_default().contains("超时"));
+}
+
+#[tokio::test]
+#[ignore = "live host CLI quota query (run with --ignored --nocapture)"]
+async fn test_live_host_cli_quotas() {
+    use docuvideo_lib::quotas::{fetch_cli_quotas, QuotaCacheEntry};
+    use std::sync::Mutex;
+
+    let (_dir, repo) = setup_repo();
+    let cache: Mutex<Option<QuotaCacheEntry>> = Mutex::new(None);
+    let q = fetch_cli_quotas(&repo, &cache, true, 25).await.unwrap();
+    println!(
+        "[LIVE CODEX QUOTA] status={} plan={:?} groups={:?} msg={:?}",
+        q.codex.status, q.codex.plan, q.codex.groups, q.codex.message
+    );
+    println!(
+        "[LIVE GEMINI QUOTA] status={} plan={:?} groups={:?} msg={:?}",
+        q.gemini.status, q.gemini.plan, q.gemini.groups, q.gemini.message
+    );
+}

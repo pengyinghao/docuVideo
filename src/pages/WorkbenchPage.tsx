@@ -113,7 +113,7 @@ export function WorkbenchPage({
   onGoExport,
   onNotify,
 }: WorkbenchPageProps) {
-  const [title, setTitle] = React.useState(episodeTitle ?? `${categoryName} 第27集`)
+  const [title, setTitle] = React.useState(episodeTitle ?? `${categoryName} · 解说剪辑`)
   const [activeChapterId, setActiveChapterId] = React.useState(
     chapters.find((c) => c.status === 'keep')?.id ?? chapters[0]?.id ?? ''
   )

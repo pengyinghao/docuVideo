@@ -759,7 +759,7 @@ pub fn parse_agy_login_status(
     )
 }
 
-fn build_augmented_path() -> Option<String> {
+pub(crate) fn build_augmented_path() -> Option<String> {
     let mut parts: Vec<PathBuf> = Vec::new();
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         parts.push(home.join("Library/pnpm/bin"));

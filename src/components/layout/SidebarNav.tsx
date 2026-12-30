@@ -7,10 +7,10 @@ import {
   ListChecks,
   Play,
   Settings,
-  User,
   Wand2,
 } from 'lucide-react'
-import { Progress } from '@/components/ui'
+import { SidebarQuotaPanel } from './SidebarQuotaPanel'
+import type { CliQuotasResponse } from '@/lib/tauriBindings'
 import { isMacTauriWindow } from '@/lib/platform'
 import { cn } from '@/lib/utils'
 import type { PageId } from '@/types/app'
@@ -40,25 +40,31 @@ const NAV_ITEMS: NavItemConfig[] = [
   { id: 'export', label: '导出', icon: Download, matchPages: ['export'] },
   { id: 'tasks', label: '任务中心', icon: ListChecks, matchPages: ['tasks'] },
   { id: 'settings', label: '设置', icon: Settings, matchPages: ['settings'] },
-  { id: 'profile', label: '个人中心', icon: User, matchPages: ['profile'] },
 ]
 
 interface SidebarNavProps {
   activePage: PageId
   onNavigate: (page: PageId) => void
-  budgetUsed: number
-  budgetLimit: number
   taskCount: number
+  showCodexQuota: boolean
+  showGeminiQuota: boolean
+  cliQuotas: CliQuotasResponse | null
+  quotasLoading: boolean
+  isTauri: boolean
+  onRefreshQuotas: () => void
 }
 
 export function SidebarNav({
   activePage,
   onNavigate,
-  budgetUsed,
-  budgetLimit,
   taskCount,
+  showCodexQuota,
+  showGeminiQuota,
+  cliQuotas,
+  quotasLoading,
+  isTauri,
+  onRefreshQuotas,
 }: SidebarNavProps) {
-  const budgetPct = Math.min(100, Math.round((budgetUsed / Math.max(budgetLimit, 0.01)) * 100))
   const isMacOverlay = React.useMemo(() => isMacTauriWindow(), [])
 
   return (
@@ -139,26 +145,14 @@ export function SidebarNav({
         </nav>
       </div>
 
-      <div className="relative z-10 p-4">
-        <div className="rounded-[16px] border border-[#dcece5] bg-[#f4faf7]/95 p-3.5 backdrop-blur-xs">
-          <div className="flex items-center justify-between text-xs font-medium text-[#46616e]">
-            <span>预算用量</span>
-            <span className="text-[11px] text-[var(--ink-subtle)] tabular-nums">
-              上限 ${budgetLimit.toFixed(2)}
-            </span>
-          </div>
-          <div className="mt-1.5 flex items-baseline gap-1 tabular-nums">
-            <span className="text-lg font-bold text-[#173342]">${budgetUsed.toFixed(2)}</span>
-            <span className="text-xs text-[var(--ink-subtle)]">/ ${budgetLimit.toFixed(2)}</span>
-          </div>
-          <Progress
-            value={budgetPct}
-            aria-label={`预算用量 ${budgetPct}%`}
-            className="mt-2.5"
-            trackClassName="h-1.5 bg-[#dcece5]"
-          />
-        </div>
-      </div>
+      <SidebarQuotaPanel
+        showCodex={showCodexQuota}
+        showGemini={showGeminiQuota}
+        quotas={cliQuotas}
+        loading={quotasLoading}
+        isTauri={isTauri}
+        onRefresh={onRefreshQuotas}
+      />
     </aside>
   )
 }

@@ -18,7 +18,6 @@ const VALID_PAGES = new Set<PageId>([
   'export',
   'tasks',
   'settings',
-  'profile',
 ])
 
 export function parseHashRoute(rawHash: string): RouteState {

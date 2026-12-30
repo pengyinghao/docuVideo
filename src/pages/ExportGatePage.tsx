@@ -26,6 +26,8 @@ import type { BatchTaskItem, PublishStatus, WorkbenchChapter, WorkbenchScriptLin
 interface ExportGatePageProps {
   projectName: string
   collectionName?: string
+  episodeLabel?: string
+  episodeTitle?: string
   materialRightsStatus?: 'unknown' | 'cc' | 'authorized' | 'restricted'
   chapters: WorkbenchChapter[]
   scripts: WorkbenchScriptLine[]
@@ -65,6 +67,8 @@ interface ExportGatePageProps {
 export function ExportGatePage({
   projectName,
   collectionName,
+  episodeLabel,
+  episodeTitle,
   materialRightsStatus = 'cc',
   chapters,
   scripts,
@@ -100,10 +104,12 @@ export function ExportGatePage({
     ? '已选择背景音乐 (BGM)，必须勾选确认「拥有合法使用/分发授权」后才能提交导出（RIGHTS_BLOCKED）。'
     : undefined
   const [publishTitle, setPublishTitle] = React.useState(
-    latestExport?.title || `${projectName} 第27集：断轴重卡山路抢修`
+    latestExport?.title || episodeTitle || projectName
   )
   const [tags, setTags] = React.useState<string[]>(
-    latestExport?.tags?.length ? latestExport.tags : [projectName, '第27集']
+    latestExport?.tags?.length
+      ? latestExport.tags
+      : [projectName, ...(episodeLabel ? [episodeLabel] : [])]
   )
   const [coverPath, setCoverPath] = React.useState(
     latestExport?.coverPath || '/demo/frames/ch-1.jpg'
@@ -237,6 +243,8 @@ export function ExportGatePage({
         <div className="space-y-5 lg:col-span-5">
           <ExportPreviewCard
             projectName={projectName}
+            episodeLabel={episodeLabel}
+            thumbnail={chapters[0]?.thumbnail}
             keptTotalSec={cutStats.keptTotalSec}
             exportSpeed={exportSpeed}
             exportVertical={exportVertical}

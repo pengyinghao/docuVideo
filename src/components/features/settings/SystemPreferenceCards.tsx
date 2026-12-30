@@ -1,5 +1,18 @@
 import * as React from 'react'
-import { HardDrive, Info, Loader2, Play, RefreshCw, ShieldCheck, Tv, Youtube } from 'lucide-react'
+import {
+  Copy,
+  Database,
+  HardDrive,
+  Info,
+  Loader2,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+  Trash2,
+  Tv,
+  Youtube,
+} from 'lucide-react'
 import {
   Badge,
   Button,
@@ -10,6 +23,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  Input,
   Progress,
   Select,
   SelectContent,
@@ -18,7 +32,7 @@ import {
   SelectValue,
   Switch,
 } from '@/components/ui'
-import type { StorageSummary } from '@/lib/tauriBindings'
+import type { AppInfo, BackupRecord, StorageSummary } from '@/lib/tauriBindings'
 import { tauriApi } from '@/lib/tauriBridge'
 import { formatAppError, formatBytes } from '@/lib/tauriMappers'
 import type { AppSettings } from '@/types/app'
@@ -172,6 +186,7 @@ export function RightsAndStorageCards({
   modelsRoot,
   installedModelCount,
   storageRefreshKey = 0,
+  appInfo = null,
   isTauri = false,
   onNotify,
 }: {
@@ -183,6 +198,7 @@ export function RightsAndStorageCards({
   modelsRoot?: string
   installedModelCount?: number
   storageRefreshKey?: number
+  appInfo?: AppInfo | null
   isTauri?: boolean
   onNotify?: (message: string, tone?: 'success' | 'info' | 'warning' | 'error') => void
 }) {
@@ -190,6 +206,86 @@ export function RightsAndStorageCards({
   const [storage, setStorage] = React.useState<StorageSummary | null>(null)
   const [loadingStorage, setLoadingStorage] = React.useState(false)
   const [clearingCache, setClearingCache] = React.useState(false)
+  const [backups, setBackups] = React.useState<BackupRecord[]>([])
+  const [backupNote, setBackupNote] = React.useState('')
+  const [backupsLoading, setBackupsLoading] = React.useState(false)
+  const [backupBusyId, setBackupBusyId] = React.useState<string | null>(null)
+
+  const refreshBackups = React.useCallback(async () => {
+    if (!isTauri) return
+    setBackupsLoading(true)
+    try {
+      const list = await tauriApi.listBackups()
+      setBackups(list)
+    } catch (err) {
+      onNotify?.(formatAppError(err, '读取备份列表失败'), 'error')
+    } finally {
+      setBackupsLoading(false)
+    }
+  }, [isTauri, onNotify])
+
+  React.useEffect(() => {
+    if (isTauri) {
+      void refreshBackups()
+    }
+  }, [isTauri, refreshBackups])
+
+  const handleCopyPath = async (text: string, label: string) => {
+    try {
+      if (navigator.clipboard) {
+        await navigator.clipboard.writeText(text)
+      }
+      onNotify?.(`已复制${label}`)
+    } catch {
+      onNotify?.(`请手动复制：${text}`, 'info')
+    }
+  }
+
+  const handleCreateBackup = async () => {
+    if (!isTauri) {
+      onNotify?.('浏览器预览模式未挂载 SQLite，请在 Tauri 桌面端执行备份', 'info')
+      return
+    }
+    setBackupBusyId('create')
+    try {
+      const created = await tauriApi.createBackup(backupNote.trim() || undefined)
+      setBackupNote('')
+      onNotify?.(`已创建校验通过的 WAL 备份：${created.id}`)
+      await refreshBackups()
+    } catch (err) {
+      onNotify?.(formatAppError(err, '创建备份失败'), 'error')
+    } finally {
+      setBackupBusyId(null)
+    }
+  }
+
+  const handleRestoreBackup = async (backupId: string) => {
+    if (!isTauri) return
+    setBackupBusyId(backupId)
+    try {
+      const res = await tauriApi.restoreBackup(backupId)
+      onNotify?.(res.message)
+      await refreshBackups()
+    } catch (err) {
+      onNotify?.(formatAppError(err, '恢复备份失败'), 'error')
+    } finally {
+      setBackupBusyId(null)
+    }
+  }
+
+  const handleDeleteBackup = async (backupId: string) => {
+    if (!isTauri) return
+    setBackupBusyId(backupId)
+    try {
+      await tauriApi.deleteBackup(backupId)
+      onNotify?.(`已删除备份 ${backupId}`)
+      await refreshBackups()
+    } catch (err) {
+      onNotify?.(formatAppError(err, '删除备份失败'), 'error')
+    } finally {
+      setBackupBusyId(null)
+    }
+  }
 
   const refreshStorage = React.useCallback(async () => {
     if (!isTauri) return
@@ -388,6 +484,134 @@ export function RightsAndStorageCards({
           </div>
           <Progress value={usagePct} trackClassName="h-2" />
         </div>
+      </Card>
+
+      <Card className="space-y-4 p-5 lg:col-span-2">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#ddf3ec] text-[#0e9f8a]">
+              <Database className="h-5 w-5" />
+            </span>
+            <div>
+              <h2 className="text-base font-bold text-[#173342]">本地数据库与 WAL 备份恢复</h2>
+              <p className="mt-0.5 text-xs text-[#617981]">
+                所有项目、分类、集数、EDL 剪辑与导出记录保存在本机 SQLite（WAL 模式）；备份前执行 checkpoint 与 integrity_check
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              value={backupNote}
+              onChange={(e) => setBackupNote(e.target.value)}
+              placeholder="可选备注（如：导出前快照）"
+              className="h-8 w-48 text-xs"
+              disabled={!isTauri || backupBusyId !== null}
+            />
+            <Button
+              size="sm"
+              onClick={() => void handleCreateBackup()}
+              disabled={backupBusyId !== null}
+              className="h-8 gap-1.5"
+            >
+              <Database className="h-3.5 w-3.5" />
+              {backupBusyId === 'create' ? '备份中...' : '立即备份'}
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void refreshBackups()}
+              disabled={!isTauri || backupsLoading}
+              aria-label="刷新备份列表"
+              className="h-8 w-8 p-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${backupsLoading ? 'animate-spin' : ''}`} />
+            </Button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 rounded-xl border border-[var(--border)] bg-[#f5fbf8] p-3.5 text-xs lg:grid-cols-3">
+          <div className="flex items-center justify-between gap-2 lg:col-span-2">
+            <div className="min-w-0">
+              <div className="text-[10.5px] font-semibold text-[#5a7280]">SQLite 数据库路径</div>
+              <code className="block truncate font-mono text-[11px] text-[#173342]">
+                {appInfo?.dbPath ?? '浏览器预览模式（未挂载本地数据库）'}
+              </code>
+            </div>
+            {appInfo?.dataDir && (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-7 shrink-0 px-2"
+                aria-label="复制数据目录路径"
+                onClick={() => void handleCopyPath(appInfo.dataDir, '数据目录路径')}
+              >
+                <Copy className="h-3.5 w-3.5" />
+              </Button>
+            )}
+          </div>
+          <div className="flex items-center justify-between gap-2 lg:border-l lg:border-[#dcece5] lg:pl-4">
+            <span className="text-[10.5px] font-semibold text-[#5a7280]">Schema 版本</span>
+            <Badge variant={appInfo ? 'default' : 'neutral'} className="tabular-nums">
+              {appInfo ? `v${appInfo.schemaVersion}` : '演示'}
+            </Badge>
+          </div>
+        </div>
+
+        {!isTauri ? (
+          <div className="rounded-lg border border-dashed border-[#cce3d9] bg-[#f8fcfa] px-3.5 py-3 text-xs text-[#617981]">
+            当前为浏览器预览模式（演示状态，未挂载本地 SQLite）；在 Tauri 桌面端可直接创建、查看并恢复 WAL 备份。
+          </div>
+        ) : backups.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-[#cce3d9] bg-[#f8fcfa] px-3.5 py-4 text-center text-xs text-[#617981]">
+            {backupsLoading ? '正在扫描备份目录...' : '暂无备份记录，点击「立即备份」生成首个一致性快照。'}
+          </div>
+        ) : (
+          <div className="divide-y divide-[#ebf3ef] rounded-xl border border-[#dcece5]">
+            {backups.map((bkp) => (
+              <div
+                key={bkp.id}
+                className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 text-xs"
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <code className="font-mono font-semibold text-[#173342]">{bkp.id}</code>
+                    <Badge variant="default" className="px-1.5 py-0 text-[10px] tabular-nums">
+                      v{bkp.schemaVersion}
+                    </Badge>
+                    <span className="text-[#7a929e] tabular-nums">
+                      {formatBytes(bkp.sizeBytes)}
+                    </span>
+                  </div>
+                  <div className="text-[#617981]">
+                    {bkp.note || '手动备份'} · {bkp.createdAt}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={backupBusyId !== null}
+                    onClick={() => void handleRestoreBackup(bkp.id)}
+                    className="h-7 gap-1 px-2.5 text-[11px]"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    {backupBusyId === bkp.id ? '恢复中...' : '恢复'}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={backupBusyId !== null}
+                    onClick={() => void handleDeleteBackup(bkp.id)}
+                    aria-label={`删除备份 ${bkp.id}`}
+                    className="h-7 w-7 p-0"
+                  >
+                    <Trash2 className="h-3.5 w-3.5 text-[#7a929e]" />
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </Card>
     </>
   )

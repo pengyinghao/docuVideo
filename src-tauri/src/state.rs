@@ -34,6 +34,7 @@ pub struct AppState {
     pub callback_info: Mutex<Option<CallbackEndpointInfo>>,
     pub callback_server: Mutex<Option<InternalCallbackServer>>,
     pub file_picker: Mutex<Option<Arc<dyn FilePicker>>>,
+    pub quota_cache: Mutex<Option<crate::quotas::QuotaCacheEntry>>,
 }
 
 impl AppState {
@@ -64,6 +65,7 @@ impl AppState {
             callback_info: Mutex::new(None),
             callback_server: Mutex::new(None),
             file_picker: Mutex::new(None),
+            quota_cache: Mutex::new(None),
         }
     }
 

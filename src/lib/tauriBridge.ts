@@ -12,6 +12,7 @@ import {
   type BudgetSummary,
   type Category,
   type ClearTempCacheResult,
+  type CliQuotasResponse,
   type CloudApiTestResult,
   type CreateCategoryInput,
   type CreateEpisodeInput,
@@ -381,6 +382,8 @@ export const tauriApi = {
     tauriInvoke('update_external_agent_config', { agentId, patch }),
   checkExternalAgent: (agentId: string): Promise<ExternalAgentInfo> =>
     tauriInvoke('check_external_agent', { agentId }),
+  getCliQuotas: (force?: boolean): Promise<CliQuotasResponse> =>
+    tauriInvoke('get_cli_quotas', { force }),
 
   // Event Subscriptions
   onTaskProgress: (handler: (event: TaskProgressEvent) => void): Promise<UnlistenFn> =>

@@ -1255,3 +1255,17 @@ pub async fn check_external_agent(
 ) -> AppResult<crate::external_agents::ExternalAgentInfo> {
     crate::external_agents::check_external_agent(&state.repo, &agent_id).await
 }
+
+#[tauri::command]
+pub async fn get_cli_quotas(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> AppResult<crate::quotas::CliQuotasResponse> {
+    crate::quotas::fetch_cli_quotas(
+        &state.repo,
+        &state.quota_cache,
+        force.unwrap_or(false),
+        crate::quotas::QUOTA_TIMEOUT_SECS,
+    )
+    .await
+}

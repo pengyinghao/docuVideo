@@ -626,6 +626,8 @@ export function mapSettingsFromRust(
     bgmVolume: rust.bgmVolume ?? base.bgmVolume ?? 0.15,
     bgmFadeSec: rust.bgmFadeSec ?? base.bgmFadeSec ?? 0,
     bgmApproved: rust.bgmApproved ?? base.bgmApproved ?? false,
+    showCodexQuota: rust.showCodexQuota ?? base.showCodexQuota ?? true,
+    showGeminiQuota: rust.showGeminiQuota ?? base.showGeminiQuota ?? true,
   }
 }
 
@@ -657,6 +659,8 @@ export function mapSettingsToRust(
     bgmVolume: ui.bgmVolume ?? baseRust.bgmVolume ?? 0.15,
     bgmFadeSec: ui.bgmFadeSec ?? baseRust.bgmFadeSec ?? 0,
     bgmApproved: ui.bgmApproved ?? baseRust.bgmApproved ?? false,
+    showCodexQuota: ui.showCodexQuota ?? baseRust.showCodexQuota ?? true,
+    showGeminiQuota: ui.showGeminiQuota ?? baseRust.showGeminiQuota ?? true,
     models: ui.localModels.map((m) => ({
       id: m.id,
       name: m.name,

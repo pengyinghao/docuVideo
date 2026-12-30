@@ -456,6 +456,37 @@ export interface RustAppSettings {
   bgmVolume?: number
   bgmFadeSec?: number
   bgmApproved?: boolean
+  showCodexQuota?: boolean
+  showGeminiQuota?: boolean
+}
+
+export interface QuotaBucket {
+  id: string
+  name: string
+  window: string
+  remainingPercent: number
+  resetTime: string | null
+}
+
+export interface QuotaGroup {
+  name: string
+  buckets: QuotaBucket[]
+}
+
+export type CliQuotaState = 'ok' | 'unauthenticated' | 'unavailable' | 'disabled'
+
+export interface CliQuotaStatus {
+  status: CliQuotaState
+  plan: string | null
+  email: string | null
+  groups: QuotaGroup[]
+  fetchedAt: string
+  message: string | null
+}
+
+export interface CliQuotasResponse {
+  codex: CliQuotaStatus
+  gemini: CliQuotaStatus
 }
 
 export type TaskBudgetState = 'none' | 'reserved' | 'settled' | 'released'
@@ -1232,4 +1263,5 @@ export interface TauriCommands {
     result: ExternalAgentInfo
   }
   check_external_agent: { args: { agentId: string }; result: ExternalAgentInfo }
+  get_cli_quotas: { args: { force?: boolean }; result: CliQuotasResponse }
 }

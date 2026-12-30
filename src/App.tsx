@@ -11,7 +11,6 @@ import { WorkbenchPage } from '@/pages/WorkbenchPage'
 import { ExportGatePage } from '@/pages/ExportGatePage'
 import { TaskCenterPage } from '@/pages/TaskCenterPage'
 import { SettingsPage } from '@/pages/SettingsPage'
-import { ProfilePage } from '@/pages/ProfilePage'
 
 export function App() {
   const store = useAppStore()
@@ -28,11 +27,15 @@ export function App() {
         categories={store.categories}
         activeCategory={store.activeCategory}
         onSelectCategory={store.selectCategory}
-        userProfile={store.userProfile}
-        budgetUsed={store.budgetSummary?.monthlyUsed ?? store.activeProject.budgetUsed}
-        budgetLimit={store.budgetSummary?.episodeBudgetLimit ?? store.settings.episodeBudgetLimit}
+        activeEpisodeLabel={store.activeEpisode?.numberLabel}
+        selectedStyleVersion={store.selectedStyleProfile?.version}
         taskCount={store.batchTasks.length}
         tasks={store.batchTasks}
+        showCodexQuota={store.settings.showCodexQuota ?? true}
+        showGeminiQuota={store.settings.showGeminiQuota ?? true}
+        cliQuotas={store.cliQuotas}
+        quotasLoading={store.quotasLoading}
+        onRefreshQuotas={() => void store.refreshCliQuotas(true)}
         isTauri={store.isTauri}
         toast={store.toast}
       >
@@ -196,6 +199,7 @@ export function App() {
           <WorkbenchPage
             projectName={store.activeProject.name}
             categoryName={store.activeCategory.name}
+            episodeTitle={store.activeEpisode?.title}
             defaultVoiceId={store.settings.defaultVoiceId}
             defaultVoiceSpeed={store.settings.voiceSpeed ? parseFloat(store.settings.voiceSpeed) || 1.0 : 1.0}
             defaultPauseLevel={store.settings.defaultPauseLevel}
@@ -238,6 +242,8 @@ export function App() {
           <ExportGatePage
             projectName={store.activeProject.name}
             collectionName={store.activeCategory.name}
+            episodeLabel={store.activeEpisode?.numberLabel}
+            episodeTitle={store.activeEpisode?.title}
             materialRightsStatus={store.activeMaterialRightsStatus}
             chapters={store.chapters}
             scripts={store.workbenchScripts}
@@ -303,6 +309,8 @@ export function App() {
             sidecarStatus={store.sidecarStatus}
             sidecarHealth={store.sidecarHealth}
             sidecarLogs={store.sidecarLogs}
+            quotasLoading={store.quotasLoading}
+            onRefreshQuotas={() => void store.refreshCliQuotas(true)}
             onUpdateSettings={store.updateSettings}
             onVoicePresetsLoaded={store.setVoicePresets}
             onRefreshModels={() => void store.refreshModels()}
@@ -319,25 +327,6 @@ export function App() {
             onStopSidecar={store.stopSidecar}
             onCheckSidecarHealth={store.checkSidecarHealth}
             onRefreshSidecarStatus={store.refreshSidecarStatus}
-            onNotify={store.notify}
-          />
-        )}
-
-        {store.activePage === 'profile' && (
-          <ProfilePage
-            profile={store.userProfile}
-            projects={store.projects}
-            activeProjectId={store.activeProjectId}
-            categories={store.categories}
-            settings={store.settings}
-            creationStats={store.creationStats}
-            isTauri={store.isTauri}
-            appInfo={store.appInfo}
-            onUpdateProfile={store.updateProfile}
-            onSelectProject={store.selectProject}
-            onToggleFavoriteProject={store.toggleFavoriteProject}
-            onCreateProject={store.createProject}
-            onNavigate={store.setActivePage}
             onNotify={store.notify}
           />
         )}

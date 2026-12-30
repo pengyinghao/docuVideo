@@ -36,6 +36,8 @@ interface SettingsPageProps {
   sidecarStatus?: SidecarStatusInfo | null
   sidecarHealth?: SidecarHealth | null
   sidecarLogs?: SidecarLogEvent[]
+  quotasLoading?: boolean
+  onRefreshQuotas?: () => void
   onUpdateSettings: (patch: Partial<AppSettings>) => void
   onVoicePresetsLoaded?: (voices: VoicePresetItem[]) => void
   onRefreshModels?: () => void
@@ -71,6 +73,8 @@ export function SettingsPage({
   sidecarStatus,
   sidecarHealth,
   sidecarLogs,
+  quotasLoading,
+  onRefreshQuotas,
   onUpdateSettings,
   onVoicePresetsLoaded,
   onRefreshModels,
@@ -157,10 +161,20 @@ export function SettingsPage({
           modelsRoot={modelsDirInfo?.modelsRoot}
           installedModelCount={installedCount}
           storageRefreshKey={installedCount}
+          appInfo={appInfo}
           isTauri={isTauri}
           onNotify={onNotify}
         />
-        <ExternalAgentsSection isTauri={isTauri} onNotify={onNotify} />
+        <ExternalAgentsSection
+          isTauri={isTauri}
+          showCodexQuota={settings.showCodexQuota ?? true}
+          showGeminiQuota={settings.showGeminiQuota ?? true}
+          quotasLoading={quotasLoading}
+          onToggleCodexQuota={(showCodexQuota) => onUpdateSettings({ showCodexQuota })}
+          onToggleGeminiQuota={(showGeminiQuota) => onUpdateSettings({ showGeminiQuota })}
+          onRefreshQuotas={onRefreshQuotas}
+          onNotify={onNotify}
+        />
       </div>
     </div>
   )

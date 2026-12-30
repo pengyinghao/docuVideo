@@ -12,6 +12,7 @@ pub mod file_picker;
 pub mod migrations;
 pub mod model_manager;
 pub mod models;
+pub mod quotas;
 pub mod repo;
 pub mod secrets;
 pub mod seed;
@@ -229,6 +230,7 @@ pub fn run() {
             commands::list_external_agents,
             commands::update_external_agent_config,
             commands::check_external_agent,
+            commands::get_cli_quotas,
         ])
         .build(tauri::generate_context!())
         .expect("error while building docuVideo Tauri application")

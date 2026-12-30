@@ -56,7 +56,9 @@ FFmpeg 测试需要 `libx264`、AAC 与 libass（烧录字幕）。测试生成�
 | 路径 | 返回 |
 |---|---|
 | `GET /health` | `service:"docuvideo-engine",version,ffmpegOk,models,cloud`。依次执行 FFmpeg 和 ffprobe 的 `-version`。 `models` 含 `vlm,llm,asr,tts`，各为 `{configured,available,model,modelId,installed,status,downloadRequired}`（模型未知时 `model:null`）。VLM/LLM 根据本机桥报告的安装及能力检查主模型和回退模型。ASR 检查权重及 Python 运行时，Piper 检查可执行文件和合成资源。Piper 可用时 TTS 状态报告 Piper，否则在 Kokoro 预置可用时报告 `kokoro-zh`。各声线的状态见 `/voices`。自定义 TTS 桥缺少可探测的模型状态，返回已配置但可用性未确认（`available:false`） |
-| `GET /models[?verify=1]` | 模型目录、剩余空间、已安装文件占用及模型状态，见下文 |
+| `GET /models[?verify=1]` | 模型目录、剩余空间、已安装文件占用及模型状态（含本机 Ollama 自动发现标签），见下文 |
+| `GET /models/online[?role=&query=&memoryGb=]` | 联网发现推荐模型（合并 Ollama 官方库精选与 HuggingFace Hub 实时搜索，结合本机内存标注适配等级与安装状态） |
+| `POST /models/compare` | 双模型顺序单槽真机对比（支持 `vlm` 抽视频帧或 `llm` 文本输入；模型 A 跑完以 `keep_alive:"0"` 释放后再跑模型 B，返回双侧耗时与输出） |
 | `GET /voices` | `{voices:[{id,name,status,available,description,sourceModel,licenseStatus}]}`。四个 canonical ID 见下文 |
 | `POST /tasks` | 202 和任务快照。建议直接传 Rust 已落库的 `taskId` |
 | `GET /tasks/{id}` | 最新快照，含 `cancelRequested` |
@@ -84,7 +86,7 @@ FFmpeg 测试需要 `libx264`、AAC 与 libass（烧录字幕）。测试生成�
 
 成功响应包含 `videoId`、`streamUrl` 和 `proxyUrl`，并可包含 `durationSec`、`formatId`、`height`、`ext`、`expiresInSec`。yt-dlp 只解析包含音轨和视频轨的单文件 HTTPS 流。直链 `streamUrl` 限于 HTTPS googlevideo.com 子域。签名链接可过期。按视频 ID 和限高缓存最多 64 条、最长 240 秒，并尊重链接声明的更早过期时间。每引擎最多并行解析三条，等待与解析共用 30 秒预算。默认提取无法取得渐进式流时，在同一预算内依次尝试 Android 与 Android VR 客户端。各次均校验 HTTPS 和音视频轨，可回退到格式 18。
 
-内嵌播放器使用 `proxyUrl`，格式为 `http://127.0.0.1:<实际端口>/preview/stream/<32 位十六进制随机 ID>`。URL 即临时访问凭据，仅对当前引擎有效，与上面的缓存共用过期和淘汰规则。支持 `GET`、`HEAD` 和单个 `Range: bytes=…`，要求 Host 为 `127.0.0.1` 或 `localhost`。播放器请求可带 Origin，无需 `X-Internal-Token`。引擎只请求已登记的签名直链，禁用重定向和系统代理。流式传输保留 200/206 与上游可用的 Content-Type、Content-Range、Content-Length、Accept-Ranges、ETag、Last-Modified。客户端断开后停止转发并关闭上游。未知或过期 ID 返回 404，上游请求失败返回 502（资源不存在时返回 404）。
+内嵌播放器使用 `proxyUrl`，格式为 `http://127.0.0.1:<实际端口>/preview/stream/<32 位十六进制随机 ID>`。URL 即临时访问凭据，仅对当前引擎有效，与上面的缓存共用过期和淘汰规则。支持 HTTP/1.1、`GET`、`HEAD`、`OPTIONS` 和单个 `Range: bytes=…`，要求 Host 为 `127.0.0.1` 或 `localhost`。播放器请求可带 Origin，无需 `X-Internal-Token`。引擎使用共享连接池 `requests.Session` 请求已登记的签名直链，禁用重定向，遵循系统/环境代理（适配本机代理环境下的 YouTube 访问），并按单次 ≤1 MiB 分块向上游发起 Range 转发与即时 `flush`，提升 macOS `WKWebView` 起播稳定性。流式传输保留 200/206 与上游可用的 Content-Type、Content-Range、Content-Length、Accept-Ranges、ETag、Last-Modified。客户端断开后停止转发并关闭上游。未知或过期 ID 返回 404，上游请求失败返回 502（资源不存在时返回 404）。开发与打包环境优先使用当前 venv 同目录的 `yt-dlp`（需 `yt-dlp[default]>=2026.12.12` 含 `yt-dlp-ejs`）。
 
 无效请求返回 `BAD_REQUEST`。平台限流返回 HTTP 429 `INGEST_RATE_LIMITED`，登录限制、视频不可用或没有渐进格式返回 `INGEST_UNAVAILABLE`，网络超时返回 `INGEST_NETWORK`。这是同步路由，客户端断开连接或引擎退出时取消仍在执行的解析。
 
@@ -92,14 +94,14 @@ FFmpeg 测试需要 `libx264`、AAC 与 libass（烧录字幕）。测试生成�
 
 | `kind` | 参数及产物 |
 |---|---|
-| `models.download`、`models.verify`、`models.delete` | `{modelId}`，返回模型状态或带错误码的终态。下载阶段为 `download`、`verify`、`import` |
+| `models.download`、`models.pull`、`models.verify`、`models.delete` | `{modelId}`（`models.pull` 为 `{tag}`，向本机 Ollama 流式拉取自定义标签并写入 `<modelsRoot>/ollama`，`models.delete` 同时支持清单 ID 与 `ollama:<tag>`），返回模型状态或带错误码的终态。下载阶段为 `download`、`verify`、`import` |
 | `media.probe` | `path`，返回 `duration,width,height,fps,frameRate,hasAudio,hasVideo,codec,audioCodec,videoStreamIndex,timeBase,nominalFrameRate,frameCount,videoDuration` |
 | `media.thumbnails` | `path,times,outputDir`，可选 `width,imageFormat`，新目录内生成帧，返回与输入顺序一致的 `[{time,path}]`（1–1000 个时间点） |
 | `media.peaks` | `{path,buckets}`，终态返回 `{peaks:[...]}`，无音轨返回 `{peaks:[]}` |
 | `edl.preview` | `sourceDuration,segments` 或 Rust `originalDurationSec,clips`，可选 `fullFidelity,sourceTimes,outputTimes`，返回摘要、连续 `clips` 和双向 seek 查询结果 |
 | `ingest.parse` | `url`，返回白名单中的候选元数据 |
-| `ingest.search` | `query`，可选 `limit,projectId,excludeIds,excludeUrls,excludeChinese`，返回 `{candidates,excludedChineseCount,notes}` |
-| `ingest.findSimilar` | `referencePath` 或 `referencePaths`，可选 `limit,queries,useModel,allowFallback,excludeIds,excludeUrls,excludeChinese`，返回项目种子摘要、搜索词和相似 YouTube 视频候选 |
+| `ingest.search` | `query`，可选 `limit,projectId,excludeIds,excludeUrls,excludeChinese,minDurationSec`（默认 `minDurationSec=600`，过滤不足 10 分钟或时长未知视频），返回 `{candidates,excludedChineseCount,excludedShortCount,minDurationSec,notes}` |
+| `ingest.findSimilar` | `referencePath` 或 `referencePaths`，可选 `limit,queries,useModel,allowFallback,excludeIds,excludeUrls,excludeChinese,minDurationSec`（默认 `minDurationSec=600`），返回项目种子摘要、搜索词和相似 YouTube 长视频候选 |
 | `ingest.download` | `url,dest,rights`，`dest` 使用新 `.mkv` 路径，可选 `materialId,knownSourceIds,knownFingerprints,knownRawFingerprints,resumeIdentity,quality,manualFallback,maxConcurrency` |
 | `ingest.importLocal` | `path,dest,rights`，可选 `materialId,knownFingerprints`，校验并复制本地文件 |
 | `pipeline.style` | `videoPaths`（1–50 条），可选 `sampleText,useModel,useVisualModel,allowFallback,sceneThreshold,silenceDb,silenceMinSec,speechSampleSec,fullAsr`，返回 `{styleProfile:{...}}` |
@@ -275,13 +277,18 @@ HTTP 路由错误和任务事件错误使用 `{"code":"MODEL_MISSING","message":
   ollama/                Ollama 模型清单和 blob
 ```
 
-`docuvideo_sidecar/models_manifest.json` 定义四个必需模型、可选 Kokoro 中文预置及三款按需安装的较大模型。条目字段为 `id,role,name,description,required,source,license,version,files,totalBytes`，Ollama 条目另有 `ollamaModel`。下载文件字段为 `path,url,sizeBytes,sha256`，路径相对于模型根目录。归档资源可带 `outputs`，为每个允许解包的成员记录 `member,path,sizeBytes,sha256`。`scripts/model-sha256.txt` 是用 `.venv/bin/python -m docuvideo_sidecar.models checksums` 生成的校验索引。Huayan 的许可待核实。
+`docuvideo_sidecar/models_manifest.json` 定义 11 款官方受管模型（四个必需基础模型、可选 Kokoro 中文预置及六款按需安装的增强/高阶模型）。条目字段为 `id,role,name,description,required,source,license,version,files,totalBytes,minMemoryGb,recommendedMemoryGb,tier`，Ollama 条目另有 `ollamaModel`。下载文件字段为 `path,url,sizeBytes,sha256`，路径相对于模型根目录。归档资源可带 `outputs`，为每个允许解包的成员记录 `member,path,sizeBytes,sha256`。`scripts/model-sha256.txt` 是用 `.venv/bin/python -m docuvideo_sidecar.models checksums` 生成的校验索引。Huayan 的许可待核实。
 
 | 可选模型 ID | 文件及下载大小 | 固定版本及上游声明 |
 |---|---|---|
 | `qwen3-vl-4b` | Q4_K_M + F16 mmproj，共 3,333,462,976 字节 | Apache-2.0，[Unsloth 固定版本](https://huggingface.co/unsloth/Qwen3-VL-4B-Instruct-GGUF/tree/00c00da0690c4b14b5539b02c4ea5d7c9102b35e) |
+| `qwen3-vl-8b` | Q4_K_M + F16 mmproj，共 6,186,815,904 字节 | Apache-2.0，Unsloth 固定版本（`docuvideo-qwen3-vl:8b`，建议 24 GB 内存） |
 | `qwen3-4b` | Q4_K_M，共 2,497,280,256 字节 | Apache-2.0，[Qwen 固定版本](https://huggingface.co/Qwen/Qwen3-4B-GGUF/tree/bc640142c66e1fdd12af0bd68f40445458f3869b) |
+| `qwen3-8b` | Q4_K_M，共 5,027,783,488 字节 | Apache-2.0，Qwen 固定版本（`docuvideo-qwen3:8b`，建议 24 GB 内存） |
+| `qwen3-14b` | Q4_K_M，共 9,001,752,960 字节 | Apache-2.0，Qwen 固定版本（`docuvideo-qwen3:14b`，24 GB 单槽可跑 / 建议 32 GB） |
 | `faster-whisper-large-v3-turbo` | CTranslate2 权重、配置、tokenizer、`vocabulary.json` 与预处理配置，共 1,621,665,983 字节 | MIT，[Mobius Labs 固定版本模型卡](https://huggingface.co/mobiuslabsgmbh/faster-whisper-large-v3-turbo/blob/0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf/README.md) |
+
+此外，`GET /models` 会自动扫描本机 Ollama 存储中的自定义标签（返回 `id:"ollama:<tag>"`、`discovered:true`），`GET /models/online` 提供 Ollama 精选库与 HuggingFace Hub 实时发现，`models.pull` 支持流式拉取任意 Ollama/HF GGUF 标签到 `<modelsRoot>/ollama`，`POST /models/compare` 支持两个已安装模型在同一样本上按顺序单槽真机对比（模型 A 完成后传 `keep_alive:"0"` 释放内存再跑模型 B）。
 
 用户按需用 `models.download` 或 `scripts/download_models.sh download MODEL_ID` 安装。默认仍用 Qwen3-VL 2B、Qwen3 1.7B 及 Faster Whisper Small。选择 4B 后设置 `DOCUVIDEO_VLM_MODEL=docuvideo-qwen3-vl:4b` 或 `DOCUVIDEO_LLM_MODEL=docuvideo-qwen3:4b`。桥按实际标签和模型能力提供健康状态，推理优先尝试选定标签，默认分别回退 2B、1.7B。选择 Turbo 后设置 `DOCUVIDEO_WHISPER_PATH=<modelsRoot>/asr/faster-whisper-large-v3-turbo`。托管 ASR 在文件齐全且辅助运行时可用时报告可用。
 

@@ -32,3 +32,10 @@
 - `ingest.findSimilar` / `ingest.search` 新增 `excludeChinese`（默认 true；Rust 默认传 true）：查询仅发送 ASCII 英文（VLM prompt 强制 English-only；启发式/ASR 回退过滤中文 query）；结果按标题/频道/uploader 过滤中文（含汉字且无日文假名视为中文；英文标题+中文频道也剔除；韩文/西里尔/带假名日文保留）；提高 ytsearch 召回填补 limit；返回 `excludedChineseCount` 与 notes。真实端到端（4 参考视频 + 真实 yt-dlp + 本机 qwen3-vl:2b）5 条英文查询、10 条候选全部外语、全部 `vlm`/`medium` 评分，耗时 113.4s。
 - `POST /preview` 除 `streamUrl` 外返回 `proxyUrl = http://127.0.0.1:<port>/preview/stream/<32hex>`；新增 `GET/HEAD /preview/stream/<id>` 本地 Range 流代理（无需 header token，凭不可预测 streamId；仅回环 Host；只转发内存注册的 https googlevideo 地址；透传 Range/200/206/Content-Range/Content-Length/Accept-Ranges；分块流式、客户端断开即关闭上游；缓存 4 分钟/LRU≤64）。真实 `txqiwrbYGrs` 经代理两个 Range 均返回 206/video/mp4（bytes 0-1023、4096-5119），HEAD 206。
 - 前端 `pickPreviewStreamUrls` 优先回环 `proxyUrl`，失败自动回退 HTTPS 直链一次，再失败显示浏览器打开兜底；Rust `validate_preview_proxy_url` 严格校验 proxyUrl；CSP `media-src` 增加 `http://127.0.0.1:* http://localhost:*`。
+
+## 10 分钟最小时长过滤与 WKWebView 代理播放修复（2026-12-30 五次反馈）
+- **外语长视频 ≥10 分钟过滤**：`ingest.findSimilar` 与 `ingest.search` 默认启用 `minDurationSec=600`（后端/Rust/前端全链路透传），自动剔除不足 10 分钟或时长未知的短视频，返回 `excludedShortCount` 与 `minDurationSec` 并在界面展示「时长 ≥10 分钟」标识与过滤统计，便于后续二次裁剪与解说。
+- **macOS WKWebView 内嵌播放修复**：
+  - `sidecar/pyproject.toml` 升级 `yt-dlp[default]>=2026.12.12`（含 `yt-dlp-ejs` 解决 YouTube JS challenge），`config.py` 优先使用当前 venv 同目录的 `yt-dlp`（不沿符号链接穿透到全局旧版）。
+  - `preview.py` 本地代理切换为共享连接池 `requests.Session`（遵循系统/环境代理，修复此前 `ProxyHandler({})` 绕过本地代理导致超时），补齐 HTTP/1.1、`OPTIONS` 预检、单次上游 Range 分块 ≤1 MiB 流式转发、`wfile.flush()` 即时输出及 `ETag`/`Last-Modified` 透传。
+  - 真机 macOS `WKWebView` 实测通过：用户截图视频 `8bimTYWMAE0`（`readyState=4`，2.27s 起播）及两条 ≥10 分钟外语长视频 `ZBKl60-Q064`、`FqpljYRnG8g` 均可流畅播放。

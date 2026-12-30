@@ -36,7 +36,12 @@ FFmpeg 测试需要 `libx264`、AAC 与 libass（烧录字幕）。测试生成�
 | `DOCUVIDEO_TTS_URL` | 已获审核许可的其他声线槽位可调用的本机 TTS 桥 |
 | `DOCUVIDEO_WHISPER_PATH`、`DOCUVIDEO_ASR_MODEL` | 默认 `<modelsRoot>/asr/faster-whisper-small`，可显式指定权重路径。若提供旧版仓库 ID，权重目录不全时可读取旧 Hugging Face 快照 |
 | `DOCUVIDEO_ASR_PYTHON` | ASR 与 Kokoro 辅助进程的 Python 路径，开发模式默认当前解释器。冻结版设置为独立 venv 的 Python |
-| `DOCUVIDEO_WORK_DIR` | 运行目录，默认启动目录下 `.tmp`。媒体临时文件与对应输出同文件系统，便于原子发布 |
+| `DOCUVIDEO_WORK_DIR` | 运行目录，默认启动目录下 `.tmp`。同卷暂存使用 `<work>/tmp/task-*`，跨卷暂存使用产物同卷目录，以便原子发布 |
+| `DOCUVIDEO_TASK_SCRATCH_RETENTION_HOURS` | 启动清理的暂存保留时长，默认 24 小时。清理只扫描 `<work>/tmp/task-*`，跳过活动目录和符号链接 |
+| `DOCUVIDEO_PROCESS_STALL_SECONDS` | 流式命令无输出阈值，默认 120 秒，设为 0 关闭。FFmpeg 导出和风格分析使用进度行，yt-dlp 使用下载进度 |
+| `DOCUVIDEO_EXIT_ON_PARENT_EXIT` | 默认开启。引擎和桥每 5 秒检查启动父进程，父进程退出后取消活动工作并退出。托管者主动脱离父进程时可设为 0 |
+| `DOCUVIDEO_INGEST_MAX_BYTES` | 单次远程图片流下载的文件和续传目录上限，默认 8 GiB |
+| `DOCUVIDEO_OLLAMA_KEEP_ALIVE` | bridge 向本机 Ollama 传入的模型驻留时间，默认 `90s` |
 
 ## Rust HTTP 契约
 
@@ -147,9 +152,9 @@ Piper 中文目录还有小雅和超文。小雅的训练数据限非商业使�
 HTTP 路由错误和任务事件错误使用 `{"code":"MODEL_MISSING","message":"Local model has not been configured"}`，可带 `detail`。受理后的业务错误随任务终态返回。
 
 - 契约与状态：`BAD_REQUEST`、`UNAUTHORIZED`、`PATH_FORBIDDEN`、`QUEUE_FULL`、`INVALID_TRANSITION`、`NOT_FOUND`、`NOT_IMPLEMENTED`、`CANCELLED`。
-- 模型：`MODEL_MISSING`、`MODEL_NOT_FOUND`、`MODEL_DOWNLOAD_FAILED`、`CHECKSUM_MISMATCH`、`MODEL_IN_USE`、`MEMORY_INSUFFICIENT`、`INFERENCE_UNAVAILABLE`。
-- 工具与媒体：`FFMPEG_NOT_FOUND`、`YTDLP_NOT_FOUND`、`INVALID_MEDIA`、`PROCESS_FAILED`、`PROCESS_TIMEOUT`、`DISK_FULL`、`IO_ERROR`、`INTERNAL`。Rust 启动阶段处理 `SIDECAR_NOT_FOUND`。
-- 抓取：`DUPLICATE_ASSET`、`INGEST_NETWORK`、`INGEST_LOGIN_REQUIRED`、`INGEST_UNAVAILABLE`、`INGEST_RATE_LIMITED`、`INGEST_FAILED`。
+- 模型：`MODEL_MISSING`、`MODEL_NOT_FOUND`、`MODEL_DOWNLOAD_FAILED`、`CHECKSUM_MISMATCH`、`MODEL_IN_USE`、`MEMORY_INSUFFICIENT`、`INFERENCE_UNAVAILABLE`、`CLOUD_RATE_LIMITED`（云端限流且重试不可用或耗尽）。
+- 工具与媒体：`FFMPEG_NOT_FOUND`、`YTDLP_NOT_FOUND`、`INVALID_MEDIA`、`PROCESS_FAILED`、`PROCESS_TIMEOUT`（总运行时）、`PROCESS_STALLED`（无进度）、`DISK_FULL`、`IO_ERROR`、`INTERNAL`。Rust 启动阶段处理 `SIDECAR_NOT_FOUND`。
+- 抓取：`DUPLICATE_ASSET`、`INGEST_NETWORK`、`INGEST_LOGIN_REQUIRED`、`INGEST_UNAVAILABLE`、`INGEST_RATE_LIMITED`、`INGEST_SIZE_LIMIT`、`INGEST_FAILED`。
 - 门禁：`RIGHTS_BLOCKED`、`VOICE_UNVERIFIED`、`QUALITY_BLOCKED`、`BUDGET_BLOCKED`。
 - 回调：`CALLBACK_FAILED`（已发布的产物连续三次未获 Rust 确认）。
 
@@ -243,17 +248,52 @@ dist/docuvideo-engine/docuvideo-engine --port 8765
 
 ### 默认分段推理预算
 
-`pipeline.segment` 默认先按 `sampleInterval:1` 秒启发式扫描全片，保留全部候选段及原边界。配置模型时，将按候选段顺序分成最多 6 组，每组选最长候选段做 VLM 推理，等长时优先选中间段。每次推理发送该段的 1–3 张关键帧。其余段保留启发式建议，标记为待复核。该预算限制提交给模型路由的候选段数，同一候选段的模型回退可能产生额外请求。
+`pipeline.segment` 按 `sampleInterval:1` 秒启发式扫描全片，保留候选边界。默认按候选段顺序分成最多 8 组，每组选择最长段，等长时优先选中间段。每次推理输入 1–3 张关键帧。其余段保留待复核的启发式建议。显式 `maxModelSegments` 可设 1–100，0 表示全量，`useModel:false` 仅用启发式。
 
-常规预览使用默认值。需要细评时可设置 `maxModelSegments` 为 1–100，或传 `useModel:true,maxModelSegments:0` 逐段推理。显式 `useModel:false` 全程只用启发式。对 146 秒真实片源，历史逐段模式为 53 次、403.740 秒。按历史均速估算，默认 6 次推理约需 46 秒，另计扫描、模型启动及回退开销。
+146.03 秒本地拖拉机维修样本，Apple M4 / 24 GiB，本机 Qwen3-VL 2B、Ollama 0.40.26，同一秒级扫描得到 61 个候选段。表中的最大间隔取相邻模型段中心及片头、片尾之间的最大差值。
 
-本地 Qwen3-VL 2B 预热后，同一 10 秒合成片保留全部 10 个候选段。默认模式获得 6 条模型描述，耗时 31.857 秒。全量模式获得 10 条模型描述，耗时 35.659 秒。该轮减少 40% 的模型调用，总耗时下降 10.7%。未送模型的 4 段只有启发式建议。小样本只验证时延与候选保留，真实素材的描述覆盖率与建议准确率待人工验收。证据见 `.tmp/selfcheck/smoke.json`。
+| 模型预算 | 冷载总耗时 | 实际模型建议 | 模型覆盖时长 | 最大间隔 |
+|---|---:|---:|---:|---:|
+| 6（原默认） | 86.95 s | 6 | 32 s | 39 s |
+| 8 | 120.19 s | 8 | 38 s | 29 s |
+| 10 | 140.01 s | 10 | 44 s | 24 s |
 
-### 定稿字幕对齐
+沿用 6 段跑完后的驻留模型及部分相同提示缓存，10 段耗时 77.71 s。各档共用的关键帧建议大体一致。8 段增补了抽取旧部件、协作操作和安装环件的画面，减少首段至第二条模型建议的空档。人工抽查发现部分 `repeat` 建议涉及连续维修的新动作，67–72 秒描述也有截断和细节待核；全部建议仍以 `status:keep` 返回。该样本用于覆盖与时延取舍，建议质量仍待多片盲评。旧记录的 53 次 / 403.74 s 来自不同扫描结果，证据见 `.tmp/optimize/vlm-*.json` 和对应关键帧。
 
-默认和 forced 模式使用本机 faster-whisper、拼音加权单调匹配及 FFmpeg 近邻静音细化。定稿文案保存在 cue 的 text，视觉断行用 lineBreak，所有模式均返回秒和毫秒级时码及置信度。无法定位的 cue 标为 durationWeighted，强制模式另返回锚定与回退计数。时长分摊基线与 ASR 的差异只记为提示。
+bridge 默认已传 `keep_alive:90s`。实测 `OLLAMA_MAX_LOADED_MODELS=1` 时，VLM → LLM → VLM 的驻留列表依次只含当前模型，返回 VLM 仍需重新加载。同机设为 2 时，LLM 首次调用后两模型同时驻留，返回 VLM 的单帧请求由 6.75 s 降到 2.51 s。Rust 可在内存足够的设备保留该配置。Rust 直接启动的 Ollama 由 Rust 管理退出和子进程回收。
 
-四条实际 TTS 声线、四档语速共 512 个边界，平均绝对误差 14.73 ms，P95 8.83 ms，最大 720.00 ms。Piper 单声线和长样本的 P95 仍高于 100 ms。见[字幕对齐调研与基准](RESEARCH-subtitle.md)。
+### 定稿字幕对齐与推理复用
+
+字幕使用本机 faster-whisper、拼音加权的全局单调匹配和 FFmpeg 近邻静音。局部恢复要求部分文本证据、相邻的可靠锚点与唯一候选停顿窗，恢复得到的 `partialAnchor` 仍要求人工复核。无法定位的 cue 继续使用 `durationWeighted`。正文和断行位置分开保存，自动分段每行最多 18 个全宽列、每 cue 最多两行。显示时长按 SRT 的毫秒值计算。低于 0.6 秒或超过 12 字/秒标记 `displayWarning`，提交过快的文案仍需编辑或留出更多时间。
+
+复跑固定的 ASR 结果与声学参考，覆盖 4 声线 × 4 语速和 60 秒重复口播。误差统计使用 cue 的开始与结束边界。
+
+| 样本 | 平均误差（ms） | P95（ms） | 最大误差（ms） | 未锚定 |
+|---|---:|---:|---:|---:|
+| 256 cues 全矩阵 | 14.73 → 11.60 | 8.83 → 7.54 | 720.00 → 720.00 | 26 → 5 |
+| Piper 64 cues | 36.38 → 23.89 | 210.54 → 170.92 | 652.92 → 652.92 | 12 → 1 |
+| 重复口播 28 cues | 39.09 → 16.69 | 238.13 → 129.75 | 608.54 → 159.13 | 6 → 1 |
+
+ASR 单任务仍使用可终止的模型子进程。引擎进程内以音频 SHA-256、模型文件版本和解码选项复用词时码，最多 8 MiB。另有 4 MiB 缓存复用相同音频、文案、词时码和时间映射的对齐结果。Piper 和 Kokoro 分别缓存最多 16 MiB 原始合成音频，声线、文案、发音规则、合成参数和模型文件变更会区分缓存项。发布时各任务仍生成独立音频文件。缓存均随进程退出释放，可用 `.tmp/optimize/reuse.py` 复跑对齐和分段合成。已有导出从调用方接收审批通过的 cues 并重复使用；sidecar 导出本身无需再次转写。
+
+本机重复请求实测，短音频和 60 秒音频包含媒体探测、ASR、对齐和 SRT，配音为相同两句的三次重复中位数。
+
+| 重复请求 | 优化前 | 优化后 |
+|---|---:|---:|
+| 短音频字幕 | 1.737 s | 0.064 s |
+| 60 秒音频字幕 | 9.915 s | 0.071 s |
+| Piper 合成 | 1.244 s | 0.069 s |
+| Kokoro 合成 | 2.920 s | 0.070 s |
+
+同一次进程的两次 SRT 相同。短、长音频的首次字幕在优化后分别为 1.861 s、10.633 s。该轮累计测得引擎峰值 RSS 97.75 → 97.92 MiB，子进程峰值 RSS 1,133.03 → 1,124.61 MiB，缓存上限不计入该小样本实测的瞬时峰值。
+
+### 本机任务清理与云端隐私
+
+带流式进度的命令遇到停滞会终止进程组；总时限和主动取消也会终止进程组。FFmpeg 重复输出相同时码不会重置看门狗。导出遇到停滞会丢弃未发布的成片并在原总时限内重试一次，再次停滞返回 `PROCESS_STALLED`。导出使用单滤镜线程，特定混音烧录路径限制源视频解码线程，编码保留独立线程。暂存目录在正常成功、失败及取消的退出路径自动回收。启动回收覆盖同卷工作暂存；跨卷硬崩溃遗留的产物旁目录需由对应存储管理者回收。网络中断和取消可保留用于恢复的下载检查点；恢复前复核来源、格式、当前资源验证器和记录，信息缺失或变化时重新下载。模型下载前检查剩余空间，支持 Range、摘要发布和活动推理共享锁。`scripts/check_model_manifest.py` 检查版本、来源、许可字段与文件声明，Huayan 的数据集许可仍待核实。
+
+云端请求仅包含指定模型、系统指令和任务所需素材。文案请求携带画面简述、授权备注、草稿及字数预算，视觉请求携带本段时码和采样 JPEG。sidecar 的云端传输在内存中构造请求，日志和临时文件不记录云端请求正文或密钥。模型供应商的处理和保留策略以其实际配置为准。成功响应可带 `cloudUsage`，沿用供应商返回的 `prompt_tokens`、`completion_tokens`、`total_tokens`，视觉结果同时报告逐段及任务合计。缺失字段省略，任务合计只包含每条成功云端推理都上报的字段。HTTP 429 在总体时限内遵守 `Retry-After`，最多重试两次。上游仍可能对请求计费，sidecar 返回 token 用量，金额由实际账单确认。
+
+本轮使用既有运行时和 Python 标准库。执行 `.venv/bin/pytest -q` 可验证 stall/总时限/取消、父进程退出、环境脱敏、Range 中断续传、读写互斥、字幕显示、缓存失效与云端回环桩。原始基准及测试日志保存在 `.tmp/optimize/`。
 
 ### 冻结版辅助运行时安装
 

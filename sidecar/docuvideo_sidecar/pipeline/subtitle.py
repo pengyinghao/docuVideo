@@ -1,6 +1,8 @@
+from hashlib import sha256
 import json
 import math
 import os
+import shutil
 import sys
 from importlib.util import find_spec
 import re
@@ -11,10 +13,12 @@ from ..contracts import US, local_file, seconds_to_us
 from ..errors import SidecarError, require
 from ..models import models_root
 from ..media.edl import from_request, map_interval, source_to_output
-from ..runner import CommandFailed, ProcessRunner
+from ..runner import CommandFailed, ProcessRunner, check_cancel
+from .cache import ByteCache, file_revision
+from .ingest import fingerprint
 from .providers import provider_error
 from .script import speech_char_count
-from .subtitle_layout import cue_texts, refine_boundaries, silence_intervals
+from .subtitle_layout import cue_texts, recover_boundaries, refine_boundaries, silence_intervals, subtitle_lines
 from .subtitle_match import align_tokens, match_text, word_bounds
 
 
@@ -47,11 +51,12 @@ def whisper_files_present(model):
 
 
 class FasterWhisperProvider:
-    def __init__(self, model_path, model="", python="", *, reset_context=False):
+    def __init__(self, model_path, model="", python="", *, reset_context=False, cache=None):
         self.path = model_path
         self.model = model
         self.python = python or sys.executable
         self.reset_context = reset_context
+        self.cache = cache if cache is not None else ByteCache(8 * 1024 * 1024)
 
     @property
     def model_path(self):
@@ -74,17 +79,36 @@ class FasterWhisperProvider:
         return True
 
     def transcribe(self, path, cancel_event=None):
-        require(self.ready(), "Download the faster-whisper model and install the local ASR runtime", "MODEL_MISSING")
+        check_cancel(cancel_event)
+        model, audio = self.model_path, local_file(path)
+        require(whisper_files_present(model), "Download the faster-whisper model and install the local ASR runtime",
+                "MODEL_MISSING")
+        interpreter = shutil.which(self.python)
+        require(interpreter, "ASR runtime unavailable", "MODEL_MISSING")
         try:
-            command = [self.python, "-m", "docuvideo_sidecar.asr_worker",
-                       str(self.model_path.resolve()), str(local_file(path))]
+            revisions = tuple(file_revision(model / name) for name in ASR_FILES)
+            audio_revision = file_revision(audio)
+            key = (fingerprint(audio, cancel_event), revisions, file_revision(Path(interpreter)),
+                   self.reset_context)
+            data = self.cache.get(key)
+            if data is not None and file_revision(audio) == audio_revision:
+                check_cancel(cancel_event)
+                return json.loads(data)
+            require(self.ready(), "Download the faster-whisper model and install the local ASR runtime",
+                    "MODEL_MISSING")
+            command = [self.python, "-B", "-m", "docuvideo_sidecar.asr_worker", str(model.resolve()), str(audio)]
             if self.reset_context:
                 command.append("--reset-context")
             data = ProcessRunner()(command, timeout=180, cancel_event=cancel_event,
                                    missing_code="MODEL_MISSING",
                                    env=os.environ | {"HF_HUB_OFFLINE": "1", "HF_HOME": str(
                                        models_root() / "asr/.hf")})
-            return json.loads(data)
+            result = json.loads(data)
+            if file_revision(audio) == audio_revision and revisions == tuple(
+                file_revision(model / name) for name in ASR_FILES
+            ):
+                self.cache.put(key, data, cancel_event)
+            return result
         except CommandFailed as exc:
             raise provider_error(exc.stderr) from exc
         except (ValueError, OSError, MemoryError) as exc:
@@ -155,7 +179,7 @@ def sync_review(baseline, cues, transcription, offset, anchored):
                 errors.extend(round(abs(cue[key] - (matches[0][key] + offset)) * 1000, 3)
                               for key in ("start", "end"))
     errors.sort()
-    trusted = fully_anchored and all(cue["confidence"] >= .6 for cue in cues)
+    trusted = fully_anchored and all(cue["confidence"] >= .6 and not cue.get("partialAnchor") for cue in cues)
     max_error = max(errors, default=0) if trusted else None
     return {
         "matchedCueCount": anchored,
@@ -175,7 +199,7 @@ def sync_review(baseline, cues, transcription, offset, anchored):
     }
 
 
-def anchor_to_asr(cues, transcription, offset, duration, *, forced=False, cancel_event=None):
+def anchor_to_asr(cues, transcription, offset, duration, *, forced=False, cancel_event=None, partial=None):
     """Map finalized text to monotonic ASR word boundaries."""
     chars, bounds, probabilities = word_bounds(transcription, duration)
     texts = [match_text(cue["text"]) for cue in cues]
@@ -186,6 +210,14 @@ def anchor_to_asr(cues, transcription, offset, duration, *, forced=False, cancel
         pairs = [mapping.get(n) for n in range(cursor, cursor + len(text))]
         cursor += len(text)
         evidence = [pair for pair in pairs if pair is not None and pair[1] != 5]
+        if partial is not None and len(evidence) >= min(3, len(text)):
+            evidence_start, evidence_end = evidence[0][0], evidence[-1][0]
+            if (len(evidence) >= max(3, len(text) * .35)
+                    and evidence_end - evidence_start <= len(text) + 2
+                    and sum(probabilities[j] for j, _ in evidence) >= .65 * len(evidence)):
+                mapped = [pair[0] for pair in pairs if pair is not None]
+                partial[i] = (bounds[mapped[0]][0] + offset, bounds[mapped[-1]][1] + offset,
+                              bounds[evidence_start][0] + offset, bounds[evidence_end][1] + offset)
         if not evidence or not pairs[0] or not pairs[-1]:
             continue
         first, last = pairs[0][0], pairs[-1][0]
@@ -245,7 +277,7 @@ def anchor_to_asr(cues, transcription, offset, duration, *, forced=False, cancel
 
 
 
-def align_segment(media, payload, *, provider=None, cancel_event=None):
+def align_segment(media, payload, *, provider=None, cancel_event=None, cache=None):
     require(payload.get("confirmed") is True, "Confirmed original script required", "INVALID_TRANSITION")
     path = payload.get("audioPath")
     duration = payload.get("audioDuration")
@@ -295,11 +327,27 @@ def align_segment(media, payload, *, provider=None, cancel_event=None):
                                               for word in cue.get("words", [])]}
                              for cue in transcription]
         baseline = cues.copy()
-        anchored = anchor_to_asr(cues, transcription, offset, duration, forced=forced,
-                                 cancel_event=cancel_event)
-        if anchored and path:
-            refine_boundaries(cues, silence_intervals(media, path, source_duration, cancel_event),
-                              offset, duration, speed)
+        key, cached = None, None
+        if cache is not None and path:
+            audio_revision = file_revision(local_file(path))
+            key = (fingerprint(path, cancel_event),
+                   sha256(json.dumps([cues, transcription], ensure_ascii=False).encode()).digest(),
+                   speed, duration, offset, forced)
+            if file_revision(local_file(path)) == audio_revision:
+                cached = cache.get(key)
+        if cached is not None:
+            check_cancel(cancel_event)
+            cues, anchored = json.loads(cached)
+        else:
+            partial = {}
+            anchored = anchor_to_asr(cues, transcription, offset, duration, forced=forced,
+                                     cancel_event=cancel_event, partial=partial)
+            if anchored and path:
+                intervals = silence_intervals(media, path, source_duration, cancel_event)
+                refine_boundaries(cues, intervals, offset, duration, speed)
+                anchored += recover_boundaries(cues, intervals, partial, offset, speed, forced)
+            if key is not None and file_revision(local_file(path)) == audio_revision:
+                cache.put(key, json.dumps([cues, anchored], ensure_ascii=False).encode(), cancel_event)
         review = sync_review(baseline, cues, transcription, offset, anchored)
         transcription = [cue | {"start": round(cue["start"] + offset, 6),
                                 "end": round(cue["end"] + offset, 6),
@@ -320,9 +368,9 @@ def align_segment(media, payload, *, provider=None, cancel_event=None):
         minimum_end = round(cue["start"] + .6, 6)
         if .56 <= display < .6 and minimum_end <= window_end and "end" in cue.get("acousticBoundaries", ()):
             cue["end"] = minimum_end
-            display = .6
         cue.update({key + "Ms": _milliseconds(cue[key]) for key in ("start", "end")})
-        if display < .6 or speech_char_count(cue["text"]) > 12 * display:
+        display_ms = cue["endMs"] - cue["startMs"]
+        if display_ms < 600 or speech_char_count(cue["text"]) * 1000 > 12 * display_ms:
             cue["displayWarning"] = True
     if forced:
         result["forcedAlignment"] = {"anchoredCueCount": anchored,
@@ -362,7 +410,8 @@ def srt(cues, *, max_duration=None):
         line_break = cue.get("lineBreak")
         if type(line_break) is int and 0 < line_break < len(text):
             text = text[:line_break] + "\n" + text[line_break:]
-        text = "\n".join(line.strip() for line in text.splitlines() if line.strip())
+        text = "\n".join(part.strip() for line in text.splitlines()
+                         for part in subtitle_lines(line) if part.strip())
         require(text, "Subtitle text is empty")
         blocks.append(f"{index}\n{_timecode(start)} --> {_timecode(end)}\n{text}\n")
         last_end = end

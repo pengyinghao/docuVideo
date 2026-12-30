@@ -12,7 +12,7 @@ from threading import Event, Lock, Thread
 from urllib.parse import parse_qs, urlsplit
 
 from .errors import SidecarError, require
-from .models import default_model, models_root, ollama_directory, ollama_imported, ollama_manifest
+from .models import change_model, default_model, models_root, ollama_directory, ollama_imported, ollama_manifest
 from .pipeline.providers import local_request, provider_error
 from .runner import check_cancel
 
@@ -147,7 +147,7 @@ class OllamaBridge:
             try:
                 response = local_request(self.base + "/api/chat", {
                     "model": tag, "stream": False, "format": schema, "think": False,
-                    "keep_alive": "90s", "options": {"temperature": 0, "num_ctx": 6144 if images else 4096,
+                    "keep_alive": os.environ.get("DOCUVIDEO_OLLAMA_KEEP_ALIVE", "90s"), "options": {"temperature": 0, "num_ctx": 6144 if images else 4096,
                                             "num_predict": 640 if images else 384},
                     "messages": [{"role": "system", "content": system}, message],
                 }, timeout=70, cancel_event=cancel, work_dir=self.work)
@@ -166,10 +166,12 @@ class OllamaBridge:
         raise failure
 
 
-def serve(port):
+def serve(port, *, parent_pid=None):
+    from .lifecycle import clean_task_scratch, service_lifetime
     from .server import Handler
 
     bridge = OllamaBridge()
+    clean_task_scratch(bridge.work, float(os.environ.get("DOCUVIDEO_TASK_SCRATCH_RETENTION_HOURS", "24")))
 
     class BridgeHandler(Handler):
         def _route(self):
@@ -209,7 +211,9 @@ def serve(port):
             watcher = Thread(target=watch_client, daemon=True)
             watcher.start()
             try:
-                self._json(200, bridge.infer(body["operation"], body["model"], body["input"], cancel))
+                with change_model(bridge.models_root, shared=True):
+                    result = bridge.infer(body["operation"], body["model"], body["input"], cancel)
+                self._json(200, result)
             except SidecarError as exc:
                 status = {"MODEL_MISSING": 404, "MEMORY_INSUFFICIENT": 507,
                           "INFERENCE_UNAVAILABLE": 503, "CANCELLED": 409}.get(exc.code, 400)
@@ -219,6 +223,12 @@ def serve(port):
                 done.set()
                 watcher.join()
 
-    with ThreadingHTTPServer(("127.0.0.1", port), BridgeHandler) as server:
+    parent_pid = os.getppid() if parent_pid is None else parent_pid
+    class BridgeServer(ThreadingHTTPServer):
+        daemon_threads = False
+
+    with BridgeServer(("127.0.0.1", port), BridgeHandler) as server, service_lifetime(
+        server, parent_pid=parent_pid,
+    ):
         print(f"docuvideo-bridge listening on http://127.0.0.1:{server.server_port}", flush=True)
         server.serve_forever()

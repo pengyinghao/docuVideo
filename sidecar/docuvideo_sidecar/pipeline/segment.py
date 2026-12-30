@@ -1,4 +1,5 @@
 import base64
+from collections import Counter
 import hashlib
 from uuid import uuid4
 
@@ -6,7 +7,7 @@ from ..contracts import number
 from ..errors import SidecarError, require
 from ..runner import check_cancel
 from .ingest import fingerprint
-from .providers import infer_with_cancel
+from .providers import infer_with_cancel, token_usage
 
 
 def _difference(first, second):
@@ -39,7 +40,7 @@ def group_scenes(samples, duration):
     return groups
 
 
-DEFAULT_MAX_MODEL_SEGMENTS = 6
+DEFAULT_MAX_MODEL_SEGMENTS = 8
 
 
 def segment_video(media, path, provider=None, *, material_id=None, sample_interval=1,
@@ -66,6 +67,8 @@ def segment_video(media, path, provider=None, *, material_id=None, sample_interv
             )))
     revision = uuid4().hex
     result = []
+    cloud_usage = Counter()
+    complete_usage_fields = {"prompt_tokens", "completion_tokens", "total_tokens"}
     seen = set()
     for index, (start, end, frames) in enumerate(groups):
         check_cancel(cancel_event)
@@ -112,6 +115,12 @@ def segment_video(media, path, provider=None, *, material_id=None, sample_interv
                 for key in ("inferenceSource", "fallbackError"):
                     if key in visual:
                         suggestion[key] = visual[key]
+                if visual.get("inferenceSource") == "cloud":
+                    usage = token_usage({"usage": visual.get("cloudUsage")})
+                    if usage:
+                        suggestion["cloudUsage"] = usage
+                    cloud_usage.update(usage)
+                    complete_usage_fields.intersection_update(usage)
                 if isinstance(visual.get("routedFrom"), str):
                     suggestion["routedFrom"] = visual["routedFrom"]
             except SidecarError as exc:
@@ -127,4 +136,6 @@ def segment_video(media, path, provider=None, *, material_id=None, sample_interv
         })
         if progress:
             progress("segment", (index + 1) / len(groups) * 99, "Analyzed visual segment")
-    return {"revisionId": revision, "sourceDuration": duration, "segments": result}
+    totals = {key: value for key, value in cloud_usage.items() if key in complete_usage_fields}
+    return {"revisionId": revision, "sourceDuration": duration, "segments": result,
+            **({"cloudUsage": totals} if totals else {})}

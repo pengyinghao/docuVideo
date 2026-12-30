@@ -2,11 +2,10 @@ import argparse
 import hmac
 import json
 import logging
-import signal
+import os
 from functools import partial
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
 from urllib.parse import parse_qs, quote, urlsplit
 
 from . import __version__
@@ -14,9 +13,11 @@ from .callback import RustCallback
 from .config import Config
 from .contracts import bind_request
 from .errors import SidecarError, require
+from .lifecycle import clean_task_scratch, service_lifetime
 from .media.edl import from_request, output_to_source, source_to_output
 from .media.ffmpeg import Media
-from .models import delete_model, download_model, list_models, verify_model
+from .models import change_model, delete_model, download_model, list_models, verify_model
+from .pipeline.cache import ByteCache
 from .pipeline.export import export_package
 from .pipeline.ingest import Ingest
 from .pipeline.providers import CloudProvider, LocalHTTPProvider, RoutedProvider
@@ -40,9 +41,11 @@ def operations(media, cloud=None):
     piper = PiperProvider(config, media)
     tts = LocalTTSProvider(config.tts_url)
     kokoro = KokoroProvider(config, media)
-    asr = FasterWhisperProvider(config.whisper_path, config.asr_model, config.asr_python)
+    asr_cache = ByteCache(8 * 1024 * 1024)
+    alignment_cache = ByteCache(4 * 1024 * 1024)
+    asr = FasterWhisperProvider(config.whisper_path, config.asr_model, config.asr_python, cache=asr_cache)
     subtitle_asr = FasterWhisperProvider(config.whisper_path, config.asr_model, config.asr_python,
-                                        reset_context=True)
+                                        reset_context=True, cache=asr_cache)
 
     def voice_provider(voice_id, rights_approved):
         if voice_id == DEFAULT_VOICE:
@@ -113,7 +116,8 @@ def operations(media, cloud=None):
                           cancel_event=cancel)
 
     def subtitle(payload, _progress, cancel):
-        result = align_segment(media, payload, provider=subtitle_asr, cancel_event=cancel)
+        result = align_segment(media, payload, provider=subtitle_asr, cancel_event=cancel,
+                               cache=alignment_cache)
         return result | {"srt": srt(result["cues"])}
 
     def model_operation(operation):
@@ -125,6 +129,12 @@ def operations(media, cloud=None):
                 code = "CHECKSUM_MISMATCH" if result["invalidFiles"] else "MODEL_MISSING"
                 raise SidecarError(code, "Model verification failed", result)
             return result
+        return execute
+
+    def using_models(operation):
+        def execute(payload, progress, cancel):
+            with change_model(config.models_dir, shared=True):
+                return operation(payload, progress, cancel)
         return execute
 
     return {
@@ -150,15 +160,15 @@ def operations(media, cloud=None):
             p["path"], p["dest"], rights=p["rights"],
             known_fingerprints=p.get("knownFingerprints", ()), cancel_event=c,
         ),
-        "pipeline.segment": segment,
-        "pipeline.style": lambda p, progress, c: analyze_style(
+        "pipeline.segment": using_models(segment),
+        "pipeline.style": using_models(lambda p, progress, c: analyze_style(
             media, p, provider=asr, progress=progress, cancel_event=c,
-        ),
-        "pipeline.script": script,
-        "pipeline.voice": voice,
-        "pipeline.voiceRegenerate": voice,
+        )),
+        "pipeline.script": using_models(script),
+        "pipeline.voice": using_models(voice),
+        "pipeline.voiceRegenerate": using_models(voice),
         "pipeline.naturalness": lambda p, _, c: naturalness_check(media, p["path"], p.get("text", ""), c),
-        "pipeline.subtitle": subtitle,
+        "pipeline.subtitle": using_models(subtitle),
         "export": lambda p, progress, c: export_package(media, p, progress=progress, cancel_event=c),
     }
 
@@ -312,6 +322,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    parent_pid = os.getppid()
     logging.basicConfig(level=logging.INFO)
     config = Config.from_env()
     parser = argparse.ArgumentParser()
@@ -324,14 +335,14 @@ def main():
         from .bridge import serve
 
         try:
-            serve(8766 if args.port is None else args.port)
+            serve(8766 if args.port is None else args.port, parent_pid=parent_pid)
         except KeyboardInterrupt:
             pass
         return
     config = replace(config, port=config.port if args.port is None else args.port)
     config.work_dir.mkdir(parents=True, exist_ok=True)
-    with SidecarServer(config) as server:
-        signal.signal(signal.SIGTERM, lambda *_: Thread(target=server.shutdown, daemon=True).start())
+    clean_task_scratch(config.work_dir, config.task_scratch_retention_hours)
+    with SidecarServer(config) as server, service_lifetime(server, parent_pid=parent_pid):
         print(f"docuvideo-sidecar listening on http://127.0.0.1:{server.server_port}", flush=True)
         try:
             server.serve_forever()

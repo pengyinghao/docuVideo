@@ -112,3 +112,47 @@ def test_real_tts_matrix_regression():
     assert all(metrics[key] == 0 for key in ("outOfBounds", "overlap", "backwards", "nonpositive"))
     assert metrics["meanMs"] <= min(50, data["metrics"]["oldForced"]["meanMs"])
     assert metrics["p95Ms"] <= min(100, data["metrics"]["oldForced"]["p95Ms"])
+
+
+def test_repeated_partial_clause_uses_its_own_monotonic_acoustic_window(media, tmp_path, monkeypatch):
+    path = tmp_path / "speech.wav"
+    path.touch()
+    monkeypatch.setattr(media, "probe", lambda *_: {"duration": 12, "hasAudio": True, "hasVideo": False})
+    monkeypatch.setattr("docuvideo_sidecar.pipeline.subtitle.silence_intervals",
+                        lambda *_: [(1.4, 2), (3.4, 4), (5.4, 6), (7.4, 8), (9.4, 10)])
+    complete = "沿旧铁路向北。"
+    partial = "USB记录传回。"
+    text = (complete + partial + complete) * 2
+
+    class ASR:
+        def transcribe(self, *_):
+            return [{"text": phrase, "start": 2 * index + .05, "end": 2 * index + 1.35}
+                    for index, phrase in enumerate((complete, "记录传回", complete) * 2)]
+
+    result = align_segment(media, {"text": text, "audioPath": str(path), "confirmed": True,
+                                   "checkAsr": True, "alignment": "forced"}, provider=ASR())
+    cues = result["cues"]
+    assert "".join(cue["text"] for cue in cues) == text
+    assert [cue["start"] for cue in cues if cue.get("partialAnchor")] == [2, 8]
+    assert all(a["end"] <= b["start"] for a, b in zip(cues, cues[1:]))
+    assert result["syncReview"]["requiresManualReview"]
+    assert result["syncReview"]["hardThresholdExceeded"]
+
+
+def test_display_warning_uses_serialized_duration_and_two_line_wrap(media):
+    from docuvideo_sidecar.pipeline.script import speech_char_count
+    from docuvideo_sidecar.pipeline.subtitle_layout import LINE_WIDTH, _width
+
+    text = "清晨河面微微泛光列车经过山谷" * 4 + "AI2024传回样本。"
+    result = align_segment(media, {"text": text, "confirmed": True, "audioDuration": 2.001})
+    cues = result["cues"]
+    blocks = [block.splitlines() for block in srt(cues).strip().split("\n\n")]
+    assert "".join("".join(block[2:]) for block in blocks) == text
+    for cue, block in zip(cues, blocks, strict=True):
+        assert 1 <= len(block[2:]) <= 2
+        assert all(_width(line) <= LINE_WIDTH for line in block[2:])
+        shown_ms = cue["endMs"] - cue["startMs"]
+        assert cue.get("displayWarning", False) == (
+            shown_ms < 600 or speech_char_count("".join(block[2:])) * 1000 > 12 * shown_ms
+        )
+        assert srt([dict(cue, lineBreak=None)]) == srt([cue])

@@ -27,8 +27,14 @@ def endpoint():
             self.server.received.set()
             if self.server.block:
                 self.server.release.wait(3)
-            body = json.dumps({"choices": [{"message": {"content": self.server.content}}]}).encode()
-            self.send_response(self.server.status)
+            response = {"choices": [{"message": {"content": self.server.content}}]}
+            if self.server.usage is not None:
+                response["usage"] = self.server.usage
+            body = json.dumps(response).encode()
+            statuses = self.server.statuses
+            self.send_response(statuses.pop(0) if statuses else self.server.status)
+            if self.server.retry_after is not None:
+                self.send_header("Retry-After", self.server.retry_after)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             try:
@@ -41,6 +47,7 @@ def endpoint():
         server.content = '{"candidates":["清晨列车到站。"]}'
         server.received, server.release = Event(), Event()
         server.block = False
+        server.usage, server.statuses, server.retry_after = None, [], None
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -83,7 +90,7 @@ def test_cloud_env_gate_and_script_routing(endpoint, media, monkeypatch):
 
 @pytest.mark.parametrize(("status", "content", "code"), [
     (401, SECRET, "INFERENCE_UNAVAILABLE"),
-    (429, SECRET, "INFERENCE_UNAVAILABLE"),
+    (429, SECRET, "CLOUD_RATE_LIMITED"),
     (404, SECRET, "MODEL_MISSING"),
     (507, SECRET, "MEMORY_INSUFFICIENT"),
     (500, "out of memory " + SECRET, "MEMORY_INSUFFICIENT"),
@@ -137,4 +144,39 @@ def test_cloud_vision_and_local_priority(endpoint, monkeypatch):
     cloud_first = RoutedProvider(local, cloud, cloud_first=True, local_fallback=True)
     fallback = cloud_first.infer("script", {})
     assert fallback["inferenceSource"] == "local"
-    assert fallback["fallbackError"]["code"] == "INFERENCE_UNAVAILABLE"
+    assert fallback["fallbackError"]["code"] == "CLOUD_RATE_LIMITED"
+
+
+def test_cloud_reports_usage_after_retry_and_omits_unsupplied_usage(endpoint, media):
+    server, base = endpoint
+    server.statuses = [429, 200]
+    server.retry_after = "0"
+    server.usage = {"prompt_tokens": 32, "completion_tokens": 8, "total_tokens": 40,
+                    "provider_detail": "ignored"}
+    run = operations(media, CloudProvider(configure(base)))["pipeline.script"]
+    result = run(SCRIPT | {"useCloud": True}, None, None)
+    assert result["cloudUsage"] == {"prompt_tokens": 32, "completion_tokens": 8, "total_tokens": 40}
+    assert len(server.calls) == 2
+    server.usage = None
+    assert "cloudUsage" not in run(SCRIPT | {"useCloud": True}, None, None)
+
+
+def test_cloud_retry_after_longer_than_deadline(endpoint):
+    server, base = endpoint
+    server.status, server.retry_after = 429, "300"
+    with pytest.raises(SidecarError) as error:
+        CloudProvider(configure(base), timeout=1).infer("script", {})
+    assert error.value.code == "CLOUD_RATE_LIMITED"
+    assert len(server.calls) == 1
+
+
+def test_cloud_segment_task_sums_only_reported_totals(endpoint, media, source):
+    from docuvideo_sidecar.pipeline.segment import segment_video
+
+    server, base = endpoint
+    server.content = '{"reasonType":"keep","reason":"样片","sceneSummary":"测试画面","confidence":0.8}'
+    server.usage = {"prompt_tokens": 100, "completion_tokens": 9, "total_tokens": 109}
+    cloud = CloudProvider(configure(base))
+    result = segment_video(media, source, cloud, max_model_segments=0, allow_fallback=False)
+    assert result["cloudUsage"] == {key: value * len(server.calls) for key, value in server.usage.items()}
+    assert all(segment["cloudUsage"] == server.usage for segment in result["segments"])

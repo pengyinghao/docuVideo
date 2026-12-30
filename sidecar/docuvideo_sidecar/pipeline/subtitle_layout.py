@@ -15,7 +15,7 @@ def _width(text):
                2 if unicodedata.east_asian_width(c) in "FWA" else 1 for c in text)
 
 
-def _lines(text):
+def subtitle_lines(text):
     line = ""
     for match in WORD.finditer(text):
         token = match[0]
@@ -39,7 +39,7 @@ def cue_texts(text):
         clause = text[start:end]
         if not any(char.isalnum() for char in clause):
             continue  # Retain standalone punctuation/space with the next cue.
-        lines = list(_lines(clause))
+        lines = list(subtitle_lines(clause))
         for i in range(0, len(lines), 2):
             chunk = lines[i:i + 2]
             yield "".join(chunk), len(chunk[0]) if len(chunk) == 2 else None
@@ -130,3 +130,45 @@ def _set_edge(cue, key, value, max_shift):
     if .0005 < abs(cue[key] - value) <= max_shift and end - start >= .02:
         cue[key] = round(value, 6)
         cue.setdefault("acousticBoundaries", []).append(key)
+
+
+def recover_boundaries(cues, intervals, partial, offset, speed, forced):
+    """Recover a single weak cue between strong anchors using its aligned text and two pauses."""
+    gaps = [(offset + a / speed, offset + b / speed) for a, b in intervals if a < b]
+    gap_starts = [a for a, _ in gaps]
+    recovered = 0
+    for index in range(1, len(cues) - 1):
+        left, cue, right = cues[index - 1:index + 2]
+        if (index not in partial or cue["timingSource"] != "durationWeighted"
+                or any(adjacent["timingSource"] == "durationWeighted" or adjacent.get("partialAnchor")
+                       for adjacent in (left, right))):
+            continue
+        start, end, first, last = partial[index]
+        # Compare the global monotonic match with the acoustic gaps. Allow a
+        # small edge correction for uncertain ASR word boundaries.
+        left_window = bisect_left(gap_starts, left["end"] - .55 / speed)
+        right_window = bisect_left(gap_starts, end - .15 / speed)
+        before = [(a, b) for a, b in gaps[left_window:bisect_left(gap_starts, left["end"] + .55 / speed)]
+                  if -.65 <= (b - start) * speed <= .15 and b <= first + .15 / speed
+                  and (a - left["start"]) >= .2 / speed]
+        after = [(a, b) for a, b in gaps[right_window:bisect_left(gap_starts, end + .6 / speed)]
+                 if abs(b - right["start"]) * speed <= .55 and a >= last - .15 / speed
+                 and (right["end"] - b) >= .2 / speed]
+        candidates = [(abs(b - start) + abs(c - end) +
+                       .45 * (abs(a - left["end"]) + abs(d - right["start"])),
+                       a, b, c, d)
+                      for a, b in before for c, d in after if c - b >= .2 / speed]
+        if not candidates:
+            continue
+        candidates.sort()
+        _, a, b, c, d = candidates[0]
+        # Repeated text still needs an unambiguous local acoustic window.
+        if len(candidates) > 1 and candidates[1][0] - candidates[0][0] < .045 / speed:
+            continue
+        _set_edge(left, "end", a, .56 / speed)
+        _set_edge(right, "start", d, .56 / speed)
+        cue.update(start=round(b, 6), end=round(c, 6), confidence=.6, needsReview=True,
+                   timingSource="forcedAsr" if forced else "asrAnchor", partialAnchor=True,
+                   acousticBoundaries=["start", "end"])
+        recovered += 1
+    return recovered

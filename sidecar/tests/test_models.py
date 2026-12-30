@@ -354,3 +354,19 @@ def test_cancel_during_transfer_resumes_range(tmp_path, weights, monkeypatch):
     assert (tmp_path / (model["files"][0]["path"] + ".part")).read_bytes() == data[:8]
     assert models.download_model("tiny", tmp_path)["sha256Verified"]
     assert control["ranges"] == [None, "bytes=8-", None]
+
+
+def test_model_delete_rejects_active_reader(tmp_path, weights):
+    with models.change_model(tmp_path, shared=True):
+        with pytest.raises(SidecarError) as error:
+            models.delete_model("tiny", tmp_path)
+    assert error.value.code == "MODEL_IN_USE"
+
+
+def test_model_disk_preflight_does_not_contact_server(tmp_path, weights, monkeypatch):
+    _model, _data, control = weights
+    monkeypatch.setattr(models.shutil, "disk_usage", lambda _: type("Usage", (), {"free": 0})())
+    with pytest.raises(SidecarError) as error:
+        models.download_model("tiny", tmp_path)
+    assert error.value.code == "DISK_FULL"
+    assert not control["ranges"]

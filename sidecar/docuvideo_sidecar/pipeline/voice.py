@@ -1,10 +1,10 @@
+from hashlib import sha256
 import json
 import math
 import os
 import shutil
 import sys
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Protocol
 from urllib.error import HTTPError, URLError
 
@@ -12,8 +12,10 @@ from ..callback import loopback_post
 from ..contracts import number
 from ..errors import SidecarError, require
 from ..media.ffmpeg import publish_file
-from ..models import manifest, model_status, safe_path
+from ..models import all_files, manifest, model_status, safe_path
+from ..lifecycle import staging_directory
 from ..runner import CommandFailed, ProcessRunner, check_cancel
+from .cache import ByteCache, file_revision
 from .providers import provider_error
 
 DEFAULT_VOICE = "voice-docu-male"
@@ -96,6 +98,7 @@ class PiperProvider:
     def __init__(self, config, media=None):
         self.config = config
         self.media = media
+        self.cache = ByteCache(16 * 1024 * 1024)
         self.model = Path(config.piper_model).expanduser().resolve() if config.piper_model else None
 
     def executable(self):
@@ -108,44 +111,55 @@ class PiperProvider:
             binary = shutil.which(str(Path(self.config.asr_python).expanduser().parent / "piper"))
         return binary
 
-    def ready(self):
-        if self.model is None:
-            return False
+    def resources(self):
         directory = self.model.parent
         bert = directory / "g2pW/bert"
         if not bert.is_dir():  # Older explicitly configured Piper directory.
             bert = directory / "bert"
-        return bool(self.executable() and all(path.is_file() for path in (
+        return (
             self.model, Path(str(self.model) + ".json"), bert / "vocab.txt", bert / "config.json", bert / "tokenizer_config.json",
             *(directory / "g2pW" / name for name in
               ("g2pw.onnx", "config.py", "MONOPHONIC_CHARS.txt", "POLYPHONIC_CHARS.txt",
                "bopomofo_to_pinyin_wo_tune_dict.json", "char_bopomofo_dict.json",
                "bert-base-chinese_s2t_dict.txt")),
-        )))
+        )
+
+    def ready(self):
+        return bool(self.model and self.executable() and all(path.is_file() for path in self.resources()))
 
     def synthesize(self, text, voice_id, params, output, *, cancel_event=None):
         require(voice_id == self.voice_id and self.ready(), "Download the Piper Huayan model and install the local Piper runtime", "MODEL_MISSING")
+        check_cancel(cancel_event)
         text = apply_pronunciations(text, params)
+        executable = Path(self.executable()).resolve()
+        key = (sha256(text.encode("utf-8")).digest(), params.get("speed", 1), params.get("pauseMs", 0),
+               tuple(file_revision(path) for path in (executable, *self.resources())))
         # The caller controls the output basename, so reserve a dedicated workspace.
-        with TemporaryDirectory(dir=output.parent) as directory:
+        with staging_directory(self.config.work_dir, output.parent) as directory:
             source, wave = Path(directory) / "text.txt", Path(directory) / "voice.wav"
-            source.write_text(text, encoding="utf-8")
-            args = [str(Path(self.executable()).resolve()), "-m", str(self.model),
-                    "-i", str(source), "-f", str(wave), "--extra-models-dir", str(self.model.parent),
-                    "--length-scale", str(1 / params.get("speed", 1)),
-                    "--sentence-silence", str(params.get("pauseMs", 0) / 1000)]
-            env = os.environ | {"HF_HOME": str(self.config.models_dir / "tts/piper-huayan/hf"),
-                                "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
-                                "PYTHONDONTWRITEBYTECODE": "1"}
-            try:
-                self.media.run(args, cwd=self.model.parent, env=env, timeout=90,
-                               cancel_event=cancel_event, missing_code="MODEL_MISSING")
-            except CommandFailed as exc:
-                raise provider_error(exc.stderr) from exc
-            except SidecarError as exc:
-                if exc.code == "PROCESS_TIMEOUT":
-                    raise SidecarError("INFERENCE_UNAVAILABLE", "Piper synthesis timed out") from exc
-                raise
+            cached = self.cache.get(key)
+            if cached is not None:
+                wave.write_bytes(cached)
+            else:
+                source.write_text(text, encoding="utf-8")
+                args = [str(executable), "-m", str(self.model),
+                        "-i", str(source), "-f", str(wave), "--extra-models-dir", str(self.model.parent),
+                        "--length-scale", str(1 / params.get("speed", 1)),
+                        "--sentence-silence", str(params.get("pauseMs", 0) / 1000)]
+                env = os.environ | {"HF_HOME": str(self.config.models_dir / "tts/piper-huayan/hf"),
+                                    "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+                                    "PYTHONDONTWRITEBYTECODE": "1"}
+                try:
+                    self.media.run(args, cwd=self.model.parent, env=env, timeout=90,
+                                   cancel_event=cancel_event, missing_code="MODEL_MISSING")
+                except CommandFailed as exc:
+                    raise provider_error(exc.stderr) from exc
+                except SidecarError as exc:
+                    if exc.code == "PROCESS_TIMEOUT":
+                        raise SidecarError("INFERENCE_UNAVAILABLE", "Piper synthesis timed out") from exc
+                    raise
+                if wave.stat().st_size <= self.cache.max_bytes:
+                    self.cache.put(key, wave.read_bytes(), cancel_event)
             render_voice(self.media, wave, output, params.get("pitch", 0), 22050, cancel_event)
 
 
@@ -153,6 +167,7 @@ class KokoroProvider:
     def __init__(self, config, media=None):
         self.config = config
         self.media = media
+        self.cache = ByteCache(16 * 1024 * 1024)
         self.model = kokoro_model()
         self.voices = {voice["id"]: voice for voice in self.model["voices"]} if self.model else {}
         self.python = config.asr_python or ("" if getattr(sys, "frozen", False) else sys.executable)
@@ -170,25 +185,41 @@ class KokoroProvider:
         return True
 
     def synthesize(self, text, voice_id, params, output, *, cancel_event=None):
-        require(voice_id in self.voices and self.ready(),
-                "Download kokoro-zh and install the local sherpa-onnx runtime", "MODEL_MISSING")
+        check_cancel(cancel_event)
+        require(voice_id in self.voices and self.python and model_status(
+            self.config.models_dir, self.model, show_active=False,
+        )["installed"], "Download kokoro-zh and install the local sherpa-onnx runtime", "MODEL_MISSING")
         model_path = safe_path(self.config.models_dir, self.model["files"][0]["path"]).parent
-        with TemporaryDirectory(dir=output.parent) as directory:
+        request_data = {
+            "text": apply_pronunciations(text, params), "speakerId": self.voices[voice_id]["speakerId"],
+            "speed": params.get("speed", 1), "pauseMs": params.get("pauseMs"),
+        }
+        request_json = json.dumps(request_data, ensure_ascii=False)
+        revisions = tuple(file_revision(safe_path(self.config.models_dir, asset["path"]))
+                          for asset in all_files(self.model) if not asset.get("outputs"))
+        interpreter = shutil.which(self.python)
+        require(interpreter, "Kokoro runtime unavailable", "MODEL_MISSING")
+        key = (sha256(request_json.encode("utf-8")).digest(), revisions, file_revision(Path(interpreter)))
+        with staging_directory(self.config.work_dir, output.parent) as directory:
             request, wave = Path(directory) / "request.json", Path(directory) / "voice.wav"
-            request.write_text(json.dumps({
-                "text": apply_pronunciations(text, params), "speakerId": self.voices[voice_id]["speakerId"],
-                "speed": params.get("speed", 1), "pauseMs": params.get("pauseMs"),
-            }), encoding="utf-8")
-            try:
-                self.media.run([self.python, "-B", "-m", "docuvideo_sidecar.kokoro_worker",
-                                str(model_path), str(request), str(wave)], timeout=90,
-                               cancel_event=cancel_event, missing_code="MODEL_MISSING")
-            except CommandFailed as exc:
-                raise provider_error(exc.stderr) from exc
-            except SidecarError as exc:
-                if exc.code == "PROCESS_TIMEOUT":
-                    raise SidecarError("INFERENCE_UNAVAILABLE", "Kokoro synthesis timed out") from exc
-                raise
+            cached = self.cache.get(key)
+            if cached is not None:
+                wave.write_bytes(cached)
+            else:
+                require(self.ready(), "Install the local sherpa-onnx runtime", "MODEL_MISSING")
+                request.write_text(request_json, encoding="utf-8")
+                try:
+                    self.media.run([self.python, "-B", "-m", "docuvideo_sidecar.kokoro_worker",
+                                    str(model_path), str(request), str(wave)], timeout=90,
+                                   cancel_event=cancel_event, missing_code="MODEL_MISSING")
+                except CommandFailed as exc:
+                    raise provider_error(exc.stderr) from exc
+                except SidecarError as exc:
+                    if exc.code == "PROCESS_TIMEOUT":
+                        raise SidecarError("INFERENCE_UNAVAILABLE", "Kokoro synthesis timed out") from exc
+                    raise
+                if wave.stat().st_size <= self.cache.max_bytes:
+                    self.cache.put(key, wave.read_bytes(), cancel_event)
             render_voice(self.media, wave, output, params.get("pitch", 0), 24000, cancel_event)
 
 
@@ -247,7 +278,7 @@ def synthesize(media, segment, voice_id, params, out_path, provider, *, fallback
     require(path.suffix.lower() in (".wav", ".mp3"), "Voice output must be WAV or MP3")
     path.parent.mkdir(parents=True, exist_ok=True)
     require(not path.exists(), "Use a new segment revision output path", "INVALID_TRANSITION")
-    with TemporaryDirectory(dir=path.parent) as work:
+    with staging_directory(media.config.work_dir, path.parent) as work:
         staged = Path(work) / path.name
         check_cancel(cancel_event)
         def generate(preset, selected_provider):

@@ -11,7 +11,9 @@ from pathlib import Path
 
 def probe(command):
     try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=15, check=True)
+        env = {key: value for key, value in os.environ.items()
+               if key.upper() != "DOCUVIDEO_CLOUD_API_KEY"}
+        subprocess.run(command, capture_output=True, text=True, timeout=15, check=True, env=env)
     except FileNotFoundError:
         return "Executable not found"
     except subprocess.TimeoutExpired:

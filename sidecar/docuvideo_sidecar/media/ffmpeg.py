@@ -7,11 +7,12 @@ import sys
 from array import array
 from fractions import Fraction
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from time import monotonic
 
 from ..config import Config
 from ..contracts import local_file, number, seconds_to_us
 from ..errors import SidecarError, require
+from ..lifecycle import staging_directory
 from ..runner import ProcessRunner, check_cancel
 
 
@@ -76,7 +77,7 @@ class Media:
         dest = Path(output_dir).resolve()
         dest.parent.mkdir(parents=True, exist_ok=True)
         require(not dest.exists(), "Thumbnail directory already exists", "INVALID_TRANSITION")
-        with TemporaryDirectory(dir=dest.parent) as work:
+        with staging_directory(self.config.work_dir, dest.parent) as work:
             staged = Path(work) / "frames"
             staged.mkdir()
             results = []
@@ -172,7 +173,12 @@ class Media:
         require(not burn_subtitles or srt_file, "Burn-in requires an SRT")
         require(all(clip["srcOut"] <= info["duration"] + 0.000001 for clip in edl["clips"]),
                 "EDL exceeds source media duration")
-        args = ["-y", "-progress", "pipe:1", "-nostats", *self.local_input(source)]
+        args = ["-y", "-progress", "pipe:1", "-nostats"]
+        if burn_subtitles and narration_path and source_volume and len(edl["clips"]) > 1:
+            # This source fans out to mixed audio and multiple video trims.
+            # Avoid FFmpeg frame-thread scheduling freezes on this path.
+            args += ["-threads:v", "1"]
+        args += self.local_input(source)
         if narration_path:
             args += self.local_input(narration_path)
         bgm_index = 1 + bool(narration_path)
@@ -315,7 +321,8 @@ class Media:
             graph.append(audio_labels[0] + ",".join(audio_filters) + "[audio]")
 
         filtergraph = ";".join(graph)
-        args += ["-filter_complex", filtergraph, "-map", "[video]",
+        # Limit filter worker overhead. The encoder uses its own worker pool.
+        args += ["-filter_complex_threads", "1", "-filter_complex", filtergraph, "-map", "[video]",
                  "-c:v", "libx264", "-pix_fmt", "yuv420p", "-fps_mode", "passthrough",
                  "-enc_time_base", str(tick)]
         if audio_labels:
@@ -333,19 +340,36 @@ class Media:
         destination = Path(output).resolve()
         require(destination.suffix.lower() == ".mp4", "Render destination must be MP4")
         destination.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=destination.parent) as work:
+        with staging_directory(self.config.work_dir, destination.parent) as work:
             staged = Path(work) / "video.mp4"
             plan = self.build_render_plan(source, edl, staged, cancel_event=cancel_event, **options)
             if plan["stagedSubtitle"]:
                 shutil.copyfile(plan["stagedSubtitle"], Path(work) / "captions.srt")
 
+            reported = 0
+
             def on_line(line):
+                nonlocal reported
                 key, _, value = line.partition("=")
                 if progress and key == "out_time_us" and value.lstrip("-").isdigit():
-                    percent = 100 * int(value) / (plan["outputDuration"] * 1e6)
-                    progress("render", max(0, min(99, percent)), "Rendering video")
+                    percent = max(0, min(99, 100 * int(value) / (plan["outputDuration"] * 1e6)))
+                    if percent > reported:
+                        reported = percent
+                        progress("render", reported, "Rendering video")
 
-            self.ffmpeg(plan["args"], cancel_event=cancel_event, on_line=on_line, cwd=work)
+            deadline = monotonic() + 3600
+            for attempt in range(2):
+                try:
+                    self.ffmpeg(plan["args"], cancel_event=cancel_event, on_line=on_line, cwd=work,
+                                timeout=deadline - monotonic())
+                    break
+                except SidecarError as exc:
+                    if exc.code != "PROCESS_STALLED" or attempt:
+                        raise
+                    check_cancel(cancel_event)
+                    staged.unlink(missing_ok=True)
+                    if progress:
+                        progress("render", reported, "Retrying after FFmpeg progress stalled")
             info = self.validate_video(staged, cancel_event)
             require(info["frameRate"] == plan["frameRate"]
                     and info["nominalFrameRate"] == plan["frameRate"]

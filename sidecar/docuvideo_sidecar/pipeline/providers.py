@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import io
 import json
 from typing import Protocol
@@ -56,16 +58,15 @@ class LocalHTTPProvider:
 def local_request(url, payload, *, timeout, work_dir, cancel_event=None):
     """Use a cancellable local HTTP client without proxies, redirects or curl rc files."""
     from pathlib import Path
-    from tempfile import TemporaryDirectory
     from urllib.parse import urlsplit
 
+    from ..lifecycle import task_scratch
     from ..runner import CommandFailed, ProcessRunner
 
     target = urlsplit(url)
     require(target.scheme == "http" and target.hostname in ("127.0.0.1", "localhost", "::1")
             and not target.username and not target.password, "Expected a loopback HTTP endpoint")
-    Path(work_dir).mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=work_dir) as directory:
+    with task_scratch(work_dir) as directory:
         body = Path(directory) / "request.json"
         args = ["curl", "-q", "--silent", "--show-error", "--noproxy", "*", "--globoff",
                 "--max-time", str(timeout), "--max-filesize", str(8 * 1024 * 1024),
@@ -97,6 +98,24 @@ def infer_with_cancel(provider, operation, payload, cancel_event):
     if isinstance(provider, (LocalHTTPProvider, RoutedProvider, CloudProvider)):
         return provider.infer(operation, payload, cancel_event=cancel_event)
     return provider.infer(operation, payload)
+
+
+def retry_after(value, default):
+    try:
+        if value.isascii() and value.isdecimal():
+            return int(value)
+        date = parsedate_to_datetime(value)
+        return max(0, (date - datetime.now(timezone.utc)).total_seconds())
+    except (ValueError, TypeError, OverflowError):
+        return default
+
+
+def token_usage(response):
+    usage = response.get("usage")
+    if not isinstance(usage, dict):
+        return {}
+    return {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+            if type(usage.get(key)) is int and usage[key] >= 0}
 
 
 class CloudProvider:
@@ -157,13 +176,14 @@ class CloudProvider:
 
         def run():
             try:
-                content = self._complete(request, stopped, deadline)
+                content, usage = self._complete(request, stopped, deadline)
                 parsed = validate_result(operation, response_object(content), self.model)
                 values = parsed["candidates"] if operation == "script" else (
                     parsed["reason"], parsed["sceneSummary"], parsed["reasonType"])
                 require(all(self._key not in value for value in values),
                         "Cloud response contained a credential", "INFERENCE_UNAVAILABLE")
-                future.set_result(parsed | {"inferenceSource": "cloud"})
+                future.set_result(parsed | {"inferenceSource": "cloud"}
+                                  | ({"cloudUsage": usage} if usage else {}))
             except SidecarError as exc:
                 future.set_exception(exc)
             except MemoryError:
@@ -204,34 +224,46 @@ class CloudProvider:
 
         with requests.Session() as session:
             session.trust_env = False
-            with session.post(self.url, json=request, timeout=(min(5, self.timeout), self.timeout),
-                              headers={"Authorization": "Bearer " + self._key},
-                              stream=True, allow_redirects=False) as response:
-                status = response.status_code
-                error = {
-                    401: ("INFERENCE_UNAVAILABLE", "Cloud authentication failed"),
-                    403: ("INFERENCE_UNAVAILABLE", "Cloud access denied"),
-                    404: ("MODEL_MISSING", "Cloud model or endpoint unavailable"),
-                    429: ("INFERENCE_UNAVAILABLE", "Cloud rate limit exceeded"),
-                    507: ("MEMORY_INSUFFICIENT", "Cloud inference memory insufficient"),
-                }.get(status)
-                if error:
-                    raise SidecarError(*error)
-                data = bytearray()
-                for chunk in response.iter_content(chunk_size=8192):
-                    require(not stopped.is_set() and monotonic() < deadline,
-                            "Cloud inference timed out", "INFERENCE_UNAVAILABLE")
-                    require(len(data) + len(chunk) <= 1024 * 1024,
-                            "Cloud response exceeded size limit", "INFERENCE_UNAVAILABLE")
-                    data.extend(chunk)
-                if status != 200:
-                    if status >= 500 and provider_error(data.decode(errors="replace")).code == "MEMORY_INSUFFICIENT":
-                        raise SidecarError("MEMORY_INSUFFICIENT", "Cloud inference memory insufficient")
-                    raise SidecarError("INFERENCE_UNAVAILABLE", "Cloud endpoint rejected the request")
-                return json.loads(data)["choices"][0]["message"]["content"]
+            for attempt in range(3):
+                remaining = deadline - monotonic()
+                require(not stopped.is_set() and remaining > 0,
+                        "Cloud inference timed out", "INFERENCE_UNAVAILABLE")
+                with session.post(self.url, json=request, timeout=(min(5, remaining), remaining),
+                                  headers={"Authorization": "Bearer " + self._key},
+                                  stream=True, allow_redirects=False) as response:
+                    status = response.status_code
+                    if status == 429:
+                        delay = retry_after(response.headers.get("Retry-After", ""), .25 * 2 ** attempt)
+                        response.close()
+                        if attempt == 2 or delay >= deadline - monotonic():
+                            raise SidecarError("CLOUD_RATE_LIMITED", "Cloud rate limit exceeded")
+                        if stopped.wait(delay):
+                            raise SidecarError("CANCELLED", "Task cancelled")
+                        continue
+                    error = {
+                        401: ("INFERENCE_UNAVAILABLE", "Cloud authentication failed"),
+                        403: ("INFERENCE_UNAVAILABLE", "Cloud access denied"),
+                        404: ("MODEL_MISSING", "Cloud model or endpoint unavailable"),
+                        507: ("MEMORY_INSUFFICIENT", "Cloud inference memory insufficient"),
+                    }.get(status)
+                    if error:
+                        raise SidecarError(*error)
+                    data = bytearray()
+                    for chunk in response.iter_content(chunk_size=8192):
+                        require(not stopped.is_set() and monotonic() < deadline,
+                                "Cloud inference timed out", "INFERENCE_UNAVAILABLE")
+                        require(len(data) + len(chunk) <= 1024 * 1024,
+                                "Cloud response exceeded size limit", "INFERENCE_UNAVAILABLE")
+                        data.extend(chunk)
+                    if status != 200:
+                        if status >= 500 and provider_error(data.decode(errors="replace")).code == "MEMORY_INSUFFICIENT":
+                            raise SidecarError("MEMORY_INSUFFICIENT", "Cloud inference memory insufficient")
+                        raise SidecarError("INFERENCE_UNAVAILABLE", "Cloud endpoint rejected the request")
+                    result = json.loads(data)
+                    return result["choices"][0]["message"]["content"], token_usage(result)
 
 
-LOCAL_FAILURES = ("MODEL_MISSING", "MEMORY_INSUFFICIENT", "INFERENCE_UNAVAILABLE")
+RETRYABLE_INFERENCE_FAILURES = ("MODEL_MISSING", "MEMORY_INSUFFICIENT", "INFERENCE_UNAVAILABLE", "CLOUD_RATE_LIMITED")
 
 
 class RoutedProvider:
@@ -246,7 +278,7 @@ class RoutedProvider:
         try:
             return first.infer(operation, payload, cancel_event=cancel_event)
         except SidecarError as exc:
-            if exc.code not in LOCAL_FAILURES:
+            if exc.code not in RETRYABLE_INFERENCE_FAILURES:
                 raise
             if self.cloud_first:
                 if not self.local_fallback or not (self.local.url and self.local.model):
@@ -254,7 +286,7 @@ class RoutedProvider:
                 try:
                     result = second.infer(operation, payload, cancel_event=cancel_event)
                 except SidecarError as local_error:
-                    if local_error.code not in LOCAL_FAILURES:
+                    if local_error.code not in RETRYABLE_INFERENCE_FAILURES:
                         raise
                     raise exc from None
                 return result | {"inferenceSource": "local", "fallbackError": exc.as_dict()}

@@ -1,10 +1,13 @@
+import errno
 import fcntl
 import hashlib
 import json
+import os
 import random
 import re
+import shutil
+import stat
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
 from urllib.parse import parse_qs, urlsplit
@@ -13,13 +16,19 @@ from ..callback import NoRedirect
 from ..contracts import local_file, validate_id
 from ..errors import SidecarError, require
 from ..media.ffmpeg import publish_file
+from ..lifecycle import staging_directory
 from ..runner import CommandFailed, check_cancel
 
 
 def canonical_url(url):
-    parsed = urlsplit(url)
-    require(parsed.scheme == "https" and not parsed.username and not parsed.password
-            and parsed.port in (None, 443), "Expected a public HTTPS YouTube link")
+    require(isinstance(url, str), "Expected a public HTTPS YouTube link")
+    try:
+        parsed = urlsplit(url)
+        allowed = (parsed.scheme == "https" and not parsed.username and not parsed.password
+                   and parsed.port in (None, 443))
+    except ValueError:
+        allowed = False
+    require(allowed, "Expected a public HTTPS YouTube link")
     if parsed.hostname == "youtu.be":
         video_id = parsed.path.strip("/")
     elif parsed.hostname in ("youtube.com", "www.youtube.com", "m.youtube.com"):
@@ -58,10 +67,14 @@ def validate_rights(rights, *, platform=False):
 
 def resource_validator(url):
     """Probe signed YouTube media URLs without forwarding credentials or following redirects."""
-    parsed = urlsplit(url)
-    if (parsed.scheme != "https" or not parsed.hostname
-            or not parsed.hostname.endswith(".googlevideo.com") or parsed.port not in (None, 443)
-            or parsed.username or parsed.password):
+    try:
+        parsed = urlsplit(url)
+        allowed = (parsed.scheme == "https" and parsed.hostname
+                   and parsed.hostname.endswith(".googlevideo.com") and parsed.port in (None, 443)
+                   and not parsed.username and not parsed.password)
+    except ValueError:
+        return None
+    if not allowed:
         return None
     try:
         with build_opener(ProxyHandler({}), NoRedirect()).open(
@@ -82,6 +95,8 @@ def checkpoint_record(marker):
 
 def classify(stderr):
     message = stderr.lower()
+    if "max-filesize" in message or "maximum file size" in message:
+        return SidecarError("INGEST_SIZE_LIMIT", "Video exceeds the acquisition size limit")
     if any(term in message for term in ("429", "rate limit", "too many requests")):
         details = {"materialStatus": "waiting_upload"}
         retry_after = re.search(r"retry-after\s*[:=]\s*(\d+)", message)
@@ -108,6 +123,7 @@ class Ingest:
         self.timeout = timeout
         self.attempts = attempts
         self.max_bytes = max_bytes
+        self.file_limit = max_bytes if max_bytes is not None else media.config.ingest_max_bytes
 
     def _run(self, url, args, cancel_event, on_line=None, *, timeout=None):
         try:
@@ -123,16 +139,38 @@ class Ingest:
         except CommandFailed as exc:
             raise classify(exc.stderr) from exc
         except SidecarError as exc:
-            if exc.code == "PROCESS_TIMEOUT":
+            if exc.code in ("PROCESS_TIMEOUT", "PROCESS_STALLED"):
                 raise classify("Connection timed out") from exc
             raise
 
     def parse_url(self, url, cancel_event=None):
         url = canonical_url(url)
-        info = json.loads(self._run(url, ["--simulate", "--dump-single-json"], cancel_event))
+        info = self._metadata(self._run(url, ["--simulate", "--dump-single-json"], cancel_event))
         return {key: info.get(key) for key in (
             "id", "title", "duration", "thumbnail", "uploader", "license", "width", "height",
         )} | {"sourceUrl": url}
+
+    @staticmethod
+    def _metadata(raw):
+        try:
+            info = json.loads(raw)
+            if isinstance(info, dict):
+                return info
+        except (ValueError, UnicodeError):
+            pass
+        raise SidecarError("INGEST_FAILED", "Invalid acquisition metadata")
+
+    def _check_checkpoint_size(self, checkpoint):
+        total = 0
+        for item in checkpoint.iterdir():
+            if not item.name.startswith("video"):
+                continue
+            info = item.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                    "Unsafe acquisition checkpoint contents", "PATH_FORBIDDEN")
+            total += info.st_size
+            require(total <= self.file_limit, "Video exceeds the acquisition size limit", "INGEST_SIZE_LIMIT")
+
 
     def search(self, query, limit=10, *, project_id=None, cancel_event=None):
         require(isinstance(query, str) and 0 < len(query.strip()) <= 200
@@ -196,34 +234,56 @@ class Ingest:
         checkpoint = dest.with_name(f".{dest.name}.download")
         require(not checkpoint.is_symlink(), "Unsafe acquisition checkpoint", "PATH_FORBIDDEN")
         checkpoint.mkdir(exist_ok=True)
-        require(not any(item.is_symlink() for item in checkpoint.iterdir()),
-                "Unsafe acquisition checkpoint contents", "PATH_FORBIDDEN")
-        with (checkpoint / "active").open("a") as lock:
+        for item in checkpoint.iterdir():
+            info = item.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                    "Unsafe acquisition checkpoint contents", "PATH_FORBIDDEN")
+        fd = os.open(checkpoint / "active", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "rb") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 require(False, "Acquisition already running for destination", "INVALID_TRANSITION")
-            return self._download(url, dest, checkpoint, progress_cb, cancel_event,
-                                  known_fingerprints, resume_identity, known_raw_fingerprints)
+            require((checkpoint / "active").exists()
+                    and os.fstat(lock.fileno()).st_ino == (checkpoint / "active").lstat().st_ino
+                    and not dest.exists(), "Acquisition checkpoint has been replaced", "INVALID_TRANSITION")
+            try:
+                result = self._download(url, dest, checkpoint, progress_cb, cancel_event,
+                                        known_fingerprints, resume_identity, known_raw_fingerprints)
+            except SidecarError as exc:
+                if (exc.code not in ("CANCELLED", "INGEST_NETWORK", "INGEST_RATE_LIMITED")
+                        or not (isinstance(resume_identity, dict) and resume_identity.get("rangeSupported") is True
+                                and resume_identity.get("validator"))):
+                    shutil.rmtree(checkpoint, ignore_errors=True)
+                raise
+            except OSError as exc:
+                shutil.rmtree(checkpoint, ignore_errors=True)
+                if exc.errno == errno.ENOSPC:
+                    raise SidecarError("DISK_FULL", "Insufficient space for media") from exc
+                raise
+            shutil.rmtree(checkpoint, ignore_errors=True)
+            return result
 
     def _download(self, url, dest, checkpoint, progress, cancel, known, resume_identity, known_raw):
         marker, staged = checkpoint / "identity", checkpoint / "video"
         selector = ["-f", "bestvideo[acodec=none][protocol=https]"]
-        size_options = []
+        size_options = ["--max-filesize", str(self.file_limit)]
         if self.max_bytes is not None:
             selector = ["-f", "worstvideo[acodec=none][protocol=https]"]
-            size_options = ["--max-filesize", str(self.max_bytes)]
         for attempt in range(self.attempts):
             try:
                 check_cancel(cancel)
-                info = json.loads(self._run(url, [*selector, "--simulate", "--dump-single-json"], cancel))
-                require(info.get("url") and info.get("format_id") and info.get("acodec") == "none",
+                info = self._metadata(self._run(url, [*selector, "--simulate", "--dump-single-json"], cancel))
+                require(isinstance(info.get("url"), str) and info["url"].startswith("https://")
+                        and isinstance(info.get("format_id"), str) and info.get("acodec") == "none",
                         "Video-only direct format unavailable", "INGEST_UNAVAILABLE")
                 size = info.get("filesize")
                 if self.max_bytes is not None:
                     require(type(size) is int and 0 < size <= self.max_bytes,
                             "A known video-only size within the smoke-test limit is required",
                             "INGEST_SIZE_LIMIT")
+                require(type(size) is not int or size <= self.file_limit,
+                        "Video exceeds the acquisition size limit", "INGEST_SIZE_LIMIT")
                 expected = resume_identity.get("validator") if isinstance(resume_identity, dict) else None
                 resumable = (
                     isinstance(expected, str) and bool(expected)
@@ -236,18 +296,18 @@ class Ingest:
                 recorded_validator = recorded.get("validator")
                 verified = bool(actual and actual == expected
                                 and recorded_validator in (None, actual))
-                mismatch = bool((actual and not verified)
-                                or (recorded_validator and recorded_validator != expected))
                 identity = [url, info["url"], info["format_id"], info.get("filesize"), expected]
-                if not resumable or mismatch or recorded.get("identity") != identity:
+                if not verified or recorded.get("identity") != identity:
                     for item in checkpoint.glob("video*"):
                         item.unlink()
+                self._check_checkpoint_size(checkpoint)
                 marker.write_text(json.dumps({"identity": identity, "validator": actual or (
                     recorded_validator if recorded.get("identity") == identity else None
                 )}))
                 require(re.fullmatch(r"[A-Za-z0-9_.-]+", info["format_id"]), "Invalid video format")
 
                 def on_line(line):
+                    self._check_checkpoint_size(checkpoint)
                     match = re.fullmatch(r"transfer:\s*([\d.]+)%", line)
                     if progress and match:
                         progress("download", min(99, float(match[1])), "Receiving picture stream")
@@ -259,16 +319,19 @@ class Ingest:
                         "--progress-template", "download:transfer:%(progress._percent_str)s",
                         "-o", str(staged).replace("%", "%%"),
                     ], cancel, on_line)
+                self._check_checkpoint_size(checkpoint)
                 media = self.media.validate_video(staged, cancel)
                 require(not media["hasAudio"], "Retrieved file contains an audio stream", "INVALID_MEDIA")
                 # Strip container metadata and any ancillary tracks before publication.
-                with TemporaryDirectory(dir=checkpoint) as work:
+                with staging_directory(self.media.config.work_dir, checkpoint) as work:
                     cleaned = Path(work) / "picture.mkv"
                     self.media.ffmpeg([
                         *self.media.local_input(staged), "-map", f"0:{media['videoStreamIndex']}",
                         "-c:v", "copy", "-fflags", "+bitexact", "-map_metadata", "-1",
                         "-map_chapters", "-1", str(cleaned),
                     ], cancel_event=cancel)
+                    require(cleaned.stat().st_size <= self.file_limit,
+                            "Video exceeds the acquisition size limit", "INGEST_SIZE_LIMIT")
                     raw_digest = fingerprint(staged, cancel)
                     digest = fingerprint(cleaned, cancel)
                     require(digest not in known and raw_digest not in known_raw,
@@ -276,8 +339,6 @@ class Ingest:
                     media = self.media.validate_video(cleaned, cancel)
                     check_cancel(cancel)
                     publish_file(cleaned, dest)
-                staged.unlink()
-                marker.unlink()
                 return self._result(dest, digest, media, raw_digest, verified) | {
                     "sourceId": url.rsplit("=", 1)[-1], "validator": actual,
                 }
@@ -288,10 +349,6 @@ class Ingest:
                         raise
                     cancel.wait(max(retry_after, 2 ** attempt + random.uniform(0, 0.3)))
                     continue
-                if exc.code in ("DUPLICATE_ASSET", "INVALID_MEDIA"):
-                    for item in checkpoint.glob("video*"):
-                        item.unlink()
-                    marker.unlink(missing_ok=True)
                 raise
 
     def import_local(self, path, dest, *, rights, known_fingerprints=(), cancel_event=None):
@@ -300,7 +357,7 @@ class Ingest:
         media = self.media.validate_video(path, cancel_event)
         dest = Path(dest).resolve()
         dest.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=dest.parent) as work:
+        with staging_directory(self.media.config.work_dir, dest.parent) as work:
             staged = Path(work) / dest.name
             with path.open("rb") as source, staged.open("wb") as target:
                 while data := source.read(1024 * 1024):

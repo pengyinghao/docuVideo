@@ -192,3 +192,28 @@ def test_render_reordered_clips_real_pixels(media, tmp_path):
     assert b > 220 and r < 30
     r, _, b = center_rgb(5)
     assert r > 220 and b < 30
+
+
+def test_render_retries_one_stall_before_publishing(media, source, tmp_path, segments):
+    from pathlib import Path
+
+    expected_output = tmp_path / "retry.mp4"
+    attempts = []
+    progress = []
+
+    def runner(argv, **kwargs):
+        if "-progress" in argv:
+            staged = Path(argv[-1])
+            attempts.append(staged)
+            if len(attempts) == 1:
+                staged.write_bytes(b"incomplete")
+                raise SidecarError("PROCESS_STALLED", "Fixture stall")
+            assert not staged.exists() and not expected_output.exists()
+        return media.run(argv, **kwargs)
+
+    engine = Media(media.config, runner=runner)
+    result = engine.render(source, build_edl(4, segments), expected_output,
+                           progress=lambda *event: progress.append(event))
+    assert result["duration"] == 3
+    assert len(attempts) == 2 and not attempts[0].parent.exists()
+    assert any("Retrying" in status for _, _, status in progress)

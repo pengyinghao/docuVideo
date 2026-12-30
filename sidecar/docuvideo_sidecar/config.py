@@ -28,6 +28,8 @@ class Config:
     piper_model: str = ""
     piper_bin: str = "piper"
     allowed_roots: str = ""
+    task_scratch_retention_hours: float = 24.0
+    ingest_max_bytes: int = 8 * 1024**3
     max_pending: int = 64
     max_completed: int = 200
     max_events: int = 2000

@@ -16,6 +16,7 @@ from docuvideo_sidecar.pipeline.subtitle import (
     FasterWhisperProvider, align_fallback, align_segment, remap_cues, srt,
 )
 from docuvideo_sidecar.pipeline.voice import PiperProvider, naturalness_check, synthesize
+from docuvideo_sidecar.runner import CommandFailed
 
 
 def test_segment_provider_and_offline(source, media):
@@ -36,7 +37,7 @@ def test_segment_provider_and_offline(source, media):
     assert offline["revisionId"] != real["revisionId"]
 
 
-@pytest.mark.parametrize(("limit", "expected_calls"), [(None, 6), (2, 2), (0, 10)])
+@pytest.mark.parametrize(("limit", "expected_calls"), [(None, 8), (2, 2), (0, 10)])
 def test_segment_model_budget_preserves_scan(tmp_path, limit, expected_calls):
     path = tmp_path / "video"
     path.write_bytes(b"video")
@@ -224,7 +225,7 @@ def test_subtitle_asr_sync_keeps_large_coarse_shift_advisory(media, tmp_path):
 
 
 @pytest.mark.parametrize(("local_change", "actual", "reuses", "verified"), [
-    (False, None, True, False),
+    (False, None, False, False),
     (False, "etag-1", True, True),
     (False, "etag-2", False, False),
     (True, None, False, False),
@@ -275,6 +276,7 @@ def test_ingest_checkpoint_identity(media, source, rights, tmp_path, monkeypatch
     assert resumed == [False, reuses]
     assert result["metadata"]["validatorVerified"] is verified
     assert not media.probe(dest)["hasAudio"]
+    assert not dest.with_name(f".{dest.name}.download").exists()
 
 
 @pytest.mark.parametrize(("voice", "params", "code"), [
@@ -405,3 +407,82 @@ def test_fully_forced_subtitles_measure_asr_disagreement(media, tmp_path, asr_st
     assert review["baselineWarning"] and review["requiresManualReview"]
     assert review["maxErrorMs"] == expected_error
     assert review["hardThresholdExceeded"] == (expected_error > 300)
+
+
+def test_ingest_stops_oversized_partial_and_removes_checkpoint(media, tmp_path, rights):
+    def runner(argv, **kwargs):
+        assert argv[0] == "yt-dlp"
+        if "--simulate" in argv:
+            return b'{"format_id":"137","acodec":"none","url":"https://video.example/test"}'
+        assert argv[argv.index("--max-filesize") + 1] == "32"
+        path = Path(argv[argv.index("-o") + 1])
+        path.with_suffix(".part").write_bytes(bytes(33))
+        kwargs["on_line"]("transfer: 55.0%")
+
+    config = Config(work_dir=tmp_path, ingest_max_bytes=32)
+    dest = tmp_path / "large.mkv"
+    with pytest.raises(SidecarError) as error:
+        Ingest(Media(config, runner=runner)).download("https://youtu.be/abcdefghijk", dest, rights=rights)
+    assert error.value.code == "INGEST_SIZE_LIMIT"
+    assert not dest.exists() and not (tmp_path / ".large.mkv.download").exists()
+
+
+def test_ingest_range_transfers_remaining_bytes_after_interruption(media, source, tmp_path, rights, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.request import Request, urlopen
+
+    from test_http import serving
+
+    source_video = tmp_path / "silent.mp4"
+    media.ffmpeg(["-i", str(source), "-an", "-c:v", "copy", str(source_video)])
+    data = source_video.read_bytes()
+    split = len(data) // 2
+    ranges = []
+
+    class RangeServer(BaseHTTPRequestHandler):
+        def do_GET(self):
+            span = self.headers.get("Range")
+            ranges.append(span)
+            offset = split if span else 0
+            self.send_response(206 if span else 200)
+            self.send_header("Content-Length", str(len(data) - offset))
+            if span:
+                self.send_header("Content-Range", f"bytes {offset}-{len(data)-1}/{len(data)}")
+            self.end_headers()
+            self.wfile.write(data[split:] if span else data[:split])
+
+    original = "https://www.youtube.com/watch?v=abcdefghijk"
+    resume = {"sourceUrl": original, "formatId": "137", "rangeSupported": True, "validator": "etag-1"}
+    monkeypatch.setattr("docuvideo_sidecar.pipeline.ingest.resource_validator", lambda _: "etag-1")
+
+    from http.client import IncompleteRead
+
+    with serving(ThreadingHTTPServer(("127.0.0.1", 0), RangeServer)) as endpoint:
+        def runner(argv, **kwargs):
+            if argv[0] != "yt-dlp":
+                return media.run(argv, **kwargs)
+            if "--simulate" in argv:
+                return b'{"format_id":"137","acodec":"none","url":"https://test.googlevideo.com/file"}'
+            output = Path(argv[argv.index("-o") + 1])
+            partial = output.with_suffix(".part")
+            headers = {"Range": f"bytes={partial.stat().st_size}-"} if partial.exists() else {}
+            with urlopen(Request(endpoint, headers=headers), timeout=3) as response:
+                try:
+                    received = response.read()
+                except IncompleteRead as exc:
+                    partial.write_bytes(exc.partial)
+                    raise CommandFailed("connection closed")
+                assert response.status == 206
+                with partial.open("ab") as stream:
+                    stream.write(received)
+                partial.replace(output)
+            return b""
+
+        dest = tmp_path / "resume.mkv"
+        result = Ingest(Media(Config(work_dir=tmp_path), runner=runner), attempts=2).download(
+            original, dest, rights=rights, resume_identity=resume,
+        )
+    assert ranges == [None, f"bytes={split}-"]
+    assert result["rawFingerprint"] == fingerprint(source_video)
+    assert result["metadata"]["validatorVerified"]
+    assert not (tmp_path / ".resume.mkv.download").exists()

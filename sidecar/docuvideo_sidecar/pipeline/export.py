@@ -3,12 +3,12 @@ import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from ..contracts import number, seconds_to_us, US
 from ..errors import require
 from ..media.edl import from_request
 from ..media.ffmpeg import publish_directory
+from ..lifecycle import staging_directory
 from ..runner import check_cancel
 from .ingest import validate_rights
 from .subtitle import srt
@@ -100,7 +100,7 @@ def export_package(media, payload, *, progress=None, cancel_event=None):
         mapped_cues.append(cue)
     captions = srt(mapped_cues, max_duration=edl["outputDuration"])
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=destination.parent) as work:
+    with staging_directory(media.config.work_dir, destination.parent) as work:
         stage = Path(work) / "package"
         stage.mkdir()
         caption_path = stage / "zh-Hans.srt"

@@ -2,9 +2,9 @@
 
 import re
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from ..errors import SidecarError, require
+from ..lifecycle import task_scratch
 from ..media.edl import interval_union
 from ..runner import check_cancel
 from .script import speech_char_count
@@ -23,7 +23,7 @@ def _video_stats(media, path, info, cancel):
             cuts += 1
 
     media.ffmpeg([
-        "-xerror", *media.local_input(path), "-map", f"0:{info['videoStreamIndex']}", "-an", "-vf",
+        "-xerror", "-progress", "pipe:1", *media.local_input(path), "-map", f"0:{info['videoStreamIndex']}", "-an", "-vf",
         f"scale=160:-2,select='gt(scene,{SCENE_THRESHOLD})',"
         "metadata=mode=print:key=lavfi.scene_score:file=-",
         "-f", "null", "-",
@@ -45,7 +45,7 @@ def _active_audio(media, path, duration, cancel):
             start = None
 
     media.ffmpeg([
-        "-xerror", *media.local_input(path), "-map", "0:a:0", "-vn", "-af",
+        "-xerror", "-progress", "pipe:1", *media.local_input(path), "-map", "0:a:0", "-vn", "-af",
         f"aresample=16000:first_pts=0,apad=whole_dur={duration},atrim=duration={duration},"
         "silencedetect=noise=-40dB:duration=0.25,ametadata=mode=print:file=-",
         "-f", "null", "-",
@@ -57,8 +57,7 @@ def _active_audio(media, path, duration, cancel):
 
 def _speech_stats(media, path, duration, provider, cancel):
     require(provider and provider.ready(), "Local ASR model or runtime is unavailable", "MODEL_MISSING")
-    media.config.work_dir.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=media.config.work_dir) as work:
+    with task_scratch(media.config.work_dir) as work:
         audio = Path(work) / "reference.wav"
         media.ffmpeg([
             "-xerror", *media.local_input(path), "-map", "0:a:0", "-vn", "-ar", "16000", "-ac", "1",

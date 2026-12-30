@@ -221,16 +221,20 @@ def list_models(root=None, *, verify=False):
 
 
 @contextmanager
-def change_model(root, model_id=None, *, downloading=False):
+def change_model(root, model_id=None, *, downloading=False, shared=False):
     # The task worker already serializes pipeline and model jobs. Also serialize CLI
     # operations and explicit verification across processes sharing this directory.
     import fcntl
 
+    if shared and not root.is_dir():
+        yield
+        return
     root.mkdir(parents=True, exist_ok=True)
     lock_path = safe_path(root, ".models.lock")
     with lock_path.open("a+b") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            fcntl.flock(lock, mode | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise SidecarError("MODEL_IN_USE", "Another model operation is running") from exc
         key = (root, model_id)
@@ -253,6 +257,8 @@ def transfer(asset, part, progress, cancel):
     if offset > total:
         part.unlink()
         offset = 0
+    require(shutil.disk_usage(part.parent).free >= total - offset,
+            "Insufficient disk space to download model asset", "DISK_FULL")
     headers = {"Accept-Encoding": "identity"}
     if offset:
         headers["Range"] = f"bytes={offset}-"
@@ -283,7 +289,8 @@ def transfer(asset, part, progress, cancel):
         else:
             require(response.status_code == 200, "Unexpected model HTTP response", "MODEL_DOWNLOAD_FAILED")
             offset = 0
-        additional = total - (file_size(part) or 0)
+        existing_bytes = part.stat().st_blocks * 512 if not offset and part.exists() else offset
+        additional = max(0, total - existing_bytes)
         free = shutil.disk_usage(part.parent).free
         require(free >= additional, "Insufficient disk space to download model asset", "DISK_FULL")
         written = offset
@@ -329,16 +336,24 @@ def unpack(root, archive, asset, cancel):
                 require(item.isfile(), "Invalid model archive member", "MODEL_DOWNLOAD_FAILED")
                 source = bundle.extractfile(item)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            with source, part.open("wb") as target:
-                if output["member"] == "config.py":
-                    data = source.read(65536).replace(b"model_source = 'bert-base-chinese'",
-                                                      b"model_source = './g2pW/bert'")
-                    target.write(data)
-                else:
-                    while data := source.read(CHUNK):
-                        check_cancel(cancel)
+            try:
+                require(shutil.disk_usage(destination.parent).free >= output["sizeBytes"],
+                        "Insufficient disk space to unpack model asset", "DISK_FULL")
+                with source, part.open("wb") as target:
+                    if output["member"] == "config.py":
+                        data = source.read(65536).replace(b"model_source = 'bert-base-chinese'",
+                                                          b"model_source = './g2pW/bert'")
                         target.write(data)
-            publish(part, destination, output, cancel)
+                    else:
+                        while data := source.read(CHUNK):
+                            check_cancel(cancel)
+                            target.write(data)
+                publish(part, destination, output, cancel)
+            except BaseException:
+                source.close()
+                part.unlink(missing_ok=True)
+                raise
+
 
 
 def ollama_request(root, method, endpoint, cancel, *, body=None, upload=None):
@@ -459,6 +474,9 @@ def download_model(model_id, root=None, progress_cb=None, cancel_event=None):
                 import_ollama(root, model, progress, cancel_event)
             return ({"modelId": model_id} | model_status(root, model, show_active=False)
                     | {"sha256Verified": True})
+    except requests.exceptions.RequestException as exc:
+        raise SidecarError("MODEL_DOWNLOAD_FAILED", "Model transfer interrupted; retry to resume",
+                           {"modelId": model_id}) from exc
     except (OSError, ValueError, tarfile.TarError, zipfile.BadZipFile) as exc:
         code = "DISK_FULL" if getattr(exc, "errno", None) == errno.ENOSPC else "MODEL_DOWNLOAD_FAILED"
         raise SidecarError(code, "Could not install model", {"modelId": model_id, "reason": str(exc)}) from exc

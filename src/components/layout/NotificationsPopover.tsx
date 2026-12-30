@@ -18,7 +18,7 @@ export function NotificationsPopover({
     title: `${t.episodeLabel} · ${t.stageLabel ?? '任务'}`,
     desc: t.failureReason || t.statusText,
     time: t.progress !== null ? `${t.progress}%` : '--',
-    page: (t.stage === 'export' ? 'export' : t.stage === 'crawl' ? 'assets' : 'tasks') as PageId,
+    page: (t.stage === 'export' ? 'export' : t.stage === 'crawl' ? 'style-training' : 'tasks') as PageId,
     isDemo: t.isDemo,
   }))
 

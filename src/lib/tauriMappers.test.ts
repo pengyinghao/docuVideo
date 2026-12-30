@@ -1,6 +1,10 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import { parseHashRoute, formatHashRoute } from './hashRoute.ts'
 import {
+  buildExportChecklist,
+  canDeleteTaskStatus,
   classifyLocalSeedPath,
   collectProjectSimilarSeeds,
   DEMO_MATERIAL_ACTION_ERROR,
@@ -20,6 +24,8 @@ import {
   isDemoMediaPath,
   isModelMissingError,
   isSimilarSearchCancelledError,
+  isTaskTerminal,
+  MAX_AUTO_SIMILAR_SEEDS,
   NO_REAL_SEED_VIDEO_MSG,
   mapApprovalStateLabel,
   mapBatchItemStatusLabel,
@@ -1165,18 +1171,19 @@ describe('tauriMappers entity conversions', () => {
 
     const usable = seeds.filter((s) => !s.disabled)
     const disabled = seeds.filter((s) => s.disabled)
-    assert.equal(usable.length, 4)
+    assert.equal(usable.length, 5)
     assert.deepEqual(
       usable.map((s) => `${s.source}:${s.filePath}`),
       [
         'material:/app/data/mat1.mp4',
         'material:/app/data/mat2.mkv',
+        'material:/app/data/mat_queued.mp4',
         'style_reference:/app/refs/style_a.mov',
         'local:/Users/demo/new_seed.mp4',
       ]
     )
     assert.equal(usable[0].materialId, 'mat-ready')
-    assert.equal(usable[2].statusLabel, '风格参考 v2')
+    assert.equal(usable[3].statusLabel, '风格参考 v2')
     assert.equal(disabled.length, 1)
     assert.equal(disabled[0].materialId, 'mat-no-file')
     assert.equal(disabled[0].disabled, true)
@@ -1296,5 +1303,142 @@ describe('tauriMappers entity conversions', () => {
       }),
       null
     )
+  })
+})
+
+describe('major revamp: 6-item nav, auto seeds, delete helpers, export checklist', () => {
+  it('redirects legacy #/assets to style-training hub and keeps 6 sidebar nav items', () => {
+    const legacy = parseHashRoute('#/assets?project=proj-batie')
+    assert.equal(legacy.page, 'style-training')
+    assert.equal(legacy.tab, 'discover')
+    assert.equal(legacy.projectId, 'proj-batie')
+
+    const poolLink = parseHashRoute('#/style-training?tab=pool&project=p1')
+    assert.equal(poolLink.page, 'style-training')
+    assert.equal(poolLink.tab, 'pool')
+    assert.equal(poolLink.projectId, 'p1')
+    assert.equal(
+      formatHashRoute({ page: 'style-training', tab: 'manual', projectId: 'p1' }),
+      '#/style-training?project=p1&tab=manual'
+    )
+
+    const sidebarSrc = fs.readFileSync(
+      new URL('../components/layout/SidebarNav.tsx', import.meta.url),
+      'utf8'
+    )
+    const navMatch = sidebarSrc.match(/export const NAV_ITEMS[\s\S]*?\n\]/)
+    assert.ok(navMatch, 'NAV_ITEMS must exist in SidebarNav.tsx')
+    const idMatches = navMatch[0].match(/\bid:\s*'/g) ?? []
+    assert.equal(idMatches.length, 6, 'Sidebar should have exactly 6 top-level nav items')
+    assert.ok(!navMatch[0].includes("label: '素材中心'"), 'Standalone 素材中心 nav item must be removed')
+  })
+
+  it('collects all real project videos across statuses up to 50 and validates task deletion helpers', () => {
+    assert.equal(MAX_AUTO_SIMILAR_SEEDS, 50)
+    const seeds = collectProjectSimilarSeeds(
+      [
+        {
+          id: 'm-wait',
+          title: '待上传但有本地文件',
+          subtitle: '',
+          status: 'waiting-upload',
+          progress: 0,
+          stepIndex: 0,
+          thumbnail: '',
+          filePath: '/Users/dev/videos/wait.mp4',
+        },
+        {
+          id: 'm-ready',
+          title: '已就绪视频',
+          subtitle: '',
+          status: 'ready',
+          progress: 100,
+          stepIndex: 3,
+          thumbnail: '',
+          filePath: '/Users/dev/videos/ready.mp4',
+        },
+        {
+          id: 'm-fail-no-file',
+          title: '失败无文件',
+          subtitle: '',
+          status: 'failed',
+          progress: 0,
+          stepIndex: 0,
+          thumbnail: '',
+        },
+      ],
+      []
+    )
+    const usable = seeds.filter((s) => !s.disabled)
+    assert.equal(usable.length, 2)
+    assert.equal(usable[0].materialId, 'm-ready', 'ready/used should be prioritized first')
+    assert.equal(usable[1].materialId, 'm-wait', 'real file in non-ready status should be included')
+
+    assert.equal(isTaskTerminal('voiced'), true)
+    assert.equal(isTaskTerminal('exported'), true)
+    assert.equal(isTaskTerminal('failed'), true)
+    assert.equal(isTaskTerminal('cancelled'), true)
+    assert.equal(isTaskTerminal('paused'), false)
+    assert.equal(isTaskTerminal('crawling'), false)
+    assert.equal(canDeleteTaskStatus('paused'), true)
+    assert.equal(canDeleteTaskStatus('queued'), false)
+    assert.equal(canDeleteTaskStatus('crawling'), false)
+  })
+
+  it('builds structured export pre-flight checklist with blockers, warnings, and fix actions', () => {
+    const blocked = buildExportChecklist({
+      isTauri: true,
+      rightsGateEnabled: true,
+      materialRightsStatus: 'unknown',
+      bgmEnabled: true,
+      bgmApproved: false,
+      budgetOver: true,
+      budgetSummary: { monthlyUsed: 2.0, monthlyReserved: 0.5, monthlyBudgetLimit: 1.5 },
+      deAiHitCount: 3,
+      originalityAvg: 70,
+      exportQuality: {
+        originalityChecked: false,
+        originalityScore: null,
+        deAiHitCount: 3,
+        naturalnessScore: null,
+        subtitleSyncChecked: false,
+        subtitleSyncMaxErrorMs: null,
+      },
+    })
+    const byId = Object.fromEntries(blocked.map((i) => [i.id, i]))
+    assert.equal(byId.rights.status, 'block')
+    assert.equal(byId.rights.fixAction, 'assets')
+    assert.equal(byId.bgm.status, 'block')
+    assert.equal(byId.originality.status, 'block')
+    assert.equal(byId.subtitle.status, 'block')
+    assert.equal(byId.subtitle.fixAction, 'subtitle-check')
+    assert.equal(byId.deai.status, 'warn')
+    assert.equal(byId.budget.status, 'block')
+    assert.equal(byId.budget.fixAction, 'settings')
+
+    const clean = buildExportChecklist({
+      isTauri: true,
+      rightsGateEnabled: true,
+      materialRightsStatus: 'cc',
+      bgmEnabled: true,
+      bgmApproved: true,
+      budgetOver: false,
+      budgetSummary: { monthlyUsed: 0.2, monthlyReserved: 0, monthlyBudgetLimit: 5 },
+      deAiHitCount: 0,
+      originalityAvg: 94,
+      exportQuality: {
+        originalityChecked: true,
+        originalityScore: 94,
+        deAiHitCount: 0,
+        naturalnessScore: 86,
+        subtitleSyncChecked: true,
+        subtitleSyncMaxErrorMs: 120,
+        subtitleSyncCrossSegment: false,
+        subtitleSyncOverlap: false,
+        subtitleFallbackCount: 0,
+      },
+    })
+    assert.ok(clean.every((i) => i.status === 'pass'))
+    assert.ok(clean.find((i) => i.id === 'rights')?.detail.includes('署名文件'))
   })
 })

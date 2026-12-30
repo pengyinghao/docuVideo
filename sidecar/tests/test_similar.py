@@ -1,6 +1,7 @@
 import json
 import shutil
 from threading import Event
+from time import monotonic
 from urllib.error import HTTPError
 
 import pytest
@@ -169,6 +170,12 @@ def test_reference_path_binding_and_strict_mode(discovery):
                 get_json(base, "/tasks", {"kind": "ingest.findSimilar", "payload": payload})
             with caught.value as response:
                 assert response.code == 403 and json.load(response)["code"] == "PATH_FORBIDDEN"
+        for paths in ([], [str(valid)] * 51, [str(valid), str(allowed / "bad.txt")]):
+            with pytest.raises(HTTPError) as caught:
+                get_json(base, "/tasks", {"kind": "ingest.findSimilar",
+                                          "payload": {"referencePaths": paths}})
+            with caught.value as response:
+                assert response.code == 400 and json.load(response)["code"] == "BAD_REQUEST"
         for payload, error in [
             ({"referencePath": str(allowed / "absent.mp4")}, "BAD_REQUEST"),
             ({"referencePath": str(valid), "allowFallback": False}, "MODEL_MISSING"),
@@ -251,12 +258,21 @@ def test_fallback_speech_queries_use_both_seeds(discovery, monkeypatch):
     assert len(audio_files) == 2 and all(not audio.exists() for audio in audio_files)
 
 
-def test_candidate_and_visual_batch_caps(discovery, monkeypatch):
+@pytest.mark.parametrize("count", [1, 20, 50])
+def test_candidate_and_visual_batch_caps(discovery, monkeypatch, count):
     from docuvideo_sidecar.pipeline import similar
 
     media, source, _ = discovery
+    jpeg = media.jpeg_at(source, 0)
     seeded = []
-    ranks = []
+    ranks, query_calls = [], []
+    paths = [str(source)]
+    for index in range(1, count):
+        path = source.with_name(f"seed-{index}.mp4")
+        if count != 20 or index != 1:
+            shutil.copyfile(source, path)
+        paths.append(str(path))
+    valid_paths = paths[:1] + paths[2:] if count == 20 else paths
 
     def search(self, query, limit, **kwargs):
         assert limit == 10
@@ -267,32 +283,85 @@ def test_candidate_and_visual_batch_caps(discovery, monkeypatch):
         return {"candidates": candidates}
 
     def model(self, operation, payload, *, cancel_event):
+        _, message, images, _ = inference_prompt(operation, payload)
         if operation == QUERY_OPERATION:
+            indices = json.loads(message["content"])["seedIndices"]
+            assert len(images) == (3 if count == 1 else 8)
+            assert set(indices) <= set(range(len(valid_paths)))
+            assert indices[0] == 0 and max(indices) == len(valid_paths) - 1
+            query_calls.append(indices)
             return {"topics": ["rivers"], "queries": QUERIES, "visualStyleNotes": "自然场景"}
         assert len(payload["frames"]) <= 8
+        assert payload["seedCount"] == min(4, len(valid_paths))
+        assert payload["frames"][payload["seedCount"] - 1]["seedIndex"] == len(valid_paths) - 1
         ranks.append(len(payload["candidates"]))
-        return {"ranks": [{"id": c["id"], "score": 90, "reason": "相似场景", "seedIndex": 0}
+        return {"ranks": [{"id": c["id"], "score": 90, "reason": "相似场景",
+                           "seedIndex": payload["seedCount"] - 1}
                           for c in payload["candidates"]]}
 
     calls = []
 
     def thumb(media, identifier, path, cancel):
         calls.append(identifier)
-        return b"mock", [1.0] + [0.0] * 63
+        return jpeg, [1.0] + [0.0] * 63
 
     monkeypatch.setattr(Ingest, "search", search)
     monkeypatch.setattr(similar, "thumbnail", thumb)
     monkeypatch.setattr(LocalHTTPProvider, "infer", model)
     config = Config(port=0, token="test-token", allowed_roots=str(source.parent))
     with serving(SidecarServer(config, media=media)) as base:
+        started = monotonic()
         task = get_json(base, "/tasks", {"kind": "ingest.findSimilar", "payload": {
-            "referencePath": str(source), "limit": 20, "queries": ["mountain river"],
+            "referencePath": str(source), "referencePaths": paths,
+            "limit": 20, "queries": ["mountain river"],
         }})
         terminal = events(base, task)[-1]
+        assert monotonic() - started < similar.SEED_SAMPLE_TIMEOUT
     assert terminal["status"] == "completed", terminal.get("error")
+    result = terminal["result"]
     assert len(seeded) == 40 and len(set(calls)) == 30
+    assert len(query_calls) == 1
     assert len(ranks) == 4 and max(ranks) == 4
-    assert len(terminal["result"]["candidates"]) == 20
+    assert [seed["path"] for seed in result["seeds"]] == valid_paths
+    assert all(len(seed["sampleFrames"]) == (3 if count == 1 else 1) for seed in result["seeds"])
+    assert result["skippedSeeds"] == ([{"path": paths[1], "code": "BAD_REQUEST"}] if count == 20 else [])
+    assert len(result["candidates"]) == 20
+    for candidate in result["candidates"]:
+        assert 0 <= candidate["seedIndex"] < len(valid_paths)
+        assert 0 <= candidate["similarity"] <= 100
+        if candidate["method"] == "vlm":
+            assert candidate["seedIndex"] == len(valid_paths) - 1
+
+
+def test_large_seed_audio_budget(tmp_path, monkeypatch):
+    from docuvideo_sidecar.pipeline import similar
+
+    clock = [0]
+    monkeypatch.setattr(similar, "monotonic", lambda: clock[0])
+    sampled = []
+
+    def extract(media, path, duration, audio, max_seconds, cancel):
+        sampled.append((path, max_seconds))
+        assert not cancel.is_set()
+
+    class SlowASR:
+        def ready(self):
+            return True
+
+        def transcribe(self, audio, cancel):
+            clock[0] = cancel.end
+            check_cancel(cancel)
+
+    monkeypatch.setattr(similar, "sample_speech", extract)
+    seeds = [({"path": str(index), "durationSec": 100}, [], [], True) for index in range(50)]
+    notes, progress = [], []
+    result = similar.speech_queries(None, SlowASR(), seeds, tmp_path, notes, 25,
+                                    lambda *event: progress.append(event), similar.Deadline(None, 165))
+    assert result == []
+    assert sampled == [(str(index), 5) for index in (0, 10, 20, 29, 39, 49)]
+    assert sum(seconds for _, seconds in sampled) <= 60
+    assert clock[0] == 35 and len(progress) == 6
+    assert any("PROCESS_TIMEOUT" in note for note in notes)
 
 
 @pytest.mark.parametrize("code", ["INGEST_NETWORK", "INGEST_RATE_LIMITED", "INGEST_UNAVAILABLE"])

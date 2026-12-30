@@ -1,18 +1,24 @@
 import * as React from 'react'
-import { Clock, Info } from 'lucide-react'
-import { Badge, Button, Card } from '@/components/ui'
+import { Clock, Download, Info, RefreshCw, ShieldAlert } from 'lucide-react'
 import {
+  Badge,
+  Button,
+  Card,
+  Checkbox,
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui'
+import {
+  ExportChecklistCard,
   ExportPreviewCard,
-  QualityChecklistCard,
 } from '@/components/features/export/ExportPreviewSection'
-import {
-  ExportSettingsCard,
-  RightsGatePanel,
-} from '@/components/features/export/ExportSettingsAndGate'
-import {
-  ExportPackageCard,
-  ExportProgressCard,
-} from '@/components/features/export/ExportOutputSection'
+import { ExportSettingsCard } from '@/components/features/export/ExportSettingsAndGate'
+import { ExportProgressAndHistoryCard } from '@/components/features/export/ExportOutputSection'
 import type {
   BudgetSummary,
   ExportOptionsInput,
@@ -22,7 +28,12 @@ import type {
   UpdateExportMetadataInput,
 } from '@/lib/tauriBindings'
 import { getEdlTotals } from '@/lib/edl'
-import { EXPORT_QUALITY_PRESET_MAP, type ExportQualityPreset } from '@/lib/tauriMappers'
+import {
+  buildExportChecklist,
+  EXPORT_QUALITY_PRESET_MAP,
+  type ExportCheckItem,
+  type ExportQualityPreset,
+} from '@/lib/tauriMappers'
 import { detectDeAiFlags } from '@/lib/workbench'
 import type { BatchTaskItem, PublishStatus, WorkbenchChapter, WorkbenchScriptLine } from '@/types/app'
 
@@ -138,72 +149,7 @@ export function ExportGatePage({
       budgetSummary.monthlyUsed + budgetSummary.monthlyReserved >
         budgetSummary.monthlyBudgetLimit + 1e-6
   )
-  const qualityBlockers = React.useMemo(() => {
-    if (!isTauri) return []
-    const list: string[] = []
-    if (!exportQuality) {
-      list.push('尚未加载实测质量报告，请点击「刷新质检状态」')
-      return list
-    }
-    if (!exportQuality.originalityChecked) {
-      list.push('尚未检测到已保存的解说文案（原创性未检测），请先在工作台保存文案')
-    }
-    if (!exportQuality.subtitleSyncChecked || exportQuality.subtitleSyncMaxErrorMs === null) {
-      list.push('尚未执行字幕同步检测（ASR 强制对齐），请点击「执行字幕对齐检测」')
-    } else {
-      if (exportQuality.subtitleSyncMaxErrorMs > 300) {
-        list.push(
-          `字幕同步最大误差 ${Math.round(exportQuality.subtitleSyncMaxErrorMs)}ms 超过硬门禁阈值 300ms`
-        )
-      }
-      if (exportQuality.subtitleSyncCrossSegment !== false) {
-        list.push('字幕存在跨剪辑段问题或尚未核验')
-      }
-      if (exportQuality.subtitleSyncOverlap !== false) {
-        list.push('字幕存在时间重叠问题或尚未核验')
-      }
-    }
-    return list
-  }, [isTauri, exportQuality])
-  const softWarnings = React.useMemo(() => {
-    if (!isTauri || !exportQuality) return []
-    const list: string[] = []
-    if (exportQuality.deAiHitCount > 0) {
-      list.push(`去 AI 味命中 ${exportQuality.deAiHitCount} 处套话，建议返回工作台修改`)
-    }
-    if (exportQuality.naturalnessScore === null) {
-      list.push('配音自然度未检测，请确认已人工试听')
-    } else if (exportQuality.naturalnessScore < 70) {
-      list.push(`配音自然度评分偏低（${exportQuality.naturalnessScore.toFixed(1)} 分）`)
-    }
-    if ((exportQuality.subtitleFallbackCount ?? 0) > 0) {
-      list.push(`有 ${exportQuality.subtitleFallbackCount} 条字幕依赖时长分摊回退，建议复核`)
-    }
-    return list
-  }, [isTauri, exportQuality])
-  const qualityHardBlocked = isTauri && qualityBlockers.length > 0
-  const hardBlocked = materialBlocked || bgmBlocked || budgetOver || qualityHardBlocked
-  const blockReason = materialBlocked
-    ? '当前素材权利状态为 UNKNOWN / RESTRICTED，硬门禁禁止导出，请先前往素材中心补充授权。'
-    : bgmBlocked
-      ? '已选择背景音乐 (BGM)，必须勾选确认「拥有合法使用/分发授权」后才能提交导出（RIGHTS_BLOCKED）。'
-      : budgetOver
-        ? '当前月度预算已超限，请前往系统设置调整额度或释放队列预留后再导出（BUDGET_BLOCKED）。'
-        : qualityHardBlocked
-          ? '实测质量门禁未通过（QUALITY_BLOCKED），请先完成下方阻断项检测或修复。'
-          : undefined
-  const rightsStatusLabel = materialBlocked
-    ? materialRightsStatus.toUpperCase()
-    : bgmBlocked
-      ? 'BGM 未授权'
-      : budgetOver
-        ? 'BUDGET_BLOCKED'
-        : qualityHardBlocked
-          ? 'QUALITY_BLOCKED'
-          : '通过'
-  const budgetLabel = budgetSummary
-    ? `月度预算：已用 $${budgetSummary.monthlyUsed.toFixed(2)} + 预留 $${budgetSummary.monthlyReserved.toFixed(2)} / 上限 $${budgetSummary.monthlyBudgetLimit.toFixed(2)}`
-    : undefined
+
   const [publishTitle, setPublishTitle] = React.useState(
     latestExport?.title || episodeTitle || projectName
   )
@@ -212,12 +158,8 @@ export function ExportGatePage({
       ? latestExport.tags
       : [projectName, ...(episodeLabel ? [episodeLabel] : [])]
   )
-  const [coverPath, setCoverPath] = React.useState(
-    latestExport?.coverPath || ''
-  )
-  const [aiDisclosure, setAiDisclosure] = React.useState(
-    latestExport?.aiDisclosure ?? true
-  )
+  const [coverPath, setCoverPath] = React.useState(latestExport?.coverPath || '')
+  const [aiDisclosure, setAiDisclosure] = React.useState(latestExport?.aiDisclosure ?? true)
   const [aiDisclosureText, setAiDisclosureText] = React.useState(
     latestExport?.aiDisclosureText || '本视频包含 AI 辅助生成的解说配音与文案'
   )
@@ -226,14 +168,14 @@ export function ExportGatePage({
   )
   const [savingMeta, setSavingMeta] = React.useState(false)
   const [gateOpen, setGateOpen] = React.useState(false)
-  const [gateConfirmed, setGateConfirmed] = React.useState(false)
   const [planConfirmed, setPlanConfirmed] = React.useState(false)
   const [qualityApproved, setQualityApproved] = React.useState(false)
   const [checkingQuality, setCheckingQuality] = React.useState(false)
+  const [demoProgress, setDemoProgress] = React.useState(0)
+
   const activeExportTask = latestExport?.taskId
     ? batchTasks.find((t) => t.id === latestExport.taskId)
     : undefined
-  const [demoProgress, setDemoProgress] = React.useState(0)
   const progress = isTauri
     ? latestExport?.status === 'completed'
       ? 100
@@ -276,6 +218,40 @@ export function ExportGatePage({
     if (scores.length === 0) return null
     return Math.round(scores.reduce((a, b) => a + b, 0) / scores.length)
   }, [exportQuality, keptChapters, scripts])
+
+  const checklistItems = React.useMemo(
+    () =>
+      buildExportChecklist({
+        isTauri,
+        rightsGateEnabled,
+        materialRightsStatus,
+        bgmEnabled: Boolean(bgmPath.trim()),
+        bgmApproved,
+        budgetOver,
+        budgetSummary,
+        deAiHitCount,
+        originalityAvg,
+        exportQuality,
+      }),
+    [
+      isTauri,
+      rightsGateEnabled,
+      materialRightsStatus,
+      bgmPath,
+      bgmApproved,
+      budgetOver,
+      budgetSummary,
+      deAiHitCount,
+      originalityAvg,
+      exportQuality,
+    ]
+  )
+
+  const qualityHardBlocked = checklistItems.some(
+    (item) => (item.id === 'originality' || item.id === 'subtitle') && item.status === 'block'
+  )
+  const hardBlocked = materialBlocked || bgmBlocked || budgetOver || qualityHardBlocked
+  const readyToExport = !hardBlocked && planConfirmed && qualityApproved
 
   const buildPublishMeta = (): PublishMetadataInput => ({
     title: publishTitle.trim(),
@@ -332,13 +308,21 @@ export function ExportGatePage({
     void onRunSubtitleCheck().finally(() => setCheckingQuality(false))
   }
 
+  const handleFixAction = (action: NonNullable<ExportCheckItem['fixAction']>) => {
+    if (action === 'assets') onGoAssets?.()
+    else if (action === 'workbench') onGoWorkbench?.()
+    else if (action === 'settings') onGoSettings?.()
+    else if (action === 'refresh') onRefreshQuality?.()
+    else if (action === 'subtitle-check') handleRunSubtitleCheck()
+  }
+
   const handleConfirmRights = () => {
     if (bgmBlocked) {
-      onNotify('请先勾选确认背景音乐使用授权，或清除 BGM 后再导出')
+      onNotify('请先在进阶选项中勾选确认背景音乐使用授权，或清除 BGM 后再导出')
       return
     }
     if (materialBlocked) {
-      onNotify('当前素材权利状态为 UNKNOWN / RESTRICTED，硬门禁禁止导出，请先前往素材中心补充授权')
+      onNotify('当前素材权利状态为 UNKNOWN / RESTRICTED，硬门禁禁止导出，请先前往素材池补充授权')
       return
     }
     if (budgetOver) {
@@ -350,74 +334,81 @@ export function ExportGatePage({
       return
     }
     if (!planConfirmed) {
-      onNotify('请先勾选确认剪辑方案与预计成片时长（planConfirmed）')
+      onNotify('请先勾选确认剪辑方案与预计成片时长')
       return
     }
     if (!qualityApproved) {
-      onNotify('请先复核质量报告并勾选确认允许导出（quality.approved）')
+      onNotify('请先复核导出前检查并勾选确认允许导出')
       return
     }
     const run = async () => {
       if (isTauri && onConfirmExport) {
         const ok = await onConfirmExport(buildPublishMeta(), buildExportOptions())
-        if (!ok) {
-          setGateOpen(false)
-          return
-        }
-        setGateConfirmed(true)
         setGateOpen(false)
+        if (!ok) return
         return
       }
-      setGateConfirmed(true)
       setGateOpen(false)
-      onNotify(
-        `演示模式：已确认权利并模拟导出（${exportSpeed.toFixed(2)}×${
-          exportVertical ? ' · 竖屏 9:16' : ''
-        }${bgmPath.trim() ? ' · 含 BGM' : ''}）`
-      )
       setDemoProgress(100)
+      onNotify(`演示模式：已模拟提交导出（${exportSpeed.toFixed(2)}×${exportVertical ? ' · 竖屏' : ''}）`)
     }
     void run()
   }
 
   return (
     <div className="mx-auto max-w-[1440px] space-y-5">
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        <div className="space-y-5 lg:col-span-5">
+      {/* Clean Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="text-[28px] font-bold tracking-tight text-[#173342]">导出成片</h1>
+            <Badge variant="default" className="text-xs">
+              {projectName}
+            </Badge>
+            {episodeLabel && (
+              <Badge variant="neutral" className="text-xs">
+                {episodeLabel}
+              </Badge>
+            )}
+          </div>
+          <p className="mt-1 text-xs text-[#5a7280]">
+            核对预览与发布元数据，完成导出前检查后即可生成 mp4 / zh-Hans.srt / meta.json 成片包
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          {onRefreshQuality && (
+            <Button variant="outline" size="sm" onClick={onRefreshQuality}>
+              <RefreshCw className="h-3.5 w-3.5" />
+              刷新质检
+            </Button>
+          )}
+          <Button variant="secondary" size="sm" onClick={onGoTasks}>
+            <Clock className="h-3.5 w-3.5" />
+            任务中心
+          </Button>
+        </div>
+      </div>
+
+      {/* Balanced 2-column hero workspace */}
+      <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-12">
+        <div className="lg:col-span-5">
           <ExportPreviewCard
             projectName={projectName}
             episodeLabel={episodeLabel}
+            collectionName={collectionName ?? projectName}
             thumbnail={coverPath.trim() || chapters[0]?.thumbnail || fallbackThumbnail}
-            keptTotalSec={cutStats.keptTotalSec}
-            exportSpeed={exportSpeed}
-            exportVertical={exportVertical}
-            fullFidelity={fullFidelity}
-          />
-          <QualityChecklistCard
             sourceTotalSec={cutStats.sourceTotalSec}
             keptTotalSec={cutStats.keptTotalSec}
             deletedCount={cutStats.deletedCount}
-            deAiHitCount={exportQuality?.deAiHitCount ?? deAiHitCount}
-            originalityAvg={originalityAvg}
-            naturalnessScore={exportQuality?.naturalnessScore ?? null}
-            naturalnessStatus={exportQuality?.naturalnessStatus ?? null}
-            subtitleSyncMaxErrorMs={exportQuality?.subtitleSyncMaxErrorMs ?? null}
-            subtitleSyncChecked={exportQuality?.subtitleSyncChecked ?? false}
-            subtitleAnchoredCount={exportQuality?.subtitleAnchoredCount ?? null}
-            subtitleFallbackCount={exportQuality?.subtitleFallbackCount ?? null}
             exportSpeed={exportSpeed}
             exportVertical={exportVertical}
             fullFidelity={fullFidelity}
-            bgmEnabled={Boolean(bgmPath.trim())}
-            bgmApproved={bgmApproved}
-            loudnessNorm={exportLoudnessNorm}
-            bgmDucking={exportBgmDucking}
-            encoder={exportEncoder}
-            qualityPreset={exportQualityPreset}
+            needsAttribution={materialRightsStatus === 'cc'}
+            tags={tags}
           />
         </div>
 
-        <div className="space-y-5 lg:col-span-4">
+        <div className="lg:col-span-7">
           <ExportSettingsCard
             resolution={exportResolution}
             tags={tags}
@@ -466,107 +457,125 @@ export function ExportGatePage({
             onSaveMeta={isTauri ? handleSaveMeta : undefined}
             savingMeta={savingMeta}
           />
-          <RightsGatePanel
-            confirmed={gateConfirmed}
-            hardBlocked={hardBlocked}
-            blockReason={blockReason}
-            blockers={qualityBlockers}
-            softWarnings={softWarnings}
-            rightsStatusLabel={rightsStatusLabel}
-            planConfirmed={planConfirmed}
-            qualityApproved={qualityApproved}
-            canConfirmQuality={!qualityHardBlocked}
-            budgetLabel={budgetLabel}
-            budgetOver={budgetOver}
-            checkingQuality={checkingQuality}
-            dialogOpen={gateOpen}
-            onDialogOpenChange={setGateOpen}
-            onChangePlanConfirmed={setPlanConfirmed}
-            onChangeQualityApproved={setQualityApproved}
-            onRefreshQuality={onRefreshQuality}
-            onRunSubtitleCheck={isTauri && onRunSubtitleCheck ? handleRunSubtitleCheck : undefined}
-            onConfirm={handleConfirmRights}
-            onGoFixRights={materialBlocked ? onGoAssets : undefined}
-            onGoWorkbench={onGoWorkbench}
-            onGoSettings={onGoSettings}
-          />
-        </div>
-
-        <div className="space-y-5 lg:col-span-3">
-          <ExportPackageCard
-            tags={tags}
-            projectName={projectName}
-            collectionName={collectionName ?? projectName}
-            needsAttribution={materialRightsStatus === 'cc'}
-          />
-          <ExportProgressCard progress={progress} />
         </div>
       </div>
 
-      {isTauri && (
-        <Card className="p-4">
-          <div className="mb-2.5 flex items-center justify-between gap-2">
-            <h3 className="text-sm font-bold text-[#173342]">导出历史记录（SQLite）</h3>
-            <Badge variant="neutral" className="tabular-nums text-[10px]">
-              共 {exportsList.length} 条
-            </Badge>
-          </div>
-          {exportsList.length === 0 ? (
-            <div className="py-3 text-xs text-[#7a929e]">
-              暂无导出记录，确认权利门禁后将写入导出占位记录与封面/发布元数据。
-            </div>
-          ) : (
-            <div className="divide-y divide-[#edf5f1]">
-              {exportsList.map((rec) => (
-                <div
-                  key={rec.id}
-                  className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs"
-                >
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-semibold text-[#173342]">
-                        {rec.title || '未命名导出'}
-                      </span>
-                      <Badge variant="neutral" className="text-[10px]">
-                        {rec.publishStatus}
-                      </Badge>
-                      {rec.aiDisclosure && (
-                        <Badge variant="info" className="text-[10px]">
-                          已标注 AI 生成
-                        </Badge>
-                      )}
-                    </div>
-                    <div className="truncate font-mono text-[11px] text-[#5a7280]">
-                      {rec.packagePath}
-                    </div>
-                    <div className="text-[10px] text-[#7a929e]">
-                      {rec.format} · 封面：{rec.coverPath || '未设置'} · 标签：
-                      {rec.tags?.join(' / ') || '无'} · {rec.createdAt}
-                    </div>
-                  </div>
-                  <Badge
-                    variant={rec.status === 'completed' ? 'default' : 'warning'}
-                    className="text-[10px]"
-                  >
-                    {rec.status}
-                  </Badge>
-                </div>
-              ))}
-            </div>
-          )}
-        </Card>
-      )}
+      {/* Pre-flight Check + Single Prominent Primary CTA */}
+      <Card
+        className={`space-y-4 bg-white p-5 ${
+          hardBlocked ? 'border-[#efc7c7]' : 'border-[#cce6dc]'
+        }`}
+      >
+        <ExportChecklistCard
+          items={checklistItems}
+          checkingQuality={checkingQuality}
+          onFixAction={handleFixAction}
+        />
 
-      <Card className="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5">
-        <div className="flex items-center gap-2 text-sm text-[#5a7280]">
-          <Info className="h-4 w-4 text-[#0e9f8a]" />
-          <span>导出后可在任务中心查看结果，或直接打开本地输出目录获取 mp4 / srt / meta.json。</span>
+        <div className="flex flex-wrap items-center justify-between gap-4 border-t border-[#edf5f1] pt-4">
+          <div className="flex flex-wrap items-center gap-4 text-xs text-[#173342]">
+            <label className="flex cursor-pointer items-center gap-2">
+              <Checkbox
+                checked={planConfirmed}
+                onCheckedChange={(checked) => setPlanConfirmed(Boolean(checked))}
+                aria-label="确认剪辑方案与成片摘要"
+              />
+              <span>我已核对剪辑方案与成片时长</span>
+            </label>
+            <label
+              className={`flex items-center gap-2 ${
+                !hardBlocked ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'
+              }`}
+            >
+              <Checkbox
+                checked={qualityApproved}
+                disabled={hardBlocked}
+                onCheckedChange={(checked) => setQualityApproved(Boolean(checked))}
+                aria-label="确认质量报告允许导出"
+              />
+              <span>我已复核检查项，允许导出</span>
+            </label>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <Button variant="outline" onClick={() => setGateOpen(true)}>
+              {hardBlocked ? '查看阻断说明' : '复核确认'}
+            </Button>
+            <Button
+              size="lg"
+              disabled={!readyToExport}
+              onClick={handleConfirmRights}
+              className="min-w-[168px]"
+            >
+              <Download className="h-4 w-4" />
+              导出成片
+            </Button>
+          </div>
         </div>
-        <Button variant="secondary" onClick={onGoTasks}>
-          <Clock className="h-4 w-4" />
-          查看任务中心
-        </Button>
       </Card>
+
+      {/* Progress & Recent Exports */}
+      <ExportProgressAndHistoryCard
+        progress={progress}
+        exportsList={exportsList}
+        isTauri={isTauri}
+      />
+
+      {/* Gate confirmation dialog */}
+      <Dialog open={gateOpen} onOpenChange={setGateOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2.5 text-lg">
+              <span
+                className={`flex h-8 w-8 items-center justify-center rounded-xl ${
+                  hardBlocked ? 'bg-[#ffeaea] text-[#b33838]' : 'bg-[#ddf3ec] text-[#0a7c6b]'
+                }`}
+              >
+                <ShieldAlert className="h-5 w-5" />
+              </span>
+              {hardBlocked ? '导出硬门禁拦截' : '确认提交导出任务'}
+            </DialogTitle>
+            <DialogDescription className="pt-2">
+              {hardBlocked
+                ? '存在未通过的硬门禁项（权利、BGM 授权、预算或字幕/文案检测），请先按导出前检查提示修复后再试。'
+                : '确认已核验所有画面与配音授权、字幕同步误差 ≤ 300ms、并按要求保留 CC 署名信息。'}
+            </DialogDescription>
+          </DialogHeader>
+          <div
+            className={`mt-3 flex items-center gap-2 rounded-xl px-3.5 py-2.5 text-xs font-medium ${
+              hardBlocked ? 'bg-[#fff2f2] text-[#9e2b2b]' : 'bg-[#edf9f4] text-[#085e51]'
+            }`}
+          >
+            <Info className={`h-4 w-4 shrink-0 ${hardBlocked ? 'text-[#cc3d3d]' : 'text-[#0a7c6b]'}`} />
+            <span>
+              {hardBlocked
+                ? '硬门禁无法绕过，请修复上方阻断项'
+                : `预计输出：${exportVertical ? '1080×1920' : '1920×1080'} · ${exportSpeed.toFixed(2)}×`}
+            </span>
+          </div>
+          <DialogFooter className="mt-4">
+            <DialogClose render={<Button variant="outline" />}>关闭</DialogClose>
+            {hardBlocked && materialBlocked && onGoAssets ? (
+              <Button
+                variant="destructiveSolid"
+                onClick={() => {
+                  setGateOpen(false)
+                  onGoAssets()
+                }}
+              >
+                前往素材池修复
+              </Button>
+            ) : !hardBlocked ? (
+              <Button
+                disabled={!planConfirmed || !qualityApproved}
+                onClick={handleConfirmRights}
+              >
+                导出成片
+              </Button>
+            ) : null}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

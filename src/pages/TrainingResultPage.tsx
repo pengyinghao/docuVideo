@@ -75,7 +75,7 @@ export function TrainingResultPage({
           <Sparkles className="h-10 w-10 text-[#8fb4a7]" />
           <h1 className="text-xl font-bold text-[#173342]">暂无风格训练结果</h1>
           <p className="max-w-md text-sm text-[#5a7280]">
-            请先前往「风格训练」页面选择 1–10 条本地参考视频并运行分析，结果将自动保存至 SQLite 并支持版本回溯。
+            请先前往「风格训练」页面选择 1–50 条项目视频并运行分析，结果将自动保存至 SQLite 并支持版本回溯。
           </p>
           <Button onClick={onBackToTraining}>
             <ArrowLeft className="h-4 w-4" />

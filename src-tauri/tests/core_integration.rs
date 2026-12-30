@@ -60,7 +60,7 @@ fn test_migrations_wal_foreign_keys_and_seed_idempotency() {
 
     assert_eq!(db.journal_mode().unwrap().to_lowercase(), "wal");
     assert!(db.foreign_keys_enabled().unwrap());
-    assert_eq!(db.schema_version().unwrap(), 13);
+    assert_eq!(db.schema_version().unwrap(), 14);
 
     assert!(seed_demo_data(&db).unwrap());
     assert!(!seed_demo_data(&db).unwrap(), "second seed must be a no-op");
@@ -1153,7 +1153,7 @@ fn test_rs04_wal_checkpoint_backup_and_restore_including_corruption_rejection() 
         .create_backup(Some("测试 WAL 检查点备份".to_string()), None)
         .unwrap();
     assert_eq!(bkp.integrity_status, "ok");
-    assert_eq!(bkp.schema_version, 13);
+    assert_eq!(bkp.schema_version, 14);
     assert!(bkp.size_bytes > 0);
     assert!(std::path::Path::new(&bkp.file_path).is_file());
 
@@ -1220,7 +1220,7 @@ fn test_rs04_wal_checkpoint_backup_and_restore_including_corruption_rejection() 
 
     // Restore valid backup -> data reverts to backup point, rollback snapshot created.
     let restored = backups.restore_backup(&bkp.id).unwrap();
-    assert_eq!(restored.schema_version, 13);
+    assert_eq!(restored.schema_version, 14);
     assert_eq!(repo.list_projects().unwrap().len(), 3);
     assert_eq!(
         repo.get_script("ws-1").unwrap().text,
@@ -5692,8 +5692,9 @@ async fn test_search_similar_youtube_with_stub_sidecar() {
         .code,
         ErrorCode::BadRequest
     );
-    assert_eq!(
-        exec.search_similar_youtube(
+    // 6 seeds now succeed (limit raised from 5 to 50); 51 seeds return BadRequest.
+    let ok_six = exec
+        .search_similar_youtube(
             Some(&[
                 vid1.display().to_string(),
                 vid2.display().to_string(),
@@ -5702,6 +5703,23 @@ async fn test_search_similar_youtube_with_stub_sidecar() {
                 vid5.display().to_string(),
                 vid6.display().to_string(),
             ]),
+            None, None, None, None, None, None, Some(5), None, None, None, None, None, |_| {}
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_six.references.len(), 6);
+    let too_many: Vec<String> = (0..51)
+        .map(|i| {
+            let p = tmp.path().join(format!("extra_{i}.mp4"));
+            if !p.exists() {
+                std::fs::write(&p, format!("extra-{i}")).unwrap();
+            }
+            p.display().to_string()
+        })
+        .collect();
+    assert_eq!(
+        exec.search_similar_youtube(
+            Some(&too_many),
             None, None, None, None, None, None, Some(5), None, None, None, None, None, |_| {}
         )
         .await
@@ -6129,6 +6147,438 @@ async fn test_creation_history_migration_filtering_force_and_persistence() {
         .list_creation_history(Some("simHist0001"), None, None, None)
         .unwrap()
         .is_empty());
+
+    stub.abort();
+}
+
+#[tokio::test]
+async fn test_delete_material_all_statuses_and_safety() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::open_in_dir(tmp.path()).unwrap();
+    seed_demo_data(&db).unwrap();
+    let repo = Repository::new(db.clone());
+    let tasks = TaskService::new(repo.clone(), Arc::new(RecordingEmitter::new()));
+    let exec = TaskExecutor::new(repo.clone(), tasks, tmp.path().to_path_buf(), String::new());
+
+    // Create managed imports dir and an external dir
+    let imports_dir = tmp.path().join("imports");
+    std::fs::create_dir_all(&imports_dir).unwrap();
+    let managed_file = imports_dir.join("managed_video.mp4");
+    std::fs::write(&managed_file, b"managed-mp4-bytes").unwrap();
+    let external_dir = tempfile::tempdir().unwrap();
+    let external_file = external_dir.path().join("external_video.mp4");
+    std::fs::write(&external_file, b"external-mp4-bytes").unwrap();
+
+    // 1. Delete material with segments/scripts/episode link & managed file
+    let mat_ready = repo
+        .add_material_to_pool(AddMaterialInput {
+            project_id: "proj-batie".to_string(),
+            category_id: None,
+            episode_id: None,
+            source_url: "local://managed-del-1".to_string(),
+            title: "待删除已就绪素材".to_string(),
+            duration_sec: Some(45.0),
+            thumbnail: None,
+            status: Some(MaterialStatus::Ready),
+            rights_status: Some(RightsStatus::Authorized),
+            file_path: Some(managed_file.display().to_string()),
+            metadata: Some(serde_json::json!({"fingerprint": "fp-del-1"})),
+        })
+        .unwrap();
+    let _ = repo.apply_material_result(
+        &mat_ready.id,
+        docuvideo_lib::models::MaterialResultCallback {
+            task_id: None,
+            status: Some(MaterialStatus::Ready),
+            file_path: Some(managed_file.display().to_string()),
+            duration_sec: Some(45.0),
+            fingerprint: Some("fp-del-1".to_string()),
+            raw_fingerprint: Some("fp-del-1".to_string()),
+            published_fingerprint: Some("fp-del-1".to_string()),
+            source_id: None,
+            validator: None,
+            error_message: None,
+            metadata: None,
+        },
+    ).unwrap();
+    {
+        let conn = repo.db().lock().unwrap();
+        conn.execute(
+            "INSERT INTO workbench_segments (id, project_id, material_id, idx, timeline_order, track, title, start_sec, end_sec, src_in_sec, src_out_sec, thumbnail, audio_src, scene_summary, reason_type, reason, confidence, estimated_saved_sec, ai_suggested_delete, is_kept, status, created_at, updated_at)
+             VALUES ('seg-del-1', 'proj-batie', ?1, 1, 1, 'video', '开场', 0.0, 10.0, 0.0, 10.0, '', '', '画面', 'keep', '', 90, 0.0, 0, 1, 'keep', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z')",
+            rusqlite::params![mat_ready.id],
+        )
+        .unwrap();
+    }
+    let _ = repo.upsert_script_for_segment("seg-del-1", "测试文案").unwrap();
+
+    // Link an episode to this material
+    let cat = repo.list_categories(Some("proj-batie")).unwrap().remove(0);
+    let ep = repo
+        .create_episode(CreateEpisodeInput {
+            project_id: "proj-batie".to_string(),
+            category_id: cat.id,
+            episode_number: Some(99),
+            number_label: Some("第99集".to_string()),
+            title: "关联剧集".to_string(),
+            description: None,
+            status: Some(EpisodeStatus::Pending),
+            duration: None,
+            thumbnail: None,
+            material_id: Some(mat_ready.id.clone()),
+            cover_path: None,
+            publish_title: None,
+            publish_tags: None,
+            ai_disclosure: None,
+            ai_disclosure_text: None,
+            publish_status: None,
+        })
+        .unwrap();
+
+    let counts = repo.get_material_related_counts(&mat_ready.id).unwrap();
+    assert_eq!(counts.segments_count, 1);
+    assert_eq!(counts.scripts_count, 1);
+    assert_eq!(counts.episodes_count, 1);
+
+    let del_res = exec.delete_material(&mat_ready.id, true, false).await.unwrap();
+    assert_eq!(del_res.deleted_segments_count, 1);
+    assert_eq!(del_res.deleted_scripts_count, 1);
+    assert_eq!(del_res.unlinked_episodes_count, 1);
+    assert_eq!(del_res.deleted_files.len(), 1);
+    assert!(!managed_file.exists(), "managed file should be removed");
+    assert!(repo.get_material(&mat_ready.id).is_err());
+    // Episode remains intact with unlinked material_id
+    let ep_after = repo.get_episode(&ep.id).unwrap();
+    assert!(ep_after.material_id.is_none());
+
+    // Fingerprint is released so re-adding with same fingerprint succeeds
+    let readded = repo
+        .add_material_to_pool(AddMaterialInput {
+            project_id: "proj-batie".to_string(),
+            category_id: None,
+            episode_id: None,
+            source_url: "local://managed-del-1-retry".to_string(),
+            title: "重新导入同指纹".to_string(),
+            duration_sec: Some(45.0),
+            thumbnail: None,
+            status: Some(MaterialStatus::Ready),
+            rights_status: Some(RightsStatus::Authorized),
+            file_path: Some(external_file.display().to_string()),
+            metadata: None,
+        })
+        .unwrap();
+    assert!(readded.id != mat_ready.id);
+
+    // 2. External file MUST NOT be deleted (anti path-escape)
+    let ext_del = exec.delete_material(&readded.id, true, false).await.unwrap();
+    assert!(ext_del.deleted_files.is_empty());
+    assert_eq!(ext_del.skipped_files.len(), 1);
+    assert!(external_file.exists(), "external file outside managed dirs must remain");
+
+    // 3. Delete across queued, waiting_upload, failed, discarded
+    for st in [
+        MaterialStatus::Queued,
+        MaterialStatus::WaitingUpload,
+        MaterialStatus::Failed,
+        MaterialStatus::Discarded,
+    ] {
+        let m = repo
+            .add_material_to_pool(AddMaterialInput {
+                project_id: "proj-batie".to_string(),
+                category_id: None,
+                episode_id: None,
+                source_url: format!("https://example.com/{}", st.as_str()),
+                title: format!("状态删除测试-{}", st.as_str()),
+                duration_sec: Some(10.0),
+                thumbnail: None,
+                status: Some(st),
+                rights_status: Some(RightsStatus::Unknown),
+                file_path: None,
+                metadata: None,
+            })
+            .unwrap();
+        let res = exec.delete_material(&m.id, true, false).await.unwrap();
+        assert_eq!(res.material_id, m.id);
+        assert!(repo.get_material(&m.id).is_err());
+    }
+
+    // 4. Exported material: blocked when force=false, preserved export record when force=true
+    let mat_exp = repo
+        .add_material_to_pool(AddMaterialInput {
+            project_id: "proj-batie".to_string(),
+            category_id: None,
+            episode_id: None,
+            source_url: "https://youtu.be/expKeep0001".to_string(),
+            title: "已导出受保护素材".to_string(),
+            duration_sec: Some(60.0),
+            thumbnail: None,
+            status: Some(MaterialStatus::Ready),
+            rights_status: Some(RightsStatus::Authorized),
+            file_path: None,
+            metadata: None,
+        })
+        .unwrap();
+    let _ = repo
+        .update_material_status(UpdateMaterialStatusInput {
+            material_id: mat_exp.id.clone(),
+            status: MaterialStatus::Used,
+            progress: Some(100),
+            error_message: None,
+        })
+        .unwrap();
+    let exp = repo
+        .create_export_record(
+            "proj-batie",
+            &mat_exp.id,
+            None,
+            tmp.path().join("pkg-keep").to_str().unwrap(),
+            None,
+            serde_json::json!({}),
+        )
+        .unwrap();
+
+    let blocked_err = exec.delete_material(&mat_exp.id, true, false).await.unwrap_err();
+    assert_eq!(blocked_err.code, ErrorCode::Conflict);
+    assert_eq!(
+        blocked_err.details.as_ref().and_then(|d| d.get("reason")).and_then(|v| v.as_str()),
+        Some("has_exports")
+    );
+    assert!(repo.get_material(&mat_exp.id).is_ok());
+
+    let forced_res = exec.delete_material(&mat_exp.id, true, true).await.unwrap();
+    assert_eq!(forced_res.unlinked_exports_count, 1);
+    assert!(repo.get_material(&mat_exp.id).is_err());
+    let exp_after = repo.get_export(&exp.id).unwrap();
+    assert!(exp_after.material_id.is_none());
+    assert_eq!(
+        exp_after.metadata.get("materialDeleted").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    // Creation history from `used` transition stays intact
+    let hist = repo.list_creation_history(Some("expKeep0001"), None, None, None).unwrap();
+    assert_eq!(hist.len(), 1);
+}
+
+#[test]
+fn test_delete_task_and_clear_task_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::open_in_dir(tmp.path()).unwrap();
+    seed_demo_data(&db).unwrap();
+    let repo = Repository::new(db);
+
+    let mk_task = |status: TaskStatus, budget_state: &str, actual_cost: f64| -> docuvideo_lib::models::TaskRecord {
+        let t = repo
+            .create_task(CreateTaskInput {
+                project_id: "proj-batie".to_string(),
+                material_id: None,
+                kind: TaskKind::Crawl,
+                stage: Some("crawl".to_string()),
+                model_used: None,
+                idempotency_key: None,
+                payload: Some(serde_json::json!({})),
+                priority: None,
+                estimated_cost: Some(0.0),
+            })
+            .unwrap();
+        let conn = repo.db().lock().unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = ?1, budget_state = ?2, actual_cost = ?3 WHERE id = ?4",
+            rusqlite::params![status.as_str(), budget_state, actual_cost, t.id],
+        )
+        .unwrap();
+        if matches!(status, TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled) {
+            conn.execute(
+                "INSERT INTO task_callback_events (task_id, seq, event_kind, received_at) VALUES (?1, 1, 'done', '2026-12-30T00:00:00Z')",
+                rusqlite::params![t.id],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        repo.get_task(&t.id).unwrap()
+    };
+
+    let t_running = mk_task(TaskStatus::Running, "none", 0.0);
+    let t_queued = mk_task(TaskStatus::Queued, "none", 0.0);
+    let t_paused = mk_task(TaskStatus::Paused, "reserved", 0.0);
+    let t_done = mk_task(TaskStatus::Completed, "none", 0.0);
+    let t_settled = mk_task(TaskStatus::Completed, "settled", 0.25);
+    let t_failed = mk_task(TaskStatus::Failed, "none", 0.0);
+    let t_cancelled = mk_task(TaskStatus::Cancelled, "none", 0.0);
+
+    // Running & queued cannot be deleted directly
+    for active in [&t_running, &t_queued] {
+        let err = repo.delete_task(&active.id).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+    }
+
+    // Paused can be deleted explicitly
+    let del_paused = repo.delete_task(&t_paused.id).unwrap();
+    assert_eq!(del_paused.status, "paused");
+    assert!(repo.get_task(&t_paused.id).is_err());
+
+    // Invalid status filter rejected
+    let bad = repo.clear_task_history(Some("proj-batie"), Some("invalid"), None).unwrap_err();
+    assert_eq!(bad.code, ErrorCode::BadRequest);
+
+    // Clear failed only
+    let cleared_failed = repo
+        .clear_task_history(Some("proj-batie"), Some("failed"), None)
+        .unwrap();
+    assert_eq!(cleared_failed.deleted_count, 1);
+    assert_eq!(cleared_failed.deleted_events_count, 1);
+    assert!(repo.get_task(&t_failed.id).is_err());
+    assert!(repo.get_task(&t_done.id).is_ok());
+
+    // Clear all terminal: removes completed (unsettled) + cancelled, protects current-month settled + running/queued
+    let cleared_all = repo
+        .clear_task_history(Some("proj-batie"), Some("all_terminal"), None)
+        .unwrap();
+    assert_eq!(cleared_all.deleted_count, 2);
+    assert_eq!(cleared_all.skipped_budget_settled_count, 1);
+    assert!(repo.get_task(&t_done.id).is_err());
+    assert!(repo.get_task(&t_cancelled.id).is_err());
+    assert!(repo.get_task(&t_settled.id).is_ok(), "current-month settled task preserved");
+    assert!(repo.get_task(&t_running.id).is_ok());
+    assert!(repo.get_task(&t_queued.id).is_ok());
+}
+
+#[tokio::test]
+async fn test_search_similar_youtube_auto_collects_over_5_and_skipped_seeds() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::open_in_dir(tmp.path()).unwrap();
+    seed_demo_data(&db).unwrap();
+    let repo = Repository::new(db);
+    let tasks = TaskService::new(repo.clone(), Arc::new(RecordingEmitter::new()));
+
+    // Create 12 real videos inside `<data_dir>/imports/` (exceeding old cap of 5)
+    let imports_dir = tmp.path().join("imports");
+    std::fs::create_dir_all(&imports_dir).unwrap();
+    for i in 0..12 {
+        let p = imports_dir.join(format!("auto_seed_{i:02}.mp4"));
+        std::fs::write(&p, format!("bytes-{i}")).unwrap();
+        let st = if i < 10 { MaterialStatus::Ready } else { MaterialStatus::WaitingUpload };
+        repo.add_material_to_pool(AddMaterialInput {
+            project_id: "proj-batie".to_string(),
+            category_id: None,
+            episode_id: None,
+            source_url: format!("local://auto-seed-{i}"),
+            title: format!("项目视频 {i}"),
+            duration_sec: Some(30.0 + i as f64),
+            thumbnail: None,
+            status: Some(st),
+            rights_status: Some(RightsStatus::Authorized),
+            file_path: Some(p.display().to_string()),
+            metadata: None,
+        })
+        .unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let received_counts = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+    let rc_clone = received_counts.clone();
+    let stub = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let rc_clone = rc_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("POST /tasks") {
+                    if let Some(idx) = req.find("\r\n\r\n") {
+                        let body = &req[idx + 4..];
+                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
+                            let cnt = json["payload"]["referencePaths"]
+                                .as_array()
+                                .map(|a| a.len())
+                                .unwrap_or(0);
+                            rc_clone.lock().unwrap().push(cnt);
+                        }
+                    }
+                    let resp_body = serde_json::json!({
+                        "taskId": "auto-multi",
+                        "kind": "ingest.findSimilar",
+                        "status": "queued",
+                        "stage": "queued",
+                        "progress": 0
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else {
+                    let evt = serde_json::json!({
+                        "taskId": "auto-multi",
+                        "seq": 1,
+                        "stage": "completed",
+                        "progress": 100,
+                        "status": "completed",
+                        "result": {
+                            "reference": { "seedCount": 11, "durationSec": 390.0 },
+                            "seeds": [
+                                { "path": "/ok/1.mp4", "durationSec": 30.0, "sampleFrames": [] }
+                            ],
+                            "skippedSeeds": [
+                                { "path": "/bad/missing.mp4", "reason": "unreadable" }
+                            ],
+                            "queries": ["workshop"],
+                            "method": "heuristic",
+                            "usedFallback": true,
+                            "candidates": []
+                        }
+                    })
+                    .to_string()
+                        + "\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{evt}",
+                        evt.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let exec = TaskExecutor::new(repo.clone(), tasks, tmp.path().to_path_buf(), "test-token".to_string())
+        .with_base_url(base_url);
+    let res = exec
+        .search_similar_youtube(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("proj-batie"),
+            None, // default auto-collect ALL real videos
+            Some(10),
+            None,
+            Some(true),
+            Some(true),
+            Some(false),
+            Some("auto-multi"),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+    // All 12 real videos were automatically sent without hitting old cap of 5
+    let counts = received_counts.lock().unwrap().clone();
+    assert_eq!(counts, vec![12]);
+    assert_eq!(res.total_available_seeds, Some(12));
+    assert_eq!(res.skipped_seeds.len(), 1);
+    assert!(res.used_seed_summary.as_deref().unwrap_or("").contains("跳过 1"));
 
     stub.abort();
 }

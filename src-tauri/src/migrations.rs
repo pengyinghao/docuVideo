@@ -76,10 +76,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0013_creation_history",
         sql: include_str!("migrations/0013_creation_history.sql"),
     },
+    Migration {
+        version: 14,
+        name: "0014_exports_nullable_material",
+        sql: include_str!("migrations/0014_exports_nullable_material.sql"),
+    },
 ];
 
 /// Latest schema version defined by embedded migrations.
-pub const LATEST_SCHEMA_VERSION: i64 = 13;
+pub const LATEST_SCHEMA_VERSION: i64 = 14;
 
 /// Runs all unapplied migrations inside transactions and returns the latest schema version.
 pub fn run_migrations(conn: &mut Connection) -> AppResult<i64> {
@@ -98,27 +103,39 @@ pub fn run_migrations(conn: &mut Connection) -> AppResult<i64> {
         if migration.version <= current_version {
             continue;
         }
-        let tx = conn
-            .transaction()
-            .map_err(|e| AppError::migration(format!("Failed to begin migration tx: {e}")))?;
-        tx.execute_batch(migration.sql).map_err(|e| {
-            AppError::migration(format!(
-                "Migration v{} ({}) failed: {e}",
-                migration.version, migration.name
-            ))
-        })?;
-        if migration.version == 13 {
-            crate::creation_history::backfill_creation_history(&tx).map_err(|e| {
-                AppError::migration(format!("Migration v13 backfill failed: {e}"))
-            })?;
+        if migration.version == 14 {
+            // SQLite requires foreign_keys = OFF outside a transaction to rebuild a table referenced by no FKs.
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")
+                .map_err(|e| AppError::migration(format!("Failed to disable FK for v14: {e}")))?;
         }
-        tx.execute(
-            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
-            rusqlite::params![migration.version, migration.name, now_iso8601()],
-        )
-        .map_err(|e| AppError::migration(format!("Failed to record migration version: {e}")))?;
-        tx.commit()
-            .map_err(|e| AppError::migration(format!("Failed to commit migration tx: {e}")))?;
+        let res = (|| -> AppResult<()> {
+            let tx = conn
+                .transaction()
+                .map_err(|e| AppError::migration(format!("Failed to begin migration tx: {e}")))?;
+            tx.execute_batch(migration.sql).map_err(|e| {
+                AppError::migration(format!(
+                    "Migration v{} ({}) failed: {e}",
+                    migration.version, migration.name
+                ))
+            })?;
+            if migration.version == 13 {
+                crate::creation_history::backfill_creation_history(&tx).map_err(|e| {
+                    AppError::migration(format!("Migration v13 backfill failed: {e}"))
+                })?;
+            }
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![migration.version, migration.name, now_iso8601()],
+            )
+            .map_err(|e| AppError::migration(format!("Failed to record migration version: {e}")))?;
+            tx.commit()
+                .map_err(|e| AppError::migration(format!("Failed to commit migration tx: {e}")))?;
+            Ok(())
+        })();
+        if migration.version == 14 {
+            let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        }
+        res?;
         current_version = migration.version;
     }
 

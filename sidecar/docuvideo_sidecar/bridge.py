@@ -11,6 +11,7 @@ from pathlib import Path
 from threading import BoundedSemaphore, Event, Thread
 from urllib.parse import parse_qs, urlsplit
 
+from .contracts import MAX_REFERENCE_PATHS
 from .errors import SidecarError, require
 from .models import change_model, default_model, manifest, models_root, ollama_directory, ollama_imported, ollama_manifest
 from .pipeline.parallel import concurrency
@@ -113,7 +114,8 @@ def inference_prompt(operation, payload):
             fields = VISUAL_SCHEMA
         elif operation == QUERY_OPERATION:
             seed_indices = [frame.get("seedIndex") for frame in frames]
-            require(all(type(i) is int and 0 <= i < 5 for i in seed_indices), "Invalid seed index")
+            require(all(type(i) is int and 0 <= i < MAX_REFERENCE_PATHS for i in seed_indices),
+                    "Invalid seed index")
             system = ("为图中可见的主体和动作生成 YouTube 搜索词。queries.en 必须用英文，"
                       "queries.zh 必须用简体中文，每种语言写 1–3 条。搜索词应描述具体主题，"
                       "禁止猜测身份或转录画面文字。topics 写主题，visualStyleNotes 简述画面风格。")

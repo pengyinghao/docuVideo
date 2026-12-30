@@ -2,7 +2,6 @@ import * as React from 'react'
 import {
   Clapperboard,
   Download,
-  Film,
   Home,
   ListChecks,
   Play,
@@ -22,15 +21,14 @@ interface NavItemConfig {
   matchPages: PageId[]
 }
 
-const NAV_ITEMS: NavItemConfig[] = [
+export const NAV_ITEMS: NavItemConfig[] = [
   { id: 'categories', label: '项目', icon: Home, matchPages: ['categories', 'category-videos'] },
   {
     id: 'style-training',
     label: '风格训练',
     icon: Wand2,
-    matchPages: ['style-training', 'training-result'],
+    matchPages: ['style-training', 'training-result', 'assets'],
   },
-  { id: 'assets', label: '素材中心', icon: Film, matchPages: ['assets'] },
   {
     id: 'workbench',
     label: '解说配音工作台',

@@ -383,6 +383,33 @@ pub fn update_material_metadata(
 }
 
 #[tauri::command]
+pub fn get_material_related_counts(
+    state: State<'_, AppState>,
+    material_id: String,
+) -> AppResult<crate::models::MaterialRelatedCounts> {
+    state.repo.get_material_related_counts(&material_id)
+}
+
+#[tauri::command]
+pub async fn delete_material(
+    state: State<'_, AppState>,
+    material_id: String,
+    delete_files: Option<bool>,
+    force: Option<bool>,
+) -> AppResult<crate::models::DeleteMaterialResult> {
+    let res = state
+        .executor
+        .delete_material(
+            &material_id,
+            delete_files.unwrap_or(true),
+            force.unwrap_or(false),
+        )
+        .await?;
+    state.invalidate_storage_summary_cache();
+    Ok(res)
+}
+
+#[tauri::command]
 pub fn retry_crawl(
     state: State<'_, AppState>,
     material_id: String,
@@ -1035,6 +1062,26 @@ pub fn retry_task(state: State<'_, AppState>, task_id: String) -> AppResult<Task
     let task = state.tasks.retry(&task_id)?;
     state.executor.trigger_dispatch();
     Ok(task)
+}
+
+#[tauri::command]
+pub fn delete_task(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> AppResult<crate::models::DeleteTaskResult> {
+    state.repo.delete_task(&task_id)
+}
+
+#[tauri::command]
+pub fn clear_task_history(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+    status: Option<String>,
+    before_days: Option<u32>,
+) -> AppResult<crate::models::ClearTaskHistoryResult> {
+    state
+        .repo
+        .clear_task_history(project_id.as_deref(), status.as_deref(), before_days)
 }
 
 #[tauri::command]

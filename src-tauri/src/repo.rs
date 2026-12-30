@@ -1871,6 +1871,371 @@ impl Repository {
         Ok(items)
     }
 
+    pub fn get_material_related_counts(
+        &self,
+        material_id: &str,
+    ) -> AppResult<crate::models::MaterialRelatedCounts> {
+        let _ = self.get_material(material_id)?;
+        let conn = self.db.lock()?;
+        let segments_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM workbench_segments WHERE material_id = ?1",
+            params![material_id],
+            |row| row.get(0),
+        )?;
+        let scripts_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM scripts WHERE segment_id IN (SELECT id FROM workbench_segments WHERE material_id = ?1)",
+            params![material_id],
+            |row| row.get(0),
+        )?;
+        let tasks_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE material_id = ?1",
+            params![material_id],
+            |row| row.get(0),
+        )?;
+        let active_tasks_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE material_id = ?1 AND status IN ('queued', 'running', 'paused')",
+            params![material_id],
+            |row| row.get(0),
+        )?;
+        let exports_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM exports WHERE material_id = ?1",
+            params![material_id],
+            |row| row.get(0),
+        )?;
+        let episodes_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM episodes WHERE material_id = ?1",
+            params![material_id],
+            |row| row.get(0),
+        )?;
+        Ok(crate::models::MaterialRelatedCounts {
+            material_id: material_id.to_string(),
+            segments_count: segments_count as usize,
+            scripts_count: scripts_count as usize,
+            tasks_count: tasks_count as usize,
+            active_tasks_count: active_tasks_count as usize,
+            exports_count: exports_count as usize,
+            episodes_count: episodes_count as usize,
+        })
+    }
+
+    pub fn list_active_task_ids_for_material(&self, material_id: &str) -> AppResult<Vec<String>> {
+        let conn = self.db.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM tasks WHERE material_id = ?1 AND status IN ('queued', 'running', 'paused')",
+        )?;
+        let rows = stmt.query_map(params![material_id], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for r in rows {
+            ids.push(r?);
+        }
+        Ok(ids)
+    }
+
+    pub fn is_file_path_referenced_by_other_material(
+        &self,
+        excluded_material_id: &str,
+        file_path: &str,
+    ) -> AppResult<bool> {
+        let conn = self.db.lock()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM materials WHERE id != ?1 AND file_path = ?2",
+            params![excluded_material_id, file_path],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Deletes a material row across ALL statuses inside an immediate transaction.
+    /// - Rejects when `exports` references the material and `force == false` (`Conflict`, details.reason = "has_exports").
+    /// - When `force == true`, preserves export records & exported files while unlinking `exports.material_id = NULL`
+    ///   and annotating `exports.metadata` with `materialDeleted: true` and `deletedMaterialTitle`.
+    /// - Deletes associated `workbench_segments` and `scripts` (via FK cascade).
+    /// - Unlinks `episodes.material_id`, `batch_items.material_id`, `tasks.material_id` (via FK ON DELETE SET NULL).
+    /// - Leaves `creation_history` intact so user creation history is not erased unexpectedly.
+    /// - Releases `raw_fingerprint` / `published_fingerprint` automatically with the material row.
+    pub fn delete_material_record(
+        &self,
+        material_id: &str,
+        force: bool,
+    ) -> AppResult<(Material, crate::models::DeleteMaterialResult)> {
+        let mat = self.get_material(material_id)?;
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let exports_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM exports WHERE material_id = ?1",
+            params![material_id],
+            |row| row.get(0),
+        )?;
+        if exports_count > 0 && !force {
+            return Err(AppError::conflict(format!(
+                "素材「{}」已关联 {exports_count} 条导出记录，请确认保留导出记录并解除关联后再删除",
+                mat.title
+            ))
+            .with_details(serde_json::json!({
+                "reason": "has_exports",
+                "exportCount": exports_count,
+                "materialId": material_id,
+            })));
+        }
+
+        let active_tasks: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE material_id = ?1 AND status = 'running'",
+            params![material_id],
+            |row| row.get(0),
+        )?;
+        if active_tasks > 0 {
+            return Err(AppError::conflict(format!(
+                "素材「{}」仍有 {active_tasks} 个运行中任务，请先取消后再删除",
+                mat.title
+            ))
+            .with_details(serde_json::json!({
+                "reason": "has_running_tasks",
+                "runningCount": active_tasks,
+            })));
+        }
+
+        let segments_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM workbench_segments WHERE material_id = ?1",
+            params![material_id],
+            |row| row.get(0),
+        )?;
+        let scripts_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM scripts WHERE segment_id IN (SELECT id FROM workbench_segments WHERE material_id = ?1)",
+            params![material_id],
+            |row| row.get(0),
+        )?;
+        let episodes_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM episodes WHERE material_id = ?1",
+            params![material_id],
+            |row| row.get(0),
+        )?;
+
+        if exports_count > 0 {
+            let now = now_iso8601();
+            let mut stmt = tx.prepare(
+                "SELECT id, metadata_json FROM exports WHERE material_id = ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![material_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            for (exp_id, meta_str) in rows {
+                let mut meta = serde_json::from_str::<serde_json::Value>(&meta_str)
+                    .unwrap_or_else(|_| serde_json::json!({}));
+                if let Some(obj) = meta.as_object_mut() {
+                    obj.insert("materialDeleted".to_string(), serde_json::json!(true));
+                    obj.insert("deletedMaterialTitle".to_string(), serde_json::json!(mat.title));
+                    obj.insert("deletedAt".to_string(), serde_json::json!(now));
+                }
+                let updated_json = serde_json::to_string(&meta).unwrap_or_else(|_| "{}".to_string());
+                tx.execute(
+                    "UPDATE exports SET material_id = NULL, metadata_json = ?1 WHERE id = ?2",
+                    params![updated_json, exp_id],
+                )?;
+            }
+        }
+
+        // Explicitly delete segments & scripts (also covered by FK cascade) and unlink episodes/batch_items.
+        tx.execute(
+            "DELETE FROM scripts WHERE segment_id IN (SELECT id FROM workbench_segments WHERE material_id = ?1)",
+            params![material_id],
+        )?;
+        tx.execute(
+            "DELETE FROM workbench_segments WHERE material_id = ?1",
+            params![material_id],
+        )?;
+        tx.execute(
+            "UPDATE episodes SET material_id = NULL, updated_at = ?1 WHERE material_id = ?2",
+            params![now_iso8601(), material_id],
+        )?;
+        tx.execute(
+            "UPDATE batch_items SET material_id = NULL, updated_at = ?1 WHERE material_id = ?2",
+            params![now_iso8601(), material_id],
+        )?;
+        tx.execute("DELETE FROM materials WHERE id = ?1", params![material_id])?;
+        tx.commit()?;
+
+        let summary = crate::models::DeleteMaterialResult {
+            material_id: mat.id.clone(),
+            title: mat.title.clone(),
+            deleted_segments_count: segments_count as usize,
+            deleted_scripts_count: scripts_count as usize,
+            cancelled_tasks_count: 0,
+            unlinked_exports_count: exports_count as usize,
+            unlinked_episodes_count: episodes_count as usize,
+            deleted_files: Vec::new(),
+            skipped_files: Vec::new(),
+            freed_bytes: 0,
+            removed_thumb_files: 0,
+        };
+        Ok((mat, summary))
+    }
+
+    /// Deletes a single task record when it is in a terminal or paused state
+    /// (`completed`, `failed`, `cancelled`, `paused`). Running/queued tasks must be cancelled first.
+    /// Removes associated `task_callback_events`; preserves `exports`, `materials`, and `creation_history`.
+    pub fn delete_task(&self, task_id: &str) -> AppResult<crate::models::DeleteTaskResult> {
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, f64, String)> = tx
+            .query_row(
+                "SELECT status, reserved_budget, budget_state FROM tasks WHERE id = ?1",
+                params![task_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((status_str, reserved_budget, budget_state)) = row else {
+            return Err(AppError::not_found("task", task_id));
+        };
+        if !matches!(
+            status_str.as_str(),
+            "completed" | "failed" | "cancelled" | "paused"
+        ) {
+            return Err(AppError::conflict(
+                "运行中或排队中的任务不可直接删除，请先取消后再删除",
+            )
+            .with_details(serde_json::json!({
+                "reason": "task_active",
+                "status": status_str,
+                "taskId": task_id,
+            })));
+        }
+
+        let released_reserved_budget = if budget_state == "reserved" && reserved_budget > 0.0 {
+            reserved_budget
+        } else {
+            0.0
+        };
+        let deleted_events_count = tx.execute(
+            "DELETE FROM task_callback_events WHERE task_id = ?1",
+            params![task_id],
+        )?;
+        tx.execute("DELETE FROM tasks WHERE id = ?1", params![task_id])?;
+        tx.commit()?;
+
+        Ok(crate::models::DeleteTaskResult {
+            task_id: task_id.to_string(),
+            status: status_str,
+            deleted_events_count,
+            released_reserved_budget,
+        })
+    }
+
+    /// Clears terminal task history records (`completed` / `failed` / `cancelled` / `all_terminal`).
+    /// Never deletes `running`, `queued`, or `paused` tasks. Protects current-month
+    /// `budget_state = 'settled'` tasks so monthly budget totals stay accurate.
+    /// Does not touch `exports`, `materials`, or `creation_history`.
+    pub fn clear_task_history(
+        &self,
+        project_id: Option<&str>,
+        status: Option<&str>,
+        before_days: Option<u32>,
+    ) -> AppResult<crate::models::ClearTaskHistoryResult> {
+        let filter_status = status
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("all_terminal")
+            .to_ascii_lowercase();
+        let allowed_statuses: &[&str] = match filter_status.as_str() {
+            "completed" => &["completed"],
+            "failed" => &["failed"],
+            "cancelled" => &["cancelled"],
+            "all_terminal" | "all" => &["completed", "failed", "cancelled"],
+            other => {
+                return Err(AppError::new(
+                    crate::error::ErrorCode::BadRequest,
+                    format!(
+                        "不支持的任务清理状态筛选：'{other}'（可选：completed / failed / cancelled / all_terminal）"
+                    ),
+                ));
+            }
+        };
+
+        let cutoff_iso: Option<String> = before_days.and_then(|days| {
+            if days == 0 {
+                return None;
+            }
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let cutoff_secs = now_secs.saturating_sub((days as i64) * 86_400);
+            Some(crate::time_util::format_unix_seconds_utc(cutoff_secs))
+        });
+        let now_iso = now_iso8601();
+        let current_month_prefix = now_iso.get(..7).unwrap_or("9999-12").to_string();
+
+        let placeholders = allowed_statuses
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let mut where_sql = format!("status IN ({placeholders})");
+        let mut params_vec: Vec<rusqlite::types::Value> = allowed_statuses
+            .iter()
+            .map(|s| rusqlite::types::Value::Text((*s).to_string()))
+            .collect();
+        if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            params_vec.push(rusqlite::types::Value::Text(pid.to_string()));
+            where_sql.push_str(&format!(" AND project_id = ?{}", params_vec.len()));
+        }
+        if let Some(cutoff) = cutoff_iso {
+            params_vec.push(rusqlite::types::Value::Text(cutoff));
+            where_sql.push_str(&format!(
+                " AND COALESCE(finished_at, updated_at) < ?{}",
+                params_vec.len()
+            ));
+        }
+
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let skipped_sql = format!(
+            "SELECT COUNT(*) FROM tasks WHERE {where_sql} AND budget_state = 'settled' AND created_at >= ?{}",
+            params_vec.len() + 1
+        );
+        let mut skipped_params = params_vec.clone();
+        skipped_params.push(rusqlite::types::Value::Text(current_month_prefix.clone()));
+        let skipped_budget_settled_count: i64 = tx.query_row(
+            &skipped_sql,
+            rusqlite::params_from_iter(skipped_params.iter()),
+            |row| row.get(0),
+        )?;
+
+        let delete_filter_sql = format!(
+            "{where_sql} AND NOT (budget_state = 'settled' AND created_at >= ?{})",
+            params_vec.len() + 1
+        );
+        let mut delete_params = params_vec;
+        delete_params.push(rusqlite::types::Value::Text(current_month_prefix));
+
+        let events_sql = format!(
+            "DELETE FROM task_callback_events WHERE task_id IN (SELECT id FROM tasks WHERE {delete_filter_sql})"
+        );
+        let deleted_events_count = tx.execute(
+            &events_sql,
+            rusqlite::params_from_iter(delete_params.iter()),
+        )?;
+
+        let tasks_sql = format!("DELETE FROM tasks WHERE {delete_filter_sql}");
+        let deleted_count = tx.execute(
+            &tasks_sql,
+            rusqlite::params_from_iter(delete_params.iter()),
+        )?;
+
+        tx.commit()?;
+        Ok(crate::models::ClearTaskHistoryResult {
+            deleted_count,
+            deleted_events_count,
+            skipped_budget_settled_count: skipped_budget_settled_count as usize,
+        })
+    }
+
     pub fn get_material(&self, material_id: &str) -> AppResult<Material> {
         let conn = self.db.lock()?;
         let sql = format!("SELECT {MATERIAL_SELECT_COLS} FROM materials WHERE id = ?1");
@@ -4865,13 +5230,18 @@ impl Repository {
         let existing = self.get_export(export_id)?;
         let status = validate_export_result_status(&cb.status)?;
 
-        // Verify export's material still belongs to the same project.
-        let mat = self.get_material(&existing.material_id)?;
-        if mat.project_id != existing.project_id {
-            return Err(AppError::validation(
-                "Export material does not belong to export project",
-            ));
-        }
+        // Verify export's material (when still present) belongs to the same project.
+        let mat_opt = if let Some(ref mid) = existing.material_id {
+            let mat = self.get_material(mid)?;
+            if mat.project_id != existing.project_id {
+                return Err(AppError::validation(
+                    "Export material does not belong to export project",
+                ));
+            }
+            Some(mat)
+        } else {
+            None
+        };
 
         // Verify task ownership if export or callback references a task.
         if let Some(ref cb_tid) = cb.task_id {
@@ -4922,31 +5292,33 @@ impl Repository {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if !is_placeholder {
-                let now = now_iso8601();
-                let _ = crate::creation_history::upsert_history_conn(
-                    &conn,
-                    crate::creation_history::UpsertHistoryArgs {
-                        source_url: &mat.source_url,
-                        file_path: mat.file_path.as_deref(),
-                        title: &mat.title,
-                        duration_sec: mat.duration_sec,
-                        thumbnail: &mat.thumbnail,
-                        raw_fingerprint: mat.raw_fingerprint.as_deref(),
-                        published_fingerprint: mat
-                            .published_fingerprint
-                            .as_deref()
-                            .or(mat.fingerprint.as_deref()),
-                        project_id: Some(&existing.project_id),
-                        episode_id: mat.episode_id.as_deref(),
-                        material_id: Some(&mat.id),
-                        used_at: &now,
-                        status: "exported",
-                        export_id: Some(export_id),
-                        export_path: Some(&package_path),
-                        increment_export: true,
-                        notes: None,
-                    },
-                );
+                if let Some(ref mat) = mat_opt {
+                    let now = now_iso8601();
+                    let _ = crate::creation_history::upsert_history_conn(
+                        &conn,
+                        crate::creation_history::UpsertHistoryArgs {
+                            source_url: &mat.source_url,
+                            file_path: mat.file_path.as_deref(),
+                            title: &mat.title,
+                            duration_sec: mat.duration_sec,
+                            thumbnail: &mat.thumbnail,
+                            raw_fingerprint: mat.raw_fingerprint.as_deref(),
+                            published_fingerprint: mat
+                                .published_fingerprint
+                                .as_deref()
+                                .or(mat.fingerprint.as_deref()),
+                            project_id: Some(&existing.project_id),
+                            episode_id: mat.episode_id.as_deref(),
+                            material_id: Some(&mat.id),
+                            used_at: &now,
+                            status: "exported",
+                            export_id: Some(export_id),
+                            export_path: Some(&package_path),
+                            increment_export: true,
+                            notes: None,
+                        },
+                    );
+                }
             }
         }
         drop(conn);
@@ -5189,7 +5561,7 @@ impl Repository {
         let export = ExportRecord {
             id,
             project_id: project_id.to_string(),
-            material_id: material_id.to_string(),
+            material_id: Some(material_id.to_string()),
             task_id: None,
             format: "mp4+srt+meta".to_string(),
             package_path: package_dir,

@@ -36,6 +36,7 @@ interface CrawlTaskListProps {
   onImportLocal?: (categoryId?: string) => void
   onDiscard: (id: string) => void
   onRestore: (id: string) => void
+  onDelete?: (task: CrawlTaskItem) => void
   onChangeCollection: (id: string, collection: string, categoryId?: string) => void
 }
 
@@ -74,6 +75,7 @@ export function CrawlTaskList({
   onImportLocal,
   onDiscard,
   onRestore,
+  onDelete,
   onChangeCollection,
 }: CrawlTaskListProps) {
   const [filter, setFilter] = React.useState<'all' | CrawlTaskStatus>('all')
@@ -141,7 +143,7 @@ export function CrawlTaskList({
       <div className="divide-y divide-[#edf5f1]">
         {filtered.length === 0 && (
           <div className="py-10 text-center text-sm text-[#7a929e]">
-            当前筛选条件下暂无素材，可先去「素材发现」加入候选视频。
+            当前筛选条件下暂无素材，可先去「相似 YouTube 推荐」或「手动搜索/链接」加入候选视频。
           </div>
         )}
 
@@ -299,26 +301,15 @@ export function CrawlTaskList({
                 )}
 
                 {task.status === 'ready' && (
-                  <>
-                    <Button
-                      variant="pill"
-                      size="sm"
-                      onClick={() => onSendToWorkbench(task)}
-                      className="px-4"
-                    >
-                      <Clapperboard className="h-3.5 w-3.5" />
-                      创建解说工作台
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-8 w-8 text-[#7a929e] hover:text-[#cc3d3d]"
-                      onClick={() => onDiscard(task.id)}
-                      aria-label="标记废弃"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </Button>
-                  </>
+                  <Button
+                    variant="pill"
+                    size="sm"
+                    onClick={() => onSendToWorkbench(task)}
+                    className="px-4"
+                  >
+                    <Clapperboard className="h-3.5 w-3.5" />
+                    创建解说工作台
+                  </Button>
                 )}
 
                 {task.status === 'used' && (
@@ -357,9 +348,32 @@ export function CrawlTaskList({
                     title="已废弃为终态，点击将展示后端状态机校验结果"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
-                    已废弃（终态）
+                    已废弃
                   </Button>
                 )}
+
+                {onDelete ? (
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-8 w-8 text-[#7a929e] hover:bg-[#fff0f0] hover:text-[#b33838]"
+                    onClick={() => onDelete(task)}
+                    aria-label={`删除 ${task.title}`}
+                    title="删除此素材"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </Button>
+                ) : task.status === 'ready' ? (
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-8 w-8 text-[#7a929e] hover:text-[#cc3d3d]"
+                    onClick={() => onDiscard(task.id)}
+                    aria-label="标记废弃"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </Button>
+                ) : null}
               </div>
             </div>
           )

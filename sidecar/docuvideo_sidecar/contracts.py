@@ -5,6 +5,13 @@ from pathlib import Path
 from .errors import require
 
 US = 1_000_000
+MAX_REFERENCE_PATHS = 50
+REFERENCE_VIDEO_SUFFIXES = {".mp4", ".mkv", ".mov", ".webm", ".m4v", ".avi"}
+
+
+def validate_reference_suffix(path):
+    require(Path(path).suffix.lower() in REFERENCE_VIDEO_SUFFIXES,
+            "Reference path must have a supported video extension")
 
 
 def seconds_to_us(value):
@@ -62,18 +69,22 @@ def bind_request(payload, roots):
                 bind_path(bound["render"], field)
     if "videoPaths" in bound:
         paths = bound["videoPaths"]
-        require(isinstance(paths, list) and 1 <= len(paths) <= 10,
-                "videoPaths must contain 1–10 paths")
+        require(isinstance(paths, list) and 1 <= len(paths) <= MAX_REFERENCE_PATHS,
+                f"videoPaths must contain 1–{MAX_REFERENCE_PATHS} paths")
         bound["videoPaths"] = list(paths)
         for index in range(len(paths)):
             bind_path(bound["videoPaths"], index, f"videoPaths[{index}]")
+            validate_reference_suffix(bound["videoPaths"][index])
     if "referencePaths" in bound:
         paths = bound["referencePaths"]
-        require(isinstance(paths, list) and 1 <= len(paths) <= 5,
-                "referencePaths must contain 1–5 paths")
+        require(isinstance(paths, list) and 1 <= len(paths) <= MAX_REFERENCE_PATHS,
+                f"referencePaths must contain 1–{MAX_REFERENCE_PATHS} paths")
         bound["referencePaths"] = list(paths)
         for index in range(len(paths)):
             bind_path(bound["referencePaths"], index, f"referencePaths[{index}]")
+            validate_reference_suffix(bound["referencePaths"][index])
         require("referencePath" not in bound or bound["referencePath"] == bound["referencePaths"][0],
                 "referencePath must match the first referencePaths entry")
+    if "referencePath" in bound:
+        validate_reference_suffix(bound["referencePath"])
     return bound

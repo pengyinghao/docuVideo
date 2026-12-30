@@ -135,7 +135,7 @@ export const VideoPreviewStage = React.memo(function VideoPreviewStage({
               />
             ) : (
               <div className="flex h-full w-full items-center justify-center bg-[#0d1c24] text-xs text-white/60">
-                暂无视频源，请先在素材中心导入或选择素材
+                暂无视频源，请先在「风格训练 → 素材池」导入或选择素材
               </div>
             )}
 

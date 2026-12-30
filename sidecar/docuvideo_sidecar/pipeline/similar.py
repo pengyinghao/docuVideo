@@ -6,11 +6,12 @@ from pathlib import Path
 import re
 from time import monotonic
 
+from ..contracts import MAX_REFERENCE_PATHS, validate_reference_suffix
 from ..errors import SidecarError, require
 from ..lifecycle import task_scratch
 from ..runner import check_cancel
 from .ingest import search_exclusions
-from .parallel import concurrency, ordered_analysis
+from .parallel import concurrency, ordered_analysis, representatives
 from .providers import infer_with_cancel
 
 THUMB_LIMIT = 512 * 1024
@@ -19,7 +20,17 @@ TASK_TIMEOUT = 165
 QUERY_TIMEOUT = 75
 QUERY_RETRY_TIMEOUT = 45
 RANK_TIMEOUT = 65
-ASR_TIMEOUT = 150
+SEED_WORKERS = 4
+SEED_SAMPLE_TIMEOUT = 40
+LOCAL_SAMPLE_TIMEOUT = 60
+QUERY_FRAME_LIMIT = 8
+RANK_SEED_LIMIT = 4
+AUDIO_SEED_LIMIT = 6
+AUDIO_SECONDS_LIMIT = 60
+SKIPPABLE_SEED_ERRORS = {
+    "BAD_REQUEST", "NOT_FOUND", "INVALID_MEDIA", "PROCESS_FAILED",
+    "PROCESS_OUTPUT_LIMIT", "PROCESS_STALLED", "PROCESS_TIMEOUT",
+}
 QUERY_OPERATION = "similarQueries"
 RANK_OPERATION = "similarRank"
 HAN = re.compile(r"[\u3400-\u9fff]")
@@ -95,11 +106,14 @@ def discovery_infer(model, operation, payload, timeout, cancel):
 
 def discover_queries(model, primary, extra, notes, cancel):
     analysis = {}
-    for retry, frames, timeout in ((False, (primary + extra)[:8], QUERY_TIMEOUT),
+    for retry, frames, timeout in ((False, (primary + extra)[:QUERY_FRAME_LIMIT], QUERY_TIMEOUT),
                                    (True, primary, QUERY_RETRY_TIMEOUT)):
         try:
+            remaining = cancel.end - monotonic() - 45
+            require(remaining > 0, "No time left for visual query inference", "INFERENCE_TIMEOUT")
             result = validated_analysis(discovery_infer(
-                model, QUERY_OPERATION, {"frames": frames, "retry": retry}, timeout, cancel))
+                model, QUERY_OPERATION, {"frames": frames, "retry": retry},
+                min(timeout, remaining), cancel))
         except SidecarError as exc:
             if exc.code == "CANCELLED":
                 raise
@@ -160,7 +174,7 @@ def histogram(raw):
     return tuple(count / (len(raw) // 3) for count in counts)
 
 
-def sample_seed(media, path, index, work, progress, cancel):
+def sample_seed(media, path, index, work, compact, cancel):
     check_cancel(cancel)
     file = Path(path)
     require(file.is_file(), "Reference must be a regular video file", "BAD_REQUEST")
@@ -169,27 +183,65 @@ def sample_seed(media, path, index, work, progress, cancel):
             require(stream.read(1), "Reference is empty")
     except OSError as exc:
         raise SidecarError("BAD_REQUEST", "Reference video is unreadable") from exc
-    info = media.probe(path, cancel, timeout=15)
+    info = media.probe(path, cancel, timeout=4)
     require(info["hasVideo"], "Reference must contain video", "BAD_REQUEST")
     duration = min(info["duration"], info["videoDuration"] or info["duration"])
     frames, colors = [], []
-    for number, ratio in enumerate((0.0, 0.4, 0.75)):
+    ratios = (0.4, 0.0) if compact else (0.0, 0.4, 0.75)
+    for number, ratio in enumerate(ratios):
         time = round(duration * ratio, 6)
         try:
-            jpeg = media.jpeg_at(path, time, cancel, timeout=10)
+            jpeg = media.jpeg_at(path, time, cancel, max_edge=256 if compact else 320, timeout=4)
             image = work / f"seed-{index}-{number}.jpg"
             image.write_bytes(jpeg)
             raw = pixels(media, image, cancel)
         except SidecarError as exc:
-            if exc.code != "INVALID_MEDIA" or number == 0:
+            can_retry = exc.code == "INVALID_MEDIA" and (number == 0 if compact else number > 0)
+            if not can_retry:
                 raise
             continue
         frames.append(model_frame(time, jpeg, index))
         colors.append(histogram(raw))
-    progress()
+        if compact:
+            break
     entry = {"path": path, "durationSec": info["duration"],
              "sampleFrames": [{"time": frame["time"]} for frame in frames]}
     return entry, frames, colors, info["hasAudio"]
+
+
+def sample_seeds(media, paths, work, progress, cancel):
+    deadline = Deadline(cancel, SEED_SAMPLE_TIMEOUT)
+    compact = len(paths) > 5
+
+    def analyze(item, stopped, advance):
+        index, path = item
+        budget = Deadline(stopped, max(0, deadline.end - monotonic()))
+        try:
+            seed = sample_seed(media, path, index, work, compact, budget)
+        except SidecarError as exc:
+            check_cancel(stopped)
+            code = "PROCESS_TIMEOUT" if exc.code == "CANCELLED" and budget.is_set() else exc.code
+            if code not in SKIPPABLE_SEED_ERRORS:
+                raise
+            outcome = None, {"path": path, "code": code}
+        except OSError:
+            outcome = None, {"path": path, "code": "BAD_REQUEST"}
+        else:
+            outcome = seed, None
+        advance(1, "Sampling reference videos")
+        return outcome
+
+    outcomes = ordered_analysis(list(enumerate(paths)), SEED_WORKERS if compact else 1,
+                                analyze, cancel_event=cancel,
+                                report=lambda f, message: progress("analyze", 4 + 15 * f, message))
+    seeds = [seed for seed, _ in outcomes if seed is not None]
+    skipped = [error for _, error in outcomes if error is not None]
+    if not seeds:
+        raise SidecarError("BAD_REQUEST", "No usable reference videos", {"skippedSeeds": skipped})
+    for index, (_, frames, _, _) in enumerate(seeds):
+        for frame in frames:
+            frame["seedIndex"] = index
+    return seeds, skipped
 
 
 # Common spoken connectors and pronouns split Han runs before counting substrings.
@@ -225,37 +277,42 @@ def speech_terms(segments):
     return terms
 
 
-def sample_speech(media, path, duration, audio, cancel):
+def sample_speech(media, path, duration, audio, max_seconds, cancel):
     output = ["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(audio)]
-    if duration <= 20:
-        args = [*media.local_input(path), "-map", "0:a:0", "-t", "20"]
+    if duration <= max_seconds:
+        args = [*media.local_input(path), "-map", "0:a:0", "-t", str(max_seconds)]
     else:
+        clip = max_seconds / 3
         args = []
         for ratio in (0.2, 0.5, 0.8):
-            offset = round((duration - 6.5) * ratio, 3)
-            args.extend(["-ss", str(offset), "-t", "6.5", *media.local_input(path)])
+            offset = round((duration - clip) * ratio, 3)
+            args.extend(["-ss", str(offset), "-t", str(clip), *media.local_input(path)])
         args.extend(["-filter_complex", "[0:a:0][1:a:0][2:a:0]concat=n=3:v=0:a=1[speech]",
                      "-map", "[speech]"])
     media.ffmpeg([*args, *output], timeout=10, cancel_event=cancel)
 
 
-def speech_queries(media, asr, seeds, work, notes, cancel):
-    if not any(seed[3] for seed in seeds) or not asr or not asr.ready():
+def speech_queries(media, asr, seeds, work, notes, sample_elapsed, progress, cancel):
+    audio_seeds = [(index, seed[0]) for index, seed in enumerate(seeds) if seed[3]]
+    if not audio_seeds or not asr or not asr.ready():
         return []
+    selected = representatives(audio_seeds, AUDIO_SEED_LIMIT)
+    if len(selected) < len(audio_seeds):
+        notes.append(f"Audio fallback selected {len(selected)} of {len(audio_seeds)} seeds with audio.")
+    max_seconds = min(5 if len(seeds) > 5 else 20, AUDIO_SECONDS_LIMIT // len(selected))
+    budget = Deadline(cancel, max(0, min(LOCAL_SAMPLE_TIMEOUT - sample_elapsed,
+                                        cancel.end - monotonic() - 30)))
     queries = []
-    for index, (entry, _, _, has_audio) in enumerate(seeds):
-        if not has_audio:
-            continue
+    for position, (index, entry) in enumerate(selected):
         check_cancel(cancel)
         audio = work / f"speech-{index}.wav"
-        # Leave time for a YouTube request after a cold start.
-        if cancel.end - monotonic() <= 25:
+        if budget.is_set():
             notes.append("Audio analysis reached its time budget.")
             break
+        attempt = Deadline(budget, (budget.end - monotonic()) / (len(selected) - position))
         try:
-            sample_speech(media, entry["path"], entry["durationSec"], audio, cancel)
-            timeout = min(ASR_TIMEOUT, max(0, cancel.end - monotonic() - 15))
-            terms = speech_terms(asr.transcribe(audio, Deadline(cancel, timeout)))
+            sample_speech(media, entry["path"], entry["durationSec"], audio, max_seconds, attempt)
+            terms = speech_terms(asr.transcribe(audio, attempt))
             if terms:
                 queries.append(" ".join(terms))
         except SidecarError as exc:
@@ -264,6 +321,7 @@ def speech_queries(media, asr, seeds, work, notes, cancel):
             notes.append(f"Seed {index + 1} audio analysis unavailable ({code}).")
         finally:
             audio.unlink(missing_ok=True)
+        progress("analyze", 25 + 4 * (position + 1) / len(selected), "Analyzing sampled audio")
     return queries
 
 
@@ -271,8 +329,13 @@ def recall(ingest, queries, excluded, notes, progress, cancel):
     results, failures, matches, filtered = [], [], {}, set()
     for index, query in enumerate(queries):
         check_cancel(cancel)
+        remaining = cancel.end - monotonic() - 25
+        if remaining <= 0:
+            notes.append("YouTube search reached its time budget.")
+            break
         try:
-            response = ingest.search(query, 10, cancel_event=cancel, excluded=excluded, timeout=12)
+            response = ingest.search(query, 10, cancel_event=cancel, excluded=excluded,
+                                     timeout=min(12, remaining))
             batch = response["candidates"]
             filtered.update(response.get("excludedIds", []))
             results.append(batch)
@@ -289,6 +352,7 @@ def recall(ingest, queries, excluded, notes, progress, cancel):
         raise failures[-1]
     if failures:
         notes.append("Partial YouTube search: " + ", ".join(sorted({exc.code for exc in failures})))
+    require(bool(results), "No time left for YouTube search", "PROCESS_TIMEOUT")
     candidates = {}
     for row in zip_longest(*results):
         for candidate in row:
@@ -333,13 +397,17 @@ def heuristic(candidate, colors, seeds, queries):
 
 
 def rank(media, candidates, queries, seeds, model, allow_fallback, work, notes, progress, cancel, limit):
+    thumb_end = min(monotonic() + 30, cancel.end - (12 if model else 1))
+
     def analyze(candidate, stopped, advance):
         jpeg, colors = None, None
+        budget = Deadline(stopped, max(0, thumb_end - monotonic()))
         try:
-            jpeg, colors = thumbnail(media, candidate["id"], work / f"thumb-{candidate['id']}.jpg", stopped)
+            check_cancel(budget)
+            jpeg, colors = thumbnail(media, candidate["id"], work / f"thumb-{candidate['id']}.jpg", budget)
         except SidecarError as exc:
             if exc.code == "CANCELLED":
-                raise
+                check_cancel(stopped)
         advance(1, "Comparing YouTube thumbnails")
         return heuristic(candidate, colors, seeds, queries), jpeg if colors else None
 
@@ -353,8 +421,11 @@ def rank(media, candidates, queries, seeds, model, allow_fallback, work, notes, 
     if not model:
         return [candidate for candidate, _ in rows]
 
-    references = [frames[len(frames) // 2] for _, frames, *_ in seeds]
-    batch_size = min(4, 8 - len(references))
+    references = representatives([frames[len(frames) // 2] for _, frames, *_ in seeds], RANK_SEED_LIMIT)
+    batch_size = 4
+    if len(references) < len(seeds):
+        notes.append(f"Visual reranking used {len(references)} representative seeds; "
+                     "heuristic scores compared all sampled seeds.")
     eligible = [(candidate, jpeg) for candidate, jpeg in rows if jpeg is not None]
     shortlist = eligible[:min(batch_size * RERANK_BATCH_LIMIT, max(batch_size, limit * 2))]
     if len(shortlist) < len(eligible):
@@ -364,9 +435,11 @@ def rank(media, candidates, queries, seeds, model, allow_fallback, work, notes, 
         metadata = [{"id": c["id"], "title": c["title"]} for c, _ in batch]
         images = references + [model_frame(0, jpeg, 0) for _, jpeg in batch]
         result = discovery_infer(model, RANK_OPERATION, {
-            "frames": images, "seedCount": len(seeds), "candidates": metadata,
+            "frames": images, "seedCount": len(references), "candidates": metadata,
         }, timeout, cancel)
-        return validated_ranks(result, {c["id"] for c in metadata}, len(seeds))
+        ranks = validated_ranks(result, {c["id"] for c in metadata}, len(references))
+        return {identifier: (score, reason, references[seed]["seedIndex"])
+                for identifier, (score, reason, seed) in ranks.items()}
 
     for start in range(0, len(shortlist), batch_size):
         batch = shortlist[start:start + batch_size]
@@ -425,10 +498,12 @@ def find_similar(media, ingest, payload, vlm, asr, progress, cancel):
 
 def _find_similar(media, ingest, payload, vlm, asr, progress, cancel):
     paths = payload.get("referencePaths", [payload.get("referencePath")])
-    require(isinstance(paths, list) and 1 <= len(paths) <= 5
-            and all(isinstance(p, str) and Path(p).is_absolute() for p in paths)
+    require(isinstance(paths, list) and 1 <= len(paths) <= MAX_REFERENCE_PATHS
+            and all(isinstance(p, str) and "\x00" not in p and Path(p).is_absolute() for p in paths)
             and ("referencePath" not in payload or payload["referencePath"] == paths[0]),
-            "Supply one referencePath or 1–5 referencePaths")
+            f"Supply one referencePath or 1–{MAX_REFERENCE_PATHS} referencePaths")
+    for path in paths:
+        validate_reference_suffix(path)
     limit, supplied = payload.get("limit", 10), payload.get("queries", [])
     require(type(limit) is int and 1 <= limit <= 20, "limit must be an integer from 1 to 20")
     require(isinstance(supplied, list) and len(supplied) <= 8 and all(valid_query(q) for q in supplied),
@@ -443,13 +518,18 @@ def _find_similar(media, ingest, payload, vlm, asr, progress, cancel):
     progress("analyze", 2, "Sampling reference videos")
     with task_scratch(media.config.work_dir) as directory:
         work = Path(directory)
-        seeds = [sample_seed(media, path, index, work, lambda: progress(
-            "analyze", 4 + 15 * (index + 1) / len(paths), "Sampled reference video"), cancel)
-                 for index, path in enumerate(paths)]
+        seeds, skipped = sample_seeds(media, paths, work, progress, cancel)
+        sample_elapsed = monotonic() - start
+        if skipped:
+            notes.append(f"Skipped {len(skipped)} reference videos without usable samples.")
         analysis, model = {}, None
         if use_model:
-            primary = [frames[len(frames) // 2] for _, frames, *_ in seeds]
+            primary = representatives([frames[len(frames) // 2] for _, frames, *_ in seeds],
+                                      QUERY_FRAME_LIMIT)
             extra = [frame for _, frames, *_ in seeds for frame in frames if frame not in primary]
+            if len(primary) < len(seeds):
+                notes.append(f"Visual query generation used {len(primary)} representative seeds.")
+            progress("analyze", 20, "Generating visual search queries")
             try:
                 analysis = discover_queries(vlm, primary, extra, notes, cancel)
                 model = vlm
@@ -460,7 +540,8 @@ def _find_similar(media, ingest, payload, vlm, asr, progress, cancel):
         if model:
             generated = analysis["queries"]
         else:
-            generated = speech_queries(media, asr, seeds, work, notes, cancel)
+            progress("analyze", 25, "Preparing fallback search queries")
+            generated = speech_queries(media, asr, seeds, work, notes, sample_elapsed, progress, cancel)
             if generated:
                 notes.append("Fallback queries contain recurring terms from local audio samples.")
             elif supplied:
@@ -468,7 +549,7 @@ def _find_similar(media, ingest, payload, vlm, asr, progress, cancel):
             else:
                 raise SidecarError("NEEDS_QUERIES",
                                    "No usable visual or speech keywords. Supply search queries.",
-                                   {"notes": notes})
+                                   {"notes": notes, "skippedSeeds": skipped})
         queries = unique_queries([*supplied, *generated])
         timings["analyze"] = round((monotonic() - start) * 1000)
         start = monotonic()
@@ -490,7 +571,7 @@ def _find_similar(media, ingest, payload, vlm, asr, progress, cancel):
     if len(summaries) == 1:
         reference["sampleFrames"] = summaries[0]["sampleFrames"]
     reference.update({key: analysis[key] for key in ("topics", "visualStyleNotes") if key in analysis})
-    result = {"reference": reference, "seeds": summaries, "references": summaries,
+    result = {"reference": reference, "seeds": summaries, "references": summaries, "skippedSeeds": skipped,
               "queries": queries, "candidates": ranked, "method": method,
               "usedFallback": model is None or method != "vlm", "notes": notes, "timingsMs": timings}
     if excluded:

@@ -13,6 +13,12 @@ def concurrency(name, default):
     return int(value)
 
 
+def representatives(items, limit):
+    if len(items) <= limit:
+        return items
+    return [items[round(i * (len(items) - 1) / (limit - 1))] for i in range(limit)]
+
+
 class AnalysisCancellation:
     def __init__(self, caller):
         self.caller = caller

@@ -191,7 +191,12 @@ impl CallbackDispatcher {
         if cb.status.trim() == "completed" {
             let settings = self.repo.get_settings()?;
             if settings.rights_gate_enabled {
-                let mat = self.repo.get_material(&existing.material_id)?;
+                let mat_id = existing.material_id.as_deref().ok_or_else(|| {
+                    AppError::rights_blocked(format!(
+                        "Export '{export_id}' blocked: associated material was deleted"
+                    ))
+                })?;
+                let mat = self.repo.get_material(mat_id)?;
                 if matches!(
                     mat.rights_status,
                     RightsStatus::Unknown | RightsStatus::Restricted

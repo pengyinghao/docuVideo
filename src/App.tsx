@@ -17,9 +17,6 @@ const StyleTrainingPage = React.lazy(() =>
 const TrainingResultPage = React.lazy(() =>
   import('@/pages/TrainingResultPage').then((m) => ({ default: m.TrainingResultPage }))
 )
-const AssetsCenterPage = React.lazy(() =>
-  import('@/pages/AssetsCenterPage').then((m) => ({ default: m.AssetsCenterPage }))
-)
 const WorkbenchPage = React.lazy(() =>
   import('@/pages/WorkbenchPage').then((m) => ({ default: m.WorkbenchPage }))
 )
@@ -169,10 +166,12 @@ export function App() {
           />
         )}
 
-        {store.activePage === 'style-training' && (
+        {(store.activePage === 'style-training' || store.activePage === 'assets') && (
           <StyleTrainingPage
             projectName={store.activeProject?.name ?? '未选择项目'}
             isTauri={store.isTauri}
+            activeTab={store.styleHubTab}
+            onTabChange={store.setStyleHubTab}
             selectedVideoPaths={store.selectedRefVideoPaths}
             referenceVideos={store.referenceVideos}
             latestProfile={store.selectedStyleProfile}
@@ -184,8 +183,8 @@ export function App() {
             onPickReferenceVideos={store.pickReferenceVideos}
             onRemoveVideoPath={store.removeReferenceVideoPath}
             onToggleVideo={store.toggleReferenceVideo}
-            onStartTraining={async (sampleText) => {
-              const ok = await store.runStyleTraining(sampleText)
+            onStartTraining={async (sampleText, overridePaths) => {
+              const ok = await store.runStyleTraining(sampleText, overridePaths)
               if (ok) store.setActivePage('training-result')
             }}
             onViewLatestResult={() => store.setActivePage('training-result')}
@@ -199,27 +198,6 @@ export function App() {
                 store.notify(`已将风格档案 v${store.selectedStyleProfile.version} 应用至当前项目`)
               }
             }}
-          />
-        )}
-
-        {store.activePage === 'training-result' && (
-          <TrainingResultPage
-            profile={store.selectedStyleProfile}
-            styleProfiles={store.styleProfiles}
-            onSelectProfile={store.setSelectedStyleProfile}
-            onSaveScores={store.saveStyleProfileScores}
-            onPublishProfile={store.publishStyleProfile}
-            onArchiveProfile={store.archiveStyleProfile}
-            onRollbackProfile={store.rollbackStyleProfile}
-            onBackToTraining={() => store.setActivePage('style-training')}
-            onApplyToProject={() => {
-              store.setActivePage('categories')
-            }}
-          />
-        )}
-
-        {store.activePage === 'assets' && (
-          <AssetsCenterPage
             candidates={store.candidateVideos}
             similarCandidates={store.similarCandidates}
             similarResult={store.similarResult}
@@ -229,7 +207,6 @@ export function App() {
             similarError={store.similarError}
             similarErrorCode={store.similarErrorCode}
             localSeedPaths={store.localSeedPaths}
-            styleProfiles={store.styleProfiles}
             hideCreatedVideos={store.hideCreatedVideos}
             creationHistory={store.creationHistory}
             isLoadingHistory={store.isLoadingHistory}
@@ -252,7 +229,6 @@ export function App() {
             onCancelSimilar={store.cancelSimilarYoutube}
             onResetSimilar={store.resetSimilarResults}
             onRefreshCandidateDedup={store.refreshCandidateDedup}
-            onGoSettings={() => store.setActivePage('settings')}
             onRetrySearch={store.retryLastSearch}
             onSearchKeyword={store.searchCandidates}
             onParseUrl={store.parseCandidateUrl}
@@ -268,8 +244,26 @@ export function App() {
             onImportLocal={store.importNewLocalMaterial}
             onDiscardTask={store.discardCrawlTask}
             onRestoreTask={store.restoreCrawlTask}
+            onGetMaterialRelatedCounts={store.getMaterialRelatedCounts}
+            onDeleteMaterial={store.deleteMaterial}
             onChangeCollection={store.updateCrawlCollection}
             onNotify={store.notify}
+          />
+        )}
+
+        {store.activePage === 'training-result' && (
+          <TrainingResultPage
+            profile={store.selectedStyleProfile}
+            styleProfiles={store.styleProfiles}
+            onSelectProfile={store.setSelectedStyleProfile}
+            onSaveScores={store.saveStyleProfileScores}
+            onPublishProfile={store.publishStyleProfile}
+            onArchiveProfile={store.archiveStyleProfile}
+            onRollbackProfile={store.rollbackStyleProfile}
+            onBackToTraining={() => store.setActivePage('style-training', 'videos')}
+            onApplyToProject={() => {
+              store.setActivePage('categories')
+            }}
           />
         )}
 
@@ -386,7 +380,7 @@ export function App() {
               store.updateSettings({ exportResolution }, true)
             }
             onGoTasks={() => store.setActivePage('tasks')}
-            onGoAssets={() => store.setActivePage('assets')}
+            onGoAssets={() => store.setActivePage('style-training', 'pool')}
             onGoWorkbench={() => store.setActivePage('workbench')}
             onGoSettings={() => store.setActivePage('settings')}
             onNotify={store.notify}
@@ -405,6 +399,8 @@ export function App() {
             onTogglePauseTask={store.togglePauseTask}
             onCancelTask={store.cancelTask}
             onRetryTask={store.retryTask}
+            onDeleteTask={store.deleteTask}
+            onClearTaskHistory={store.clearTaskHistory}
             onViewTaskResult={(task) => {
               store.notify(`查看「${task.episodeLabel}」导出结果`)
               store.setActivePage('export')

@@ -1,6 +1,6 @@
 import { Badge } from '@/components/ui'
 import { TaskBudgetBanner } from '@/components/features/tasks/TaskBudgetBanner'
-import { BatchQueueTable } from '@/components/features/tasks/BatchQueueTable'
+import { BatchQueueTable, type TaskHistoryClearFilter } from '@/components/features/tasks/BatchQueueTable'
 import { ConcurrencySidebar } from '@/components/features/tasks/ConcurrencySidebar'
 import type { ModelStatusSummary } from '@/lib/tauriBindings'
 import type { BatchTaskItem } from '@/types/app'
@@ -16,6 +16,8 @@ interface TaskCenterPageProps {
   onTogglePauseTask: (id: string) => void
   onCancelTask: (id: string) => void
   onRetryTask: (id: string) => void
+  onDeleteTask?: (id: string) => void | Promise<void>
+  onClearTaskHistory?: (filter: TaskHistoryClearFilter) => void | Promise<void>
   onViewTaskResult: (task: BatchTaskItem) => void
 }
 
@@ -30,6 +32,8 @@ export function TaskCenterPage({
   onTogglePauseTask,
   onCancelTask,
   onRetryTask,
+  onDeleteTask,
+  onClearTaskHistory,
   onViewTaskResult,
 }: TaskCenterPageProps) {
   const runningTasks = tasks.filter(
@@ -71,6 +75,8 @@ export function TaskCenterPage({
           onTogglePause={onTogglePauseTask}
           onCancel={onCancelTask}
           onRetry={onRetryTask}
+          onDelete={onDeleteTask}
+          onClearHistory={onClearTaskHistory}
           onViewResult={onViewTaskResult}
         />
         <ConcurrencySidebar

@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { createDefaultSettings } from '@/lib/defaults'
-import { formatHashRoute, parseHashRoute } from '@/lib/hashRoute'
+import { formatHashRoute, parseHashRoute, type StyleHubTab } from '@/lib/hashRoute'
 import {
   mapTimelineToSource,
   moveChapterByStep,
@@ -134,6 +134,7 @@ export function useAppStore() {
   modelsRef.current = models
 
   const [activePage, setActivePageState] = React.useState<PageId>(initialRoute.page)
+  const [styleHubTab, setStyleHubTab] = React.useState<StyleHubTab>(initialRoute.tab ?? 'videos')
   const [projects, setProjects] = React.useState<ProjectAccount[]>([])
   const [activeProjectId, setActiveProjectId] = React.useState<string>(
     initialRoute.projectId ?? ''
@@ -362,11 +363,19 @@ export function useAppStore() {
     [applyWorkbenchFromRust]
   )
 
-  const setActivePage = React.useCallback((page: PageId) => {
+  const setActivePage = React.useCallback((page: PageId, tab?: StyleHubTab) => {
+    if (page === 'assets') {
+      setActivePageState('style-training')
+      setStyleHubTab(tab ?? 'discover')
+      return
+    }
     setActivePageState(page)
+    if (page === 'style-training' && tab) {
+      setStyleHubTab(tab)
+    }
   }, [])
 
-  // Sync activePage/project/category/episode/material with URL hash for deep links & refresh persistence
+  // Sync activePage/project/category/episode/material/tab with URL hash for deep links & refresh persistence
   React.useEffect(() => {
     if (typeof window === 'undefined' || applyingHashRef.current) {
       applyingHashRef.current = false
@@ -378,11 +387,12 @@ export function useAppStore() {
       categoryId: activeCategoryId || undefined,
       episodeId: activeEpisodeId || undefined,
       materialId: activeMaterialId || undefined,
+      ...(activePage === 'style-training' ? { tab: styleHubTab } : {}),
     })
     if (window.location.hash !== nextHash) {
       window.history.pushState(null, '', nextHash)
     }
-  }, [activePage, activeProjectId, activeCategoryId, activeEpisodeId, activeMaterialId])
+  }, [activePage, activeProjectId, activeCategoryId, activeEpisodeId, activeMaterialId, styleHubTab])
 
   React.useEffect(() => {
     if (typeof window === 'undefined') return
@@ -390,6 +400,7 @@ export function useAppStore() {
       const parsed = parseHashRoute(window.location.hash)
       applyingHashRef.current = true
       setActivePageState(parsed.page)
+      if (parsed.tab) setStyleHubTab(parsed.tab)
       if (parsed.projectId) setActiveProjectId(parsed.projectId)
       if (parsed.categoryId) setActiveCategoryId(parsed.categoryId)
       setActiveEpisodeId(parsed.episodeId ?? null)
@@ -1224,7 +1235,7 @@ export function useAppStore() {
         materialStatus: ep.materialId ? 'ready' : null,
         ready: Boolean(ep.materialId),
         blockCode: ep.materialId ? null : 'MISSING_MATERIAL',
-        blockReason: ep.materialId ? null : '尚未关联素材，请先在素材中心关联或导入视频',
+        blockReason: ep.materialId ? null : '尚未关联素材，请先在「风格训练 → 素材池」导入或关联视频',
         estimatedCost: 0,
       }))
     }
@@ -1348,7 +1359,7 @@ export function useAppStore() {
       if (!paths.length) return
       setSelectedRefVideoPaths((prev) => {
         const merged = Array.from(new Set([...prev, ...paths]))
-        return merged.slice(0, 10)
+        return merged.slice(0, 50)
       })
       setStyleError(null)
       setStyleErrorCode(null)
@@ -1563,7 +1574,7 @@ export function useAppStore() {
   )
 
   const runStyleTraining = React.useCallback(
-    async (sampleText: string): Promise<boolean> => {
+    async (sampleText: string, overridePaths?: string[]): Promise<boolean> => {
       setStyleError(null)
       setStyleErrorCode(null)
       setStyleProgress(null)
@@ -1609,8 +1620,10 @@ export function useAppStore() {
         return true
       }
 
-      if (selectedRefVideoPaths.length === 0) {
-        setStyleError('请先选择至少 1 条本地参考视频')
+      const targetPaths =
+        overridePaths && overridePaths.length > 0 ? overridePaths : selectedRefVideoPaths
+      if (targetPaths.length === 0) {
+        setStyleError('请先导入至少 1 条项目视频')
         return false
       }
 
@@ -1618,7 +1631,7 @@ export function useAppStore() {
       try {
         const saved = await tauriApi.runStyleTraining({
           projectId: activeProjectIdRef.current,
-          videoPaths: selectedRefVideoPaths,
+          videoPaths: targetPaths.slice(0, 50),
           sampleText: sampleText.trim() || undefined,
           useModel: true,
           allowFallback: true,
@@ -1766,11 +1779,11 @@ export function useAppStore() {
     try {
       const picked = await tauriApi.pickFiles('video', true)
       if (!picked || picked.length === 0) return []
-      const targets = picked.map((p) => p.trim()).filter(Boolean).slice(0, 5)
+      const targets = picked.map((p) => p.trim()).filter(Boolean).slice(0, 50)
       if (targets.length === 0) return []
 
       setIsUploadingSeed(true)
-      notify(`正在导入 ${targets.length} 条本地视频到项目素材池（复制、探测时长、生成封面与去重）…`, 'info')
+      notify(`正在导入 ${targets.length} 条本地视频到项目素材库（复制、探测时长、生成封面与去重）…`, 'info')
       const selectedMaterialIds: string[] = []
       const newMaterials: Material[] = []
       let dupCount = 0
@@ -1894,9 +1907,11 @@ export function useAppStore() {
       limit: number
       queries: string[]
       hideCreated?: boolean
+      useAutoProjectSeeds?: boolean
     }) => {
       if (!isTauri) return
-      if (params.materialIds.length === 0 && params.referencePaths.length === 0) {
+      const autoMode = Boolean(params.useAutoProjectSeeds)
+      if (!autoMode && params.materialIds.length === 0 && params.referencePaths.length === 0) {
         setSimilarError(NO_REAL_SEED_VIDEO_MSG)
         setSimilarErrorCode('NO_REAL_SEED_VIDEO')
         notify(NO_REAL_SEED_VIDEO_MSG, 'info')
@@ -1912,7 +1927,7 @@ export function useAppStore() {
         stage: 'analyze',
         progress: 5,
         status: 'running',
-        message: '正在校验并提交项目种子视频…',
+        message: '正在收集并分析当前项目全部真实视频…',
       })
       try {
         const existingUrls = new Set(
@@ -1921,8 +1936,13 @@ export function useAppStore() {
             .filter(Boolean)
         )
         const res = await tauriApi.searchSimilarYoutube({
-          materialIds: params.materialIds.length > 0 ? params.materialIds : undefined,
-          referencePaths: params.referencePaths.length > 0 ? params.referencePaths : undefined,
+          ...(autoMode
+            ? { includeProjectSeeds: true }
+            : {
+                materialIds: params.materialIds.length > 0 ? params.materialIds : undefined,
+                referencePaths:
+                  params.referencePaths.length > 0 ? params.referencePaths : undefined,
+              }),
           projectId: activeProjectIdRef.current,
           limit: params.limit,
           queries: params.queries.length > 0 ? params.queries : undefined,
@@ -2887,6 +2907,107 @@ export function useAppStore() {
       .catch((err) => notify(formatAppError(err, '重试任务失败'), 'error'))
   }
 
+  const getMaterialRelatedCounts = React.useCallback(async (materialId: string) => {
+    if (!isTauri) return null
+    try {
+      return await tauriApi.getMaterialRelatedCounts(materialId)
+    } catch {
+      return null
+    }
+  }, [isTauri])
+
+  const deleteMaterial = React.useCallback(
+    async (opts: { materialId: string; deleteFiles: boolean; force: boolean }): Promise<boolean> => {
+      if (!isTauri) {
+        setCrawlTasks((prev) => prev.filter((t) => t.id !== opts.materialId))
+        notify('已从演示列表移除素材')
+        return true
+      }
+      try {
+        const res = await tauriApi.deleteMaterial(opts)
+        rustMaterialsRef.current.delete(opts.materialId)
+        setMaterialsVersion((v) => v + 1)
+        setCrawlTasks((prev) => prev.filter((t) => t.id !== opts.materialId))
+        if (activeMaterialId === opts.materialId) {
+          const remaining = Array.from(rustMaterialsRef.current.values())
+          setActiveMaterialId(remaining[0]?.id ?? null)
+        }
+        // Refresh tasks & episodes after unlink/cancel
+        void tauriApi.listTasks(activeProjectIdRef.current).then((list) => {
+          const nextMap = new Map<string, TaskRecord>()
+          for (const t of list) nextMap.set(t.id, t)
+          rustTasksRef.current = nextMap
+          setBatchTasks(list.map(mapTaskFromRust))
+        })
+        const exportNote =
+          res.unlinkedExportsCount > 0 ? `，已保留 ${res.unlinkedExportsCount} 条导出记录` : ''
+        const fileNote =
+          res.deletedFiles.length > 0 ? `，已清理 ${res.deletedFiles.length} 个本地文件` : ''
+        notify(`已删除「${res.title}」${exportNote}${fileNote}`)
+        return true
+      } catch (err) {
+        notifyError(err, '删除素材失败')
+        return false
+      }
+    },
+    [activeMaterialId, isTauri, notify, notifyError]
+  )
+
+  const deleteTask = React.useCallback(
+    async (taskId: string) => {
+      if (!isTauri) {
+        setBatchTasks((prev) => prev.filter((t) => t.id !== taskId))
+        notify('已删除任务记录')
+        return
+      }
+      try {
+        await tauriApi.deleteTask(taskId)
+        rustTasksRef.current.delete(taskId)
+        setBatchTasks((prev) => prev.filter((t) => t.id !== taskId))
+        notify('已删除任务记录')
+      } catch (err) {
+        notifyError(err, '删除任务失败')
+      }
+    },
+    [isTauri, notify, notifyError]
+  )
+
+  const clearTaskHistory = React.useCallback(
+    async (filter: 'all_terminal' | 'completed' | 'failed' | 'cancelled') => {
+      if (!isTauri) {
+        setBatchTasks((prev) =>
+          prev.filter((t) => {
+            if (filter === 'completed') return t.status !== 'voiced' && t.status !== 'exported'
+            if (filter === 'failed') return t.status !== 'failed'
+            if (filter === 'cancelled') return t.status !== 'cancelled'
+            return t.status === 'queued' || t.status === 'paused' || t.status === 'crawling' || t.status === 'vision' || t.status === 'cutting' || t.status === 'scripting' || t.status === 'scoring' || t.status === 'analyzing'
+          })
+        )
+        notify('已清理演示任务历史')
+        return
+      }
+      try {
+        const res = await tauriApi.clearTaskHistory({
+          projectId: activeProjectIdRef.current || undefined,
+          status: filter,
+        })
+        const refreshed = await tauriApi.listTasks(activeProjectIdRef.current)
+        const nextMap = new Map<string, TaskRecord>()
+        for (const t of refreshed) nextMap.set(t.id, t)
+        rustTasksRef.current = nextMap
+        setBatchTasks(refreshed.map(mapTaskFromRust))
+        const skippedNote =
+          res.skippedBudgetSettledCount > 0
+            ? `（已保留 ${res.skippedBudgetSettledCount} 条本月已结算预算任务）`
+            : ''
+        notify(`已清理 ${res.deletedCount} 条任务历史${skippedNote}`)
+      } catch (err) {
+        notifyError(err, '清理任务历史失败')
+      }
+    },
+    [isTauri, notify, notifyError]
+  )
+
   const updateSettings = (patch: Partial<AppSettings>, silent = false) => {
     const prevUi = settingsRef.current
     const nextUi: AppSettings = { ...prevUi, ...patch }
@@ -3568,6 +3689,8 @@ export function useAppStore() {
     setModelBannerDismissed,
     activePage,
     setActivePage,
+    styleHubTab,
+    setStyleHubTab,
     projects,
     activeProject,
     activeProjectId,
@@ -3662,6 +3785,8 @@ export function useAppStore() {
     markCrawlTaskUsed,
     discardCrawlTask,
     restoreCrawlTask,
+    getMaterialRelatedCounts,
+    deleteMaterial,
     updateCrawlCollection,
     toggleChapter,
     updateChapterSpeed,
@@ -3686,6 +3811,8 @@ export function useAppStore() {
     togglePauseTask,
     cancelTask,
     retryTask,
+    deleteTask,
+    clearTaskHistory,
     updateSettings,
     refreshModels,
     downloadModel,

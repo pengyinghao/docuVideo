@@ -843,7 +843,7 @@ export interface UpdateExportMetadataInput {
 export interface ExportRecord {
   id: string
   projectId: string
-  materialId: string
+  materialId?: string | null
   taskId?: string | null
   format: string
   packagePath: string
@@ -942,6 +942,46 @@ export interface SimilarSearchResult {
   hideCreatedApplied?: boolean
   timingsMs?: Record<string, number> | null
   notes: string[]
+  totalAvailableSeeds?: number | null
+  usedSeedSummary?: string | null
+  skippedSeeds?: Array<Record<string, unknown>>
+}
+
+export interface MaterialRelatedCounts {
+  materialId: string
+  segmentsCount: number
+  scriptsCount: number
+  tasksCount: number
+  activeTasksCount: number
+  exportsCount: number
+  episodesCount: number
+}
+
+export interface DeleteMaterialResult {
+  materialId: string
+  title: string
+  deletedSegmentsCount: number
+  deletedScriptsCount: number
+  cancelledTasksCount: number
+  unlinkedExportsCount: number
+  unlinkedEpisodesCount: number
+  deletedFiles: string[]
+  skippedFiles: string[]
+  freedBytes: number
+  removedThumbFiles: number
+}
+
+export interface DeleteTaskResult {
+  taskId: string
+  status: string
+  deletedEventsCount: number
+  releasedReservedBudget: number
+}
+
+export interface ClearTaskHistoryResult {
+  deletedCount: number
+  deletedEventsCount: number
+  skippedBudgetSettledCount: number
 }
 
 export interface SimilarSearchProgressEvent {
@@ -1371,6 +1411,11 @@ export interface TauriCommands {
   retry_batch_item: { args: { batchItemId: string }; result: BatchItem }
   list_materials: { args: { projectId?: string; status?: MaterialStatus }; result: Material[] }
   add_material_to_pool: { args: { input: AddMaterialInput; force?: boolean }; result: Material }
+  get_material_related_counts: { args: { materialId: string }; result: MaterialRelatedCounts }
+  delete_material: {
+    args: { materialId: string; deleteFiles?: boolean; force?: boolean }
+    result: DeleteMaterialResult
+  }
   list_creation_history: {
     args: { search?: string; status?: string; projectId?: string; limit?: number }
     result: CreationHistoryRecord[]
@@ -1505,6 +1550,15 @@ export interface TauriCommands {
   resume_task: { args: { taskId: string }; result: TaskRecord }
   cancel_task: { args: { taskId: string }; result: TaskRecord }
   retry_task: { args: { taskId: string }; result: TaskRecord }
+  delete_task: { args: { taskId: string }; result: DeleteTaskResult }
+  clear_task_history: {
+    args: {
+      projectId?: string
+      status?: 'completed' | 'failed' | 'cancelled' | 'all_terminal'
+      beforeDays?: number
+    }
+    result: ClearTaskHistoryResult
+  }
   dispatch_next_task: { args: Record<string, never>; result: TaskRecord | null }
   get_queue_state: { args: Record<string, never>; result: QueueState }
   get_budget_state: { args: { projectId: string }; result: BudgetState }

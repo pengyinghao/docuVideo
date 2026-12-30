@@ -10,16 +10,34 @@ import {
   Pause,
   Play,
   RefreshCw,
+  Trash2,
 } from 'lucide-react'
-import { Badge, Button, Card, Progress } from '@/components/ui'
+import {
+  Badge,
+  Button,
+  Card,
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Progress,
+} from '@/components/ui'
 import { MediaThumb } from '@/components/shared/MediaThumb'
+import { canDeleteTaskStatus, isTaskTerminal } from '@/lib/tauriMappers'
 import type { BatchTaskItem, BatchTaskStage } from '@/types/app'
+
+export type TaskHistoryClearFilter = 'all_terminal' | 'completed' | 'failed' | 'cancelled'
 
 interface BatchQueueTableProps {
   tasks: BatchTaskItem[]
   onTogglePause: (id: string) => void
   onCancel: (id: string) => void
   onRetry: (id: string) => void
+  onDelete?: (id: string) => void | Promise<void>
+  onClearHistory?: (filter: TaskHistoryClearFilter) => void | Promise<void>
   onViewResult: (task: BatchTaskItem) => void
 }
 
@@ -103,9 +121,14 @@ export function BatchQueueTable({
   onTogglePause,
   onCancel,
   onRetry,
+  onDelete,
+  onClearHistory,
   onViewResult,
 }: BatchQueueTableProps) {
   const [stageFilter, setStageFilter] = React.useState<'all' | BatchTaskStage | 'failed'>('all')
+  const [deleteTarget, setDeleteTarget] = React.useState<BatchTaskItem | null>(null)
+  const [clearOpen, setClearOpen] = React.useState(false)
+  const [clearFilter, setClearFilter] = React.useState<TaskHistoryClearFilter>('all_terminal')
 
   const filtered = React.useMemo(() => {
     if (stageFilter === 'all') return tasks
@@ -113,19 +136,53 @@ export function BatchQueueTable({
     return tasks.filter((t) => t.stage === stageFilter)
   }, [tasks, stageFilter])
 
+  const terminalCounts = React.useMemo(() => {
+    const completed = tasks.filter((t) => t.status === 'voiced' || t.status === 'exported').length
+    const failed = tasks.filter((t) => t.status === 'failed').length
+    const cancelled = tasks.filter((t) => t.status === 'cancelled').length
+    return {
+      completed,
+      failed,
+      cancelled,
+      all_terminal: completed + failed + cancelled,
+    }
+  }, [tasks])
+
   return (
     <Card className="overflow-hidden xl:col-span-9">
       <div className="space-y-3 border-b border-[#edf5f1] px-5 py-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
-            <ListChecks className="h-5 w-5 text-[#0e9f8a]" />
+            <ListChecks className="h-5 w-5 text-[#0a7c6b]" />
             <h2 className="text-base font-bold text-[#173342]">本机推理与处理队列</h2>
             <span className="text-xs text-[#617981] tabular-nums">共 {tasks.length} 个任务</span>
           </div>
-          <span className="inline-flex items-center gap-1.5 text-xs text-[#617981] tabular-nums">
-            <RefreshCw className="h-3.5 w-3.5 text-[#0e9f8a]" />
-            自动刷新 · 5s
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            {onClearHistory && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={terminalCounts.all_terminal === 0}
+                onClick={() => {
+                  setClearFilter('all_terminal')
+                  setClearOpen(true)
+                }}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                清理历史
+                {terminalCounts.all_terminal > 0 && (
+                  <span className="ml-0.5 tabular-nums text-[#617981]">
+                    （{terminalCounts.all_terminal}）
+                  </span>
+                )}
+              </Button>
+            )}
+            <span className="inline-flex items-center gap-1.5 text-xs text-[#617981] tabular-nums">
+              <RefreshCw className="h-3.5 w-3.5 text-[#0a7c6b]" />
+              自动刷新 · 5s
+            </span>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -283,9 +340,34 @@ export function BatchQueueTable({
                         </Button>
                       )}
                       {(task.status === 'failed' || task.status === 'cancelled') && (
-                        <Button size="sm" onClick={() => onRetry(task.id)} className="min-w-[80px]">
+                        <Button size="sm" onClick={() => onRetry(task.id)} className="min-w-[68px]">
                           重试
                         </Button>
+                      )}
+                      {onDelete && (
+                        canDeleteTaskStatus(task.status) ? (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-8 w-8 text-[#7a929e] hover:bg-[#fff0f0] hover:text-[#b33838]"
+                            onClick={() => setDeleteTarget(task)}
+                            aria-label={`删除任务 ${task.episodeLabel}`}
+                            title="删除此任务记录"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </Button>
+                        ) : (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-8 w-8 text-[#b4c4cb]"
+                            disabled
+                            aria-label={`运行中不可删除 ${task.episodeLabel}`}
+                            title="运行中或排队中任务不可直接删除，请先取消后再删除"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </Button>
+                        )
                       )}
                     </div>
                   </td>
@@ -295,13 +377,107 @@ export function BatchQueueTable({
             {filtered.length === 0 && (
               <tr>
                 <td colSpan={6} className="py-12 text-center text-sm text-[#7a929e]">
-                  当前暂无真实队列任务，在素材中心抓取、工作台分析/配音或导出页发起任务后会在此显示。
+                  当前暂无真实队列任务，在风格训练/素材池抓取、工作台分析/配音或导出页发起任务后会在此显示。
                 </td>
               </tr>
             )}
           </tbody>
         </table>
       </div>
+
+      {/* Confirm single task delete */}
+      <Dialog open={Boolean(deleteTarget)} onOpenChange={(open) => !open && setDeleteTarget(null)}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-lg">
+              <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#ffeaea] text-[#b33838]">
+                <Trash2 className="h-4 w-4" />
+              </span>
+              删除任务记录
+            </DialogTitle>
+            <DialogDescription className="pt-1.5">
+              {deleteTarget && isTaskTerminal(deleteTarget.status)
+                ? `确认删除任务「${deleteTarget.episodeLabel}」及其回调事件？不会影响已导出的成片、素材、制作历史。`
+                : `确认删除已暂停任务「${deleteTarget?.episodeLabel ?? ''}」？关联的预留预算将一并释放。`}
+            </DialogDescription>
+          </DialogHeader>
+          {deleteTarget && deleteTarget.cost > 0 && (
+            <div className="mt-2 rounded-xl border border-[#f2dca8] bg-[#fffaf0] px-3 py-2 text-xs text-[#8a5d10]">
+              提示：此任务包含已记录开销 ${deleteTarget.cost.toFixed(2)}，删除后将不再计入任务列表的月度汇总。
+            </div>
+          )}
+          <DialogFooter className="mt-4">
+            <DialogClose render={<Button variant="outline" />}>取消</DialogClose>
+            <Button
+              variant="destructiveSolid"
+              onClick={() => {
+                if (deleteTarget && onDelete) {
+                  void onDelete(deleteTarget.id)
+                }
+                setDeleteTarget(null)
+              }}
+            >
+              确认删除
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Clear terminal task history dialog */}
+      <Dialog open={clearOpen} onOpenChange={setClearOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-lg">
+              <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#ffeaea] text-[#b33838]">
+                <Trash2 className="h-4 w-4" />
+              </span>
+              清理任务历史记录
+            </DialogTitle>
+            <DialogDescription className="pt-1.5">
+              选择要清理的终态任务范围。运行中、排队中、已暂停任务不会被清理；导出记录、素材、制作历史及本月已结算预算记录均会保留。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="mt-3 grid grid-cols-2 gap-2">
+            {(
+              [
+                { value: 'all_terminal', label: '全部终态', count: terminalCounts.all_terminal },
+                { value: 'completed', label: '已完成', count: terminalCounts.completed },
+                { value: 'failed', label: '已失败', count: terminalCounts.failed },
+                { value: 'cancelled', label: '已取消', count: terminalCounts.cancelled },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => setClearFilter(opt.value)}
+                className={`flex cursor-pointer items-center justify-between rounded-xl border px-3 py-2.5 text-xs font-medium transition-colors ${
+                  clearFilter === opt.value
+                    ? 'border-[#0a7c6b] bg-[#ebf8f3] text-[#085e51]'
+                    : 'border-[#dcece5] bg-white text-[#46616e] hover:border-[#0a7c6b]'
+                }`}
+              >
+                <span>{opt.label}</span>
+                <span className="tabular-nums font-semibold">{opt.count}</span>
+              </button>
+            ))}
+          </div>
+          <DialogFooter className="mt-4">
+            <DialogClose render={<Button variant="outline" />}>取消</DialogClose>
+            <Button
+              variant="destructiveSolid"
+              disabled={terminalCounts[clearFilter] === 0}
+              onClick={() => {
+                if (onClearHistory) {
+                  void onClearHistory(clearFilter)
+                }
+                setClearOpen(false)
+              }}
+            >
+              确认清理（{terminalCounts[clearFilter]}）
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </Card>
   )
 }

@@ -1062,6 +1062,27 @@ export function isSimilarSearchCancelledError(err: unknown): boolean {
   return false
 }
 
+export const MAX_AUTO_SIMILAR_SEEDS = 50
+
+export function isTaskTerminal(status: BatchTaskStatus): boolean {
+  return status === 'voiced' || status === 'exported' || status === 'failed' || status === 'cancelled'
+}
+
+export function canDeleteTaskStatus(status: BatchTaskStatus): boolean {
+  return isTaskTerminal(status) || status === 'paused'
+}
+
+const CRAWL_STATUS_SHORT_LABEL: Record<CrawlTaskItem['status'], string> = {
+  candidate: '候选',
+  queued: '排队中',
+  crawling: '抓取中',
+  'waiting-upload': '待上传',
+  ready: '已就绪素材',
+  used: '已用于工作台',
+  discarded: '已废弃',
+  failed: '失败',
+}
+
 export function collectProjectSimilarSeeds(
   crawlTasks: CrawlTaskItem[],
   styleProfiles: StyleProfile[],
@@ -1086,12 +1107,20 @@ export function collectProjectSimilarSeeds(
     usable.push({ ...item, filePath: normalized })
   }
 
-  // 1) Project materials (ready/used): real local files are selectable; demo/empty/non-absolute are disabled.
-  for (const task of crawlTasks) {
-    if (task.status !== 'ready' && task.status !== 'used') continue
+  // 1) Project materials: prioritize ready/used first, then include ANY other status that holds a real local file.
+  const orderedTasks = [...crawlTasks].sort((a, b) => {
+    const aPri = a.status === 'ready' || a.status === 'used' ? 0 : 1
+    const bPri = b.status === 'ready' || b.status === 'used' ? 0 : 1
+    return aPri - bPri
+  })
+  for (const task of orderedTasks) {
     const rawPath = task.filePath?.trim() ?? ''
+    const isPrimaryStatus = task.status === 'ready' || task.status === 'used'
     const check = classifyLocalSeedPath(rawPath)
     const isDemo = Boolean(task.isDemo) || check.isDemo
+    if (!isPrimaryStatus && (!rawPath || isDemo || !check.usable)) {
+      continue
+    }
     if (isDemo || !check.usable) {
       pushSeed({
         key: `mat:${task.id}`,
@@ -1101,7 +1130,7 @@ export function collectProjectSimilarSeeds(
         filePath: rawPath,
         duration: task.duration,
         thumbnail: task.thumbnail || undefined,
-        statusLabel: isDemo ? '示例素材' : task.status === 'used' ? '已用于工作台' : '已就绪素材',
+        statusLabel: isDemo ? '示例素材' : CRAWL_STATUS_SHORT_LABEL[task.status],
         isDemo,
         disabled: true,
         disabledReason: isDemo
@@ -1118,7 +1147,7 @@ export function collectProjectSimilarSeeds(
       filePath: rawPath,
       duration: task.duration,
       thumbnail: task.thumbnail || undefined,
-      statusLabel: task.status === 'used' ? '已用于工作台' : '已就绪素材',
+      statusLabel: CRAWL_STATUS_SHORT_LABEL[task.status],
     })
   }
 
@@ -1407,4 +1436,181 @@ export function evaluateStylePublishEligibilityClient(
     sampleDurationWarnings,
     blockers,
   }
+}
+
+export type ExportCheckStatus = 'pass' | 'warn' | 'block' | 'pending'
+
+export interface ExportCheckItem {
+  id: 'rights' | 'bgm' | 'originality' | 'deai' | 'naturalness' | 'subtitle' | 'budget'
+  label: string
+  status: ExportCheckStatus
+  detail: string
+  fixAction?: 'assets' | 'workbench' | 'subtitle-check' | 'settings' | 'refresh'
+  fixLabel?: string
+}
+
+export function buildExportChecklist(input: {
+  isTauri: boolean
+  rightsGateEnabled: boolean
+  materialRightsStatus: 'unknown' | 'cc' | 'authorized' | 'restricted'
+  bgmEnabled: boolean
+  bgmApproved: boolean
+  budgetOver: boolean
+  budgetSummary?: { monthlyUsed: number; monthlyReserved: number; monthlyBudgetLimit: number } | null
+  deAiHitCount: number
+  originalityAvg: number | null
+  exportQuality?: {
+    originalityChecked: boolean
+    originalityScore: number | null
+    deAiHitCount: number
+    naturalnessScore: number | null
+    naturalnessStatus?: string | null
+    subtitleSyncChecked: boolean
+    subtitleSyncMaxErrorMs: number | null
+    subtitleSyncCrossSegment?: boolean | null
+    subtitleSyncOverlap?: boolean | null
+    subtitleAnchoredCount?: number | null
+    subtitleFallbackCount?: number | null
+  } | null
+}): ExportCheckItem[] {
+  const {
+    isTauri,
+    rightsGateEnabled,
+    materialRightsStatus,
+    bgmEnabled,
+    bgmApproved,
+    budgetOver,
+    budgetSummary,
+    deAiHitCount,
+    originalityAvg,
+    exportQuality,
+  } = input
+
+  const items: ExportCheckItem[] = []
+
+  const materialBlocked =
+    rightsGateEnabled &&
+    (materialRightsStatus === 'unknown' || materialRightsStatus === 'restricted')
+  items.push({
+    id: 'rights',
+    label: '素材授权',
+    status: materialBlocked ? 'block' : 'pass',
+    detail: materialBlocked
+      ? `当前状态为 ${materialRightsStatus.toUpperCase()}，硬门禁禁止导出`
+      : `状态 ${materialRightsStatus.toUpperCase()}${materialRightsStatus === 'cc' ? '（将自动附带署名文件）' : '，允许导出'}`,
+    ...(materialBlocked ? { fixAction: 'assets' as const, fixLabel: '前往素材池修复' } : {}),
+  })
+
+  if (bgmEnabled) {
+    items.push({
+      id: 'bgm',
+      label: 'BGM 授权',
+      status: bgmApproved ? 'pass' : 'block',
+      detail: bgmApproved
+        ? '已勾选确认背景音乐合法使用授权'
+        : '已选背景音乐，请在进阶选项勾选授权确认后导出',
+    })
+  }
+
+  const effectiveOrig = exportQuality
+    ? exportQuality.originalityChecked
+      ? exportQuality.originalityScore
+      : null
+    : originalityAvg
+  if (isTauri && (!exportQuality || !exportQuality.originalityChecked)) {
+    items.push({
+      id: 'originality',
+      label: '文案原创性',
+      status: exportQuality ? 'block' : 'pending',
+      detail: exportQuality
+        ? '尚未检测到已保存的解说文案，请先在工作台保存'
+        : '尚未加载实测质检报告',
+      fixAction: exportQuality ? 'workbench' : 'refresh',
+      fixLabel: exportQuality ? '返回工作台' : '刷新质检',
+    })
+  } else {
+    items.push({
+      id: 'originality',
+      label: '文案原创性',
+      status: effectiveOrig === null ? 'pending' : effectiveOrig >= 85 ? 'pass' : 'warn',
+      detail:
+        effectiveOrig === null
+          ? '暂无文案评分数据'
+          : `均值 ${effectiveOrig}%（纯画面原创撰写）`,
+      ...(effectiveOrig !== null && effectiveOrig < 85
+        ? { fixAction: 'workbench' as const, fixLabel: '去优化文案' }
+        : {}),
+    })
+  }
+
+  const hits = exportQuality?.deAiHitCount ?? deAiHitCount
+  items.push({
+    id: 'deai',
+    label: '去 AI 味',
+    status: hits === 0 ? 'pass' : 'warn',
+    detail: hits === 0 ? '0 处套话命中' : `命中 ${hits} 处常见套话，建议返回工作台润色`,
+    ...(hits > 0 ? { fixAction: 'workbench' as const, fixLabel: '返回工作台' } : {}),
+  })
+
+  const natScore = exportQuality?.naturalnessScore ?? null
+  items.push({
+    id: 'naturalness',
+    label: '配音自然度',
+    status: natScore === null ? 'warn' : natScore >= 70 ? 'pass' : 'warn',
+    detail:
+      natScore === null
+        ? '未检测，请确认已人工试听'
+        : `${natScore.toFixed(1)} 分${natScore < 70 ? '（偏低，建议复核）' : ''}`,
+    ...(natScore !== null && natScore < 70
+      ? { fixAction: 'workbench' as const, fixLabel: '前往试听' }
+      : {}),
+  })
+
+  if (isTauri) {
+    if (!exportQuality || !exportQuality.subtitleSyncChecked || exportQuality.subtitleSyncMaxErrorMs === null) {
+      items.push({
+        id: 'subtitle',
+        label: '字幕同步',
+        status: 'block',
+        detail: '尚未执行 ASR 强制对齐检测',
+        fixAction: 'subtitle-check',
+        fixLabel: '执行对齐检测',
+      })
+    } else {
+      const errMs = Math.round(exportQuality.subtitleSyncMaxErrorMs)
+      const crossBad = exportQuality.subtitleSyncCrossSegment !== false
+      const overlapBad = exportQuality.subtitleSyncOverlap !== false
+      const hardBad = errMs > 300 || crossBad || overlapBad
+      const fb = exportQuality.subtitleFallbackCount ?? 0
+      items.push({
+        id: 'subtitle',
+        label: '字幕同步',
+        status: hardBad ? 'block' : fb > 0 ? 'warn' : 'pass',
+        detail: hardBad
+          ? `未通过（误差 ${errMs}ms${crossBad ? ' · 跨段' : ''}${overlapBad ? ' · 重叠' : ''}，阈值 ≤300ms）`
+          : `最大误差 ${errMs}ms${fb > 0 ? `（含 ${fb} 条回退，建议复核）` : ''}`,
+        fixAction: 'subtitle-check',
+        fixLabel: '重新检测',
+      })
+    }
+  } else {
+    items.push({
+      id: 'subtitle',
+      label: '字幕同步',
+      status: 'pending',
+      detail: '桌面端将执行真实 ASR 强制对齐检测',
+    })
+  }
+
+  items.push({
+    id: 'budget',
+    label: '预算额度',
+    status: budgetOver ? 'block' : 'pass',
+    detail: budgetSummary
+      ? `本月已用 $${budgetSummary.monthlyUsed.toFixed(2)} + 预留 $${budgetSummary.monthlyReserved.toFixed(2)} / 上限 $${budgetSummary.monthlyBudgetLimit.toFixed(2)}`
+      : '本地离线导出（¥0）',
+    ...(budgetOver ? { fixAction: 'settings' as const, fixLabel: '调整预算' } : {}),
+  })
+
+  return items
 }

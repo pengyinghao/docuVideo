@@ -92,7 +92,7 @@ FFmpeg 测试需要 `libx264`、AAC 与 libass（烧录字幕）。测试生成�
 | `ingest.findSimilar` | `referencePath` 或 `referencePaths`，可选 `limit,queries,useModel,allowFallback,excludeIds,excludeUrls`，返回项目种子摘要、搜索词和相似 YouTube 视频候选 |
 | `ingest.download` | `url,dest,rights`，`dest` 使用新 `.mkv` 路径，可选 `materialId,knownSourceIds,knownFingerprints,knownRawFingerprints,resumeIdentity,quality,manualFallback,maxConcurrency` |
 | `ingest.importLocal` | `path,dest,rights`，可选 `materialId,knownFingerprints`，校验并复制本地文件 |
-| `pipeline.style` | `videoPaths`，可选 `sampleText,useModel,useVisualModel,allowFallback,sceneThreshold,silenceDb,silenceMinSec,speechSampleSec,fullAsr`，返回 `{styleProfile:{...}}` |
+| `pipeline.style` | `videoPaths`（1–50 条），可选 `sampleText,useModel,useVisualModel,allowFallback,sceneThreshold,silenceDb,silenceMinSec,speechSampleSec,fullAsr`，返回 `{styleProfile:{...}}` |
 | `pipeline.segment` | `path`，可选 `materialId,sampleInterval,useModel,maxModelSegments,allowFallback`，返回新建议修订，状态初始均为 `keep` |
 | `pipeline.script` | `segment,planConfirmed`，可选 `styleProfile,authorizedNotes,draft,charsPerSec,pauseSec,useModel,allowFallback,allowCloudFallback,useCloud`，返回段级候选、规则提示及字速预算 |
 | `pipeline.voice`、`pipeline.voiceRegenerate` | `segment:{id,text,confirmed,locked?,availableSec?},voiceId,outPath`，可选 `params,fallbackVoiceId,voiceRightsApproved`。每次生成仅写本段新 WAV/MP3 路径 |
@@ -126,13 +126,13 @@ EDL 段为 `{id,srcIn,srcOut,order,status}`。按 `order` 排列 `keep/pending`�
 }
 ```
 
-- `referencePaths` 接受 1–5 条允许根目录内的可读本地视频绝对路径。兼容调用同时填写两个路径字段时，`referencePath` 必须匹配第一条种子。
+- `referencePaths` 接受 1–50 条允许根目录内的本地视频绝对路径，后缀为 MP4、MKV、MOV、WebM、M4V 或 AVI，大小写均可。单条仍可使用 `referencePath`；同时提供两个字段时，它必须匹配第一条路径。路径越界返回 `PATH_FORBIDDEN`，空列表、超出数量上限或后缀不符返回 `BAD_REQUEST`。缺失、不可读、无法解码或抽样超时的种子会跳过；没有可用种子时返回 `BAD_REQUEST`，并在错误详情中附上 `skippedSeeds`。
 - `limit` 接受 1–20，默认 10。`queries` 最多附加 8 条，每条去掉首尾空白后须为 1–200 个可打印字符。用户可省略该字段，由种子画面或音频生成检索词。
-- `useModel` 与 `allowFallback` 默认均为 `true`。优先通过本机推理桥调用 Qwen3-VL，结合各条种子画面生成至多 6 条中英文查询。格式异常、超时或缺少一种语言时，可用每条种子的一张图重试一次，并保留已获得的有效查询。关闭 VLM 或推理不可用时，可用本机 faster-whisper 从每条种子最多 20 秒音频中提取重复出现的中英文关键词。长视频分三处采样。缺少可靠词时沿用调用方关键词。无可用词时返回 `NEEDS_QUERIES`，调用方可填写查询后重试。`useModel:false` 需要允许回退。`allowFallback:false` 要求使用视觉模型，结果只包含模型实际评估的候选，可能少于 `limit`。
-- 每条视频抽取最多 3 帧。每条查询保留最多 10 个候选，按各 query 的召回顺序交错合并，按视频 ID 去重后最多 30 条进入重排。候选图只请求固定 `https://i.ytimg.com` 地址，不跟随跳转。每张图限制 512 KiB、4 秒下载和 4 秒解码。视觉模型最多重排 4 批，每批最多 4 张候选图，总共最多 8 张图，包含每条种子的 1 张参考图。重排最多评估 `limit` 两倍或一批容量中的较大值，并保留有效的部分评分。缩略图缺失时允许以其余证据提供低置信度结果。
-- 通过 `analyze`、`search`、`rerank` 报告进度，`timingsMs` 记录各阶段耗时。任务运行上限 165 秒。查询首轮最多 75 秒，单帧（每种子一张图）重试最多 45 秒，重排单批最多 65 秒。每条 YouTube 检索最多 12 秒，单条种子的短音频转写允许最多 150 秒。支持 `POST /tasks/{id}/cancel`。搜索全失败时沿用 `INGEST_NETWORK`、`INGEST_UNAVAILABLE`、`INGEST_RATE_LIMITED` 等原有错误码。部分召回失败且仍有候选时在 `notes` 留下错误码。任务超时返回 `PROCESS_TIMEOUT`。
+- `useModel` 与 `allowFallback` 默认均为 `true`。本机 VLM 每次查看最多 8 张图，生成至多 6 条中英文查询。种子超过 8 条时，沿输入顺序均匀选取 8 条。格式异常、超时或缺少一种语言时，最多重试一次，使用每条入选种子的一张图，并保留已获得的有效查询。关闭 VLM 或推理不可用时，最多均匀选取 6 条含音频的种子，用本机 faster-whisper 提取重复关键词。每条最多取 20 秒音频，大列表每条最多 5 秒，音频总量不超过 60 秒。长视频分三处采样。缺少可靠词时沿用调用方关键词。无可用词时返回 `NEEDS_QUERIES`。`useModel:false` 需要允许回退。`allowFallback:false` 仅返回模型实际评估的候选，可能少于 `limit`。
+- 1–5 条种子每条最多抽 3 帧。超过 5 条时，最多并行处理 4 条，每条尝试抽取 1 张长边不超过 256 像素的画面。所有有效种子的颜色直方图及视频时长都用于启发式排序。每条查询保留最多 10 个候选，按召回顺序交错去重后最多 30 条进入重排。候选图只请求固定 `https://i.ytimg.com` 地址，不跟随跳转。每张图限制 512 KiB、4 秒下载和 4 秒解码。视觉模型最多重排 4 批，每批最多 4 张均匀选取的种子图和 4 张候选图，失败的批次可缩小后重试一次。重排最多评估 `limit` 两倍或一批容量中的较大值，并保留有效的部分评分。缩略图缺失时可用其余证据给出低置信度评分。
+- `analyze`、`search`、`rerank` 报告进度，`timingsMs` 记录各阶段耗时。任务运行上限约 165 秒。种子画面抽样最多 40 秒，与音频提取和转写合计最多 60 秒。视觉查询首轮最多 75 秒，重试最多 45 秒，重排单批最多 65 秒。每条 YouTube 检索最多 12 秒，候选缩略图阶段最多 30 秒，各阶段会为后续阶段预留时间。支持 `POST /tasks/{id}/cancel`。搜索全失败时沿用平台错误码，部分召回失败且仍有候选时在 `notes` 留下说明。任务超时返回 `PROCESS_TIMEOUT`。
 
-结果的 `reference` 包含总 `durationSec`、`seedCount`，可含 `topics` 和 `visualStyleNotes`。单种子还会在 `reference.sampleFrames` 返回抽帧时间。逐条种子位于 `seeds`（`references` 为兼容字段）。每个种子含 `path,durationSec,sampleFrames`，抽帧记录只有 `time`。候选保留 `ingest.search` 白名单字段，增加以下字段，并按相似度降序排列：
+结果的 `reference` 包含有效种子的总 `durationSec`、`seedCount`，可含 `topics` 和 `visualStyleNotes`。单种子还会在 `reference.sampleFrames` 返回抽帧时间。`seeds` 按输入顺序列出有效种子，`references` 为兼容字段。每条含 `path,durationSec,sampleFrames`，抽帧记录只有 `time`。被跳过的路径和错误码位于 `skippedSeeds`（每条含 `path,code`）。候选保留 `ingest.search` 白名单字段，增加以下字段，并按相似度降序排列：
 
 | 字段 | 含义 |
 |---|---|
@@ -198,22 +198,28 @@ Piper 中文目录还有小雅和超文。小雅的训练数据限非商业使�
 
 #### 参考视频风格分析
 
-`pipeline.style` 接收 1–10 个有权分析的本地视频绝对路径，可选 `sampleText`（最多 20,000 字符）。`useModel` 和 `allowFallback` 均默认为 `true`。请求使用本机 faster-whisper 权重和运行时，权重缺失、推理不可用或内存不足时允许回退；显式 `allowFallback:false` 会返回相应错误。 `useModel:false` 直接使用 FFmpeg。路径越权、文件缺失、无视频及媒体解码失败分别使用 `PATH_FORBIDDEN`、`NOT_FOUND`、`INVALID_MEDIA`、`PROCESS_FAILED`。无音轨或未检测到可分析音频时跳过 ASR。
+`pipeline.style` 接收 1–50 个有权分析的本地视频绝对路径，可选 `sampleText`（最多 20,000 字符）。空列表、超限和不支持的视频后缀返回 `BAD_REQUEST`，路径越权返回 `PATH_FORBIDDEN`。缺失、无视频或解码失败的参考片会跳过，`styleProfile.features.skippedVideos` 按输入顺序返回各条的 `path,code`，`analyzedVideoCount` 记录其余参与汇总的条数。全部失败时，错误的 `detail.skippedVideos` 提供逐条原因。单条请求保留该文件的错误码，多条请求返回 `BAD_REQUEST`。
 
-`speechSampleSec` 默认每片最多 45 秒，支持 1–3600 秒。长片按时间均匀分区，从有音频活动的分区选取窗口，窗口保留相邻上下文，语音内容由 faster-whisper 判定。短片在预算内全量转写，`speechSampleSec:0` 或 `fullAsr:true` 请求全量模式。ASR 对 PCM WAV 的执行时限为 `max(240, PCM 时长 × 1.5)` 秒，其余输入使用 240 秒。持久工作进程的排队时间独立于该执行时限。
+`useModel` 和 `allowFallback` 均默认为 `true`。本机 faster-whisper 权重缺失、推理不可用或内存不足时允许回退。显式 `allowFallback:false` 会返回相应错误。`useModel:false` 直接使用 FFmpeg。无音轨或未检测到可分析音频时跳过 ASR。
+
+1–6 条请求沿用逐片分析。`speechSampleSec` 默认每片最多 45 秒，支持 1–3600 秒。超过预算时按时间均匀分区，从有音频活动的分区选取保留上下文的窗口。`speechSampleSec:0` 或 `fullAsr:true` 可请求全量转写。单次 ASR 对 PCM WAV 的执行时限为 `max(240, PCM 时长 × 1.5)` 秒，其余输入使用 240 秒。持久工作进程的排队时间独立于该执行时限。
+
+7–50 条请求逐片测量首帧颜色、切镜、时长和音频活动。长于 12 秒的参考片用首、中、尾三个各 4 秒的窗口测量切镜。`sceneSampledSec` 为切镜样本时长（片级和汇总），`cutCount` 和 `shotCount` 对应这些窗口内的切点及镜头片段，切镜节奏和平均镜头时长按检测窗口时长计算。模型阶段分别按输入顺序均匀选取最多 6 条不同参考片供 VLM 判读和最多 6 条有音频活动的不同参考片供 ASR。ASR 的 60 秒总预算按入选片平分，仍受每片 `speechSampleSec` 限制，批量模式下全量请求也受总预算限制。`sampledSpeechCount` 是完成转写的参考片数。其余片的视听启发式统计仍参与汇总。`notes` 记录抽样和跳过情况。
+
+批量分析的媒体并发默认为 2，可配为 1。媒体阶段最多 60 秒，每片最多 12 秒。整项分析的截止时间为 120 秒。媒体阶段超时的参考片在 `skippedVideos` 中标记为 `PROCESS_TIMEOUT`，允许回退时模型阶段超时会保留已完成的证据。
 
 - `styleProfile.engine` 为 `ffmpeg-heuristic` 或 `ffmpeg-heuristic+faster-whisper`，`confidence` 是 0–1 的启发式置信度，`fallbackCodes` 和 `notes` 说明分析限制。
 - `scores.{pacing,speechPacing,shotPacing,audioStyle}` 为 0–100 的强度指标。镜头节奏以每秒 1 个切点为满刻度，口播节奏以有声区间每秒 8 字为满刻度，综合节奏平均可用项，音频风格当前反映音频活动占比。缺少口播估计时 `speechPacing:null`。
 - `features` 含 `durationSec,cutCount,shotCount,avgShotDurationSec,activeAudioRatio,silenceRatio,speechCharsPerSec,speechRatio,speechCoverageRatio,unclassifiedActiveAudioRatio,sceneThreshold,videos`。切点阈值 `sceneThreshold` 默认 0.30（范围 0–1）。音频活动检测阈值 `silenceDb` 默认 −40 dB（范围 −90 至 −1），`silenceMinSec` 默认 0.25 秒（范围 0.01–10 秒）。 `videos[]` 含按输入顺序排列的各片时长、切点、镜头数和平均镜头时长，以及 `hasAudioTrack,activeAudioSec,speechSec,speechCharCount,speechCharsPerSec,speechDetected,speechEngine`。总体镜头均长按镜头数加权，音频比率按相应有效时长加权，字速按 ASR 语音区间加权。`speechSampledSec`（片级和汇总）是实际送入且成功转写的 PCM 秒数，`speechSampleRatio` 是该时长除以对应视频总时长。`speechCoverageRatio` 的分母是全体参考片总时长，分子为成功转写的采样秒数加上整片已判定静音的参考片时长。`speechRatio` 的分子是采样中识别出的语音秒数，分母是该覆盖时长。`videos[].speechSec` 和 `speechCharCount` 为实际样本统计值。`unclassifiedActiveAudioRatio` 包含未送入 ASR 的活跃音频。环境声、音乐和解说角色的占比为 `null`。保留旧版 `subtitles` 和 `visualStyle` 的 `missing` 哨兵字段，新增结果见 `styleDimensions`。
 - `sampleTextStats` 含 `charCount,sentenceCount,avgSentenceChars`，仅用于样本长度统计。返回结果及回调不含样本文本、ASR 原文和原始媒体。此任务复用任务队列、鉴权、NDJSON、取消和状态回调。
 
-当回环推理桥和 VLM 已配置且 `useModel:true` 时，`useVisualModel`（默认 `true`）允许每片调用一次本机视觉模型。首帧作封面替代帧，另外取视频约 25%、50%、75% 处的帧，长边最多 320 像素。视觉路径串行运行，暂未缓存。可传 `useVisualModel:false` 仅保留 ASR 和 FFmpeg；未配置 VLM 时直接输出可计算的离线证据。视觉推理只走回环配置，不调用云模型。
+当回环推理桥和 VLM 已配置且 `useModel:true` 时，`useVisualModel`（默认 `true`）允许每条入选参考片调用一次本机视觉模型。首帧作封面替代帧，另外取视频约 25%、50%、75% 处的帧，长边最多 320 像素。视觉路径串行运行，暂未缓存。可传 `useVisualModel:false` 仅保留 ASR 和 FFmpeg；未配置 VLM 时直接输出可计算的离线证据。视觉推理只走回环配置，不调用云模型。
 
 新增 `styleProfile.features.styleDimensions`，五维均附 `engine/source/confidence`。置信度为启发式或模型自评。片级结果在 `features.videos[].styleDimensions`，包括 VLM 版本、请求抽帧时间及回退错误码。
 
 | 字段 | 证据和限制 |
 | --- | --- |
-| `subtitleStyle` | `position/lines/contrast/emphasis` 由 VLM 判读。汇总需要该值获得过半不同样本支持，未知为 `null`。 |
+| `subtitleStyle` | `position/lines/contrast/emphasis` 由 VLM 判读。汇总需要该值获得过半入选视觉样本支持，未知为 `null`。 |
 | `coverStyle` | `textDensity/composition` 由 VLM 判读，另有 `semanticConfidence`。`colorTone` 提供 32×32 首帧的 RGB 均值、亮度、亮度标准差和平均饱和度。像素统计来自 FFmpeg 解码后的颜色，支持首帧分析，封面原图和 HDR 亮度/色彩外观另需复核。 |
 | `editingStyle` | 切点划分的镜头时长分布（含均值、中位数）、直方图、短于 1 秒的镜头占比。首尾约 2 秒内的近黑亮度渐变标记为淡入、淡出候选，另带 `fadeConfidence`。 |
 | `narrationStyle` | ASR cue 内按标点统计句长片段，输出 cue 字速分布及总体标准差。只计算同一抽样窗口内相邻语音区间之间 ≥0.25 秒的间隔，片级最多返回 20 个源视频时码示例。`emotion/perspective` 留空。 |

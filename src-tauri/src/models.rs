@@ -1153,7 +1153,8 @@ pub struct UpdateExportMetadataInput {
 pub struct ExportRecord {
     pub id: String,
     pub project_id: String,
-    pub material_id: String,
+    #[serde(default)]
+    pub material_id: Option<String>,
     #[serde(default)]
     pub task_id: Option<String>,
     pub format: String,
@@ -1492,6 +1493,12 @@ pub struct SimilarSearchResult {
     pub timings_ms: Option<serde_json::Value>,
     #[serde(default)]
     pub notes: Vec<String>,
+    #[serde(default)]
+    pub total_available_seeds: Option<u32>,
+    #[serde(default)]
+    pub used_seed_summary: Option<String>,
+    #[serde(default)]
+    pub skipped_seeds: Vec<serde_json::Value>,
 }
 
 /// Progress event payload emitted on `similar://progress` during `search_similar_youtube`.
@@ -2098,4 +2105,53 @@ pub struct MediaPeaksResult {
     pub peaks: Vec<f64>,
     pub duration_sec: f64,
     pub cached: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Deletion & History Cleanup Results
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MaterialRelatedCounts {
+    pub material_id: String,
+    pub segments_count: usize,
+    pub scripts_count: usize,
+    pub tasks_count: usize,
+    pub active_tasks_count: usize,
+    pub exports_count: usize,
+    pub episodes_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteMaterialResult {
+    pub material_id: String,
+    pub title: String,
+    pub deleted_segments_count: usize,
+    pub deleted_scripts_count: usize,
+    pub cancelled_tasks_count: usize,
+    pub unlinked_exports_count: usize,
+    pub unlinked_episodes_count: usize,
+    pub deleted_files: Vec<String>,
+    pub skipped_files: Vec<String>,
+    pub freed_bytes: u64,
+    pub removed_thumb_files: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteTaskResult {
+    pub task_id: String,
+    pub status: String,
+    pub deleted_events_count: usize,
+    pub released_reserved_budget: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearTaskHistoryResult {
+    pub deleted_count: usize,
+    pub deleted_events_count: usize,
+    pub skipped_budget_settled_count: usize,
 }

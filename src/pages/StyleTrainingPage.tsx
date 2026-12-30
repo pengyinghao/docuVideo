@@ -2,26 +2,62 @@ import * as React from 'react'
 import {
   AlertTriangle,
   Check,
+  CheckSquare,
+  Clock,
   Download,
   FileVideo,
+  FolderOpen,
   History,
   Lightbulb,
   Loader2,
   Play,
-  Plus,
+  Search,
   Sparkles,
+  Square,
   Trash2,
+  Upload,
 } from 'lucide-react'
-import { Badge, Button, Card, Progress } from '@/components/ui'
+import { Badge, Button, Card, Progress, Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui'
 import { ConfidenceRing, StyleRadarChart } from '@/components/charts'
 import { PageBanner } from '@/components/shared/PageBanner'
-import { mapStyleProfileToRadar, STYLE_STATUS_LABELS } from '@/lib/tauriMappers'
-import type { StyleProfile, StyleProgressEvent } from '@/lib/tauriBindings'
-import type { ReferenceVideo } from '@/types/app'
+import { MediaThumb } from '@/components/shared/MediaThumb'
+import {
+  DeleteMaterialDialog,
+  type DeleteMaterialTarget,
+} from '@/components/shared/DeleteMaterialDialog'
+import { SimilarVideoFinderCard } from '@/components/features/assets/SimilarVideoFinderCard'
+import { CreationHistoryPanel } from '@/components/features/assets/CreationHistoryPanel'
+import { SourceInputCards } from '@/components/features/assets/SourceInputCards'
+import { CandidateVideoCard } from '@/components/features/assets/CandidateVideoCard'
+import { CrawlTaskList } from '@/components/features/assets/CrawlTaskList'
+import {
+  collectProjectSimilarSeeds,
+  mapStyleProfileToRadar,
+  NO_REAL_SEED_VIDEO_MSG,
+  STYLE_STATUS_LABELS,
+} from '@/lib/tauriMappers'
+import type { StyleHubTab } from '@/lib/hashRoute'
+import type {
+  CreationHistoryRecord,
+  MaterialRelatedCounts,
+  SimilarSearchProgressEvent,
+  SimilarSearchResult,
+  StyleProfile,
+  StyleProgressEvent,
+} from '@/lib/tauriBindings'
+import type {
+  CandidateVideoItem,
+  CategoryItem,
+  CrawlTaskItem,
+  ReferenceVideo,
+  SimilarSeedItem,
+} from '@/types/app'
 
 interface StyleTrainingPageProps {
   projectName: string
   isTauri: boolean
+  activeTab?: StyleHubTab
+  onTabChange?: (tab: StyleHubTab) => void
   selectedVideoPaths: string[]
   referenceVideos: ReferenceVideo[]
   latestProfile: StyleProfile | null
@@ -33,21 +69,91 @@ interface StyleTrainingPageProps {
   onPickReferenceVideos: () => Promise<void>
   onRemoveVideoPath: (path: string) => void
   onToggleVideo: (id: string, included: boolean) => void
-  onStartTraining: (sampleText: string) => Promise<void>
+  onStartTraining: (sampleText: string, overridePaths?: string[]) => Promise<void>
   onViewLatestResult: () => void
   onSelectHistoryProfile: (profile: StyleProfile) => void
   onGoSettings: () => void
   onApplyToProject: () => void
+  // Merged Assets Hub props
+  candidates: CandidateVideoItem[]
+  similarCandidates?: CandidateVideoItem[]
+  similarResult?: SimilarSearchResult | null
+  similarProgress?: SimilarSearchProgressEvent | null
+  isFindingSimilar?: boolean
+  isUploadingSeed?: boolean
+  similarError?: string | null
+  similarErrorCode?: string | null
+  localSeedPaths?: string[]
+  hideCreatedVideos?: boolean
+  creationHistory?: CreationHistoryRecord[]
+  isLoadingHistory?: boolean
+  onToggleHideCreated?: (enabled: boolean) => void | Promise<void>
+  onRefreshHistory?: (search?: string) => void | Promise<void>
+  onRemoveHistory?: (id: string) => void | Promise<void>
+  onJumpToProject?: (projectId: string) => void
+  crawlTasks: CrawlTaskItem[]
+  categories?: CategoryItem[]
+  isSearchingCandidates?: boolean
+  isParsingUrl?: boolean
+  candidateError?: string | null
+  isDemoMode?: boolean
+  onPickLocalSeeds?: () => void | Promise<string[] | void>
+  onRemoveLocalSeed?: (filePath: string) => void
+  onFindSimilar?: (params: {
+    materialIds: string[]
+    referencePaths: string[]
+    limit: number
+    queries: string[]
+    hideCreated?: boolean
+    useAutoProjectSeeds?: boolean
+  }) => void | Promise<void>
+  onCancelSimilar?: () => void | Promise<void>
+  onResetSimilar?: () => void
+  onRefreshCandidateDedup?: () => void
+  onRetrySearch?: () => void
+  onSearchKeyword: (keyword: string) => void | Promise<void>
+  onParseUrl: (url: string) => void | Promise<void>
+  onAddCandidateToPool: (candidateId: string) => void
+  onStartPoolCrawl: (id: string) => void
+  onRetryCrawl: (id: string) => void
+  onSendToWorkbench: (task: CrawlTaskItem) => void
+  onManualUpload: (id: string) => void
+  onImportLocal?: (categoryId?: string) => void | Promise<void>
+  onDiscardTask: (id: string) => void
+  onRestoreTask: (id: string) => void
+  onGetMaterialRelatedCounts?: (materialId: string) => Promise<MaterialRelatedCounts | null>
+  onDeleteMaterial?: (opts: {
+    materialId: string
+    deleteFiles: boolean
+    force: boolean
+  }) => Promise<boolean>
+  onChangeCollection: (id: string, collection: string, categoryId?: string) => void
+  onNotify: (msg: string) => void
 }
+
+const MAX_STYLE_VIDEOS = 50
 
 function engineBadgeLabel(engine: string): string {
   if (engine.includes('faster-whisper')) return '启发式 + faster-whisper ASR'
   return 'FFmpeg 离线启发式'
 }
 
+const STATUS_LABEL_MAP: Record<CrawlTaskItem['status'], string> = {
+  candidate: '候选',
+  queued: '排队中',
+  crawling: '抓取中',
+  'waiting-upload': '待上传',
+  ready: '已就绪',
+  used: '已使用',
+  discarded: '已废弃',
+  failed: '失败',
+}
+
 export function StyleTrainingPage({
   projectName,
   isTauri,
+  activeTab: controlledTab,
+  onTabChange,
   selectedVideoPaths,
   referenceVideos,
   latestProfile,
@@ -64,8 +170,145 @@ export function StyleTrainingPage({
   onSelectHistoryProfile,
   onGoSettings,
   onApplyToProject: _onApplyToProject,
+  // Merged Assets props
+  candidates,
+  similarCandidates = [],
+  similarResult = null,
+  similarProgress = null,
+  isFindingSimilar = false,
+  isUploadingSeed = false,
+  similarError = null,
+  similarErrorCode = null,
+  localSeedPaths = [],
+  hideCreatedVideos = true,
+  creationHistory = [],
+  isLoadingHistory = false,
+  onToggleHideCreated,
+  onRefreshHistory,
+  onRemoveHistory,
+  onJumpToProject,
+  crawlTasks,
+  categories = [],
+  isSearchingCandidates = false,
+  isParsingUrl = false,
+  candidateError = null,
+  isDemoMode = false,
+  onPickLocalSeeds,
+  onRemoveLocalSeed,
+  onFindSimilar,
+  onCancelSimilar,
+  onResetSimilar,
+  onRefreshCandidateDedup,
+  onRetrySearch,
+  onSearchKeyword,
+  onParseUrl,
+  onAddCandidateToPool,
+  onStartPoolCrawl,
+  onRetryCrawl,
+  onSendToWorkbench,
+  onManualUpload,
+  onImportLocal,
+  onDiscardTask,
+  onRestoreTask,
+  onGetMaterialRelatedCounts,
+  onDeleteMaterial,
+  onChangeCollection,
+  onNotify,
 }: StyleTrainingPageProps) {
+  const [internalTab, setInternalTab] = React.useState<StyleHubTab>(controlledTab ?? 'videos')
+  const tab = controlledTab ?? internalTab
+  const setTab = (next: StyleHubTab) => {
+    setInternalTab(next)
+    onTabChange?.(next)
+  }
+
   const [sampleText, setSampleText] = React.useState('')
+  const [showHistoryPanel, setShowHistoryPanel] = React.useState(false)
+  const [styleExcludedPaths, setStyleExcludedPaths] = React.useState<string[]>([])
+  const lastSearchOptsRef = React.useRef<{
+    limit: number
+    queries: string[]
+    excludedKeys?: string[]
+  }>({
+    limit: 10,
+    queries: [],
+  })
+
+  // Shared delete confirmation state (works from Project Videos, Similar Finder, and Asset Pool)
+  const [deleteTarget, setDeleteTarget] = React.useState<DeleteMaterialTarget | null>(null)
+  const [deleteCounts, setDeleteCounts] = React.useState<MaterialRelatedCounts | null>(null)
+  const [loadingCounts, setLoadingCounts] = React.useState(false)
+  const [deletingMaterial, setDeletingMaterial] = React.useState(false)
+  const [deleteError, setDeleteError] = React.useState<string | null>(null)
+
+  const openDeleteDialog = React.useCallback(
+    async (target: DeleteMaterialTarget) => {
+      setDeleteTarget(target)
+      setDeleteCounts(null)
+      setDeleteError(null)
+      if (isTauri && onGetMaterialRelatedCounts) {
+        setLoadingCounts(true)
+        try {
+          const info = await onGetMaterialRelatedCounts(target.id)
+          setDeleteCounts(info)
+        } catch {
+          setDeleteCounts(null)
+        } finally {
+          setLoadingCounts(false)
+        }
+      }
+    },
+    [isTauri, onGetMaterialRelatedCounts]
+  )
+
+  const handleConfirmDelete = async (opts: {
+    materialId: string
+    deleteFiles: boolean
+    force: boolean
+  }) => {
+    if (!onDeleteMaterial) return
+    setDeletingMaterial(true)
+    setDeleteError(null)
+    try {
+      const ok = await onDeleteMaterial(opts)
+      if (ok) {
+        setDeleteTarget(null)
+      } else {
+        setDeleteError('删除未完成，请检查素材状态或重试')
+      }
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : '删除失败')
+    } finally {
+      setDeletingMaterial(false)
+    }
+  }
+
+  // Unified project real videos list (single source of truth shared by style training & similar discovery)
+  const seeds = React.useMemo(
+    () => collectProjectSimilarSeeds(crawlTasks, styleProfiles, [...selectedVideoPaths, ...localSeedPaths]),
+    [crawlTasks, styleProfiles, selectedVideoPaths, localSeedPaths]
+  )
+  const usableSeeds = React.useMemo(() => seeds.filter((s) => !s.disabled), [seeds])
+
+  // Clean up excluded paths when videos are removed
+  React.useEffect(() => {
+    const validPaths = new Set(usableSeeds.map((s) => s.filePath))
+    setStyleExcludedPaths((prev) => prev.filter((p) => validPaths.has(p)))
+  }, [usableSeeds])
+
+  const selectedStylePaths = React.useMemo(() => {
+    const excluded = new Set(styleExcludedPaths)
+    return usableSeeds
+      .filter((s) => !excluded.has(s.filePath))
+      .slice(0, MAX_STYLE_VIDEOS)
+      .map((s) => s.filePath)
+  }, [usableSeeds, styleExcludedPaths])
+
+  const toggleStylePath = (filePath: string) => {
+    setStyleExcludedPaths((prev) =>
+      prev.includes(filePath) ? prev.filter((p) => p !== filePath) : [...prev, filePath]
+    )
+  }
 
   const previousProfile = React.useMemo(() => {
     if (!latestProfile) return null
@@ -81,9 +324,79 @@ export function StyleTrainingPage({
     ? Math.round(Math.max(0, Math.min(1, latestProfile.confidence)) * 100)
     : 0
 
-  const canStart = isTauri
-    ? selectedVideoPaths.length > 0 && !isTraining
+  const canStartTraining = isTauri
+    ? selectedStylePaths.length > 0 && !isTraining
     : referenceVideos.some((v) => v.included) && !isTraining
+
+  const handleRunSimilarSearch = (opts: {
+    limit: number
+    queries: string[]
+    excludedKeys?: string[]
+    hideCreated?: boolean
+  }) => {
+    lastSearchOptsRef.current = {
+      limit: opts.limit,
+      queries: opts.queries,
+      excludedKeys: opts.excludedKeys,
+    }
+    const excludedSet = new Set(opts.excludedKeys ?? [])
+    const active = usableSeeds.filter((s) => !excludedSet.has(s.key))
+    if (active.length === 0) {
+      onNotify(NO_REAL_SEED_VIDEO_MSG)
+      return
+    }
+    const hasManualExclusions = excludedSet.size > 0
+    const materialIds = hasManualExclusions
+      ? active.filter((s) => s.source === 'material' && s.materialId).map((s) => s.materialId as string)
+      : []
+    const referencePaths = hasManualExclusions
+      ? active.filter((s) => s.source !== 'material').map((s) => s.filePath)
+      : []
+    if (onFindSimilar) {
+      void onFindSimilar({
+        materialIds,
+        referencePaths,
+        limit: opts.limit,
+        queries: opts.queries,
+        useAutoProjectSeeds: !hasManualExclusions,
+        ...(opts.hideCreated !== undefined ? { hideCreated: opts.hideCreated } : {}),
+      })
+    }
+  }
+
+  const handleRetrySimilar = () => {
+    handleRunSimilarSearch(lastSearchOptsRef.current)
+  }
+
+  const handleDeleteFromSeed = (seed: SimilarSeedItem) => {
+    if (seed.materialId) {
+      void openDeleteDialog({
+        id: seed.materialId,
+        title: seed.label,
+        statusLabel: seed.statusLabel,
+        filePath: seed.filePath,
+        isDemo: seed.isDemo,
+      })
+    }
+  }
+
+  const handleDeleteFromCrawlTask = (task: CrawlTaskItem) => {
+    void openDeleteDialog({
+      id: task.id,
+      title: task.title,
+      statusLabel: STATUS_LABEL_MAP[task.status] ?? task.status,
+      filePath: task.filePath,
+      isDemo: task.isDemo,
+    })
+  }
+
+  const handleImportProjectVideos = async () => {
+    if (onPickLocalSeeds) {
+      await onPickLocalSeeds()
+      return
+    }
+    await onPickReferenceVideos()
+  }
 
   return (
     <div className="mx-auto max-w-[1440px] space-y-5">
@@ -91,7 +404,7 @@ export function StyleTrainingPage({
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="text-[28px] font-bold tracking-tight text-[#173342]">
-              {projectName} <span className="mx-1.5 font-normal text-[#8aa3ad]">|</span> 风格分析训练
+              {projectName} <span className="mx-1.5 font-normal text-[#8aa3ad]">|</span> 风格训练
             </h1>
             {latestProfile ? (
               <>
@@ -116,342 +429,597 @@ export function StyleTrainingPage({
                 尚未训练
               </Badge>
             )}
-            {isTauri ? null : (
-              <Badge variant="warning" className="text-[10px]">
-                需桌面环境运行
-              </Badge>
-            )}
+            <Badge variant="neutral" className="text-xs tabular-nums">
+              项目真实视频 {usableSeeds.length} 条
+            </Badge>
           </div>
           <p className="mt-1.5 text-sm text-[#5a7280]">
-            从本地选择 1–10 条参考视频，调用 sidecar `pipeline.style` 提取镜头节奏、口播速度与音频活跃度特征
+            统一管理项目视频、风格分析与相似 YouTube 推荐——视频只需导入一次，同时用于风格训练与全量相似推荐
           </p>
         </div>
-        {latestProfile && (
-          <Button variant="outline" size="sm" onClick={onViewLatestResult}>
-            查看最新报告 (v{latestProfile.version})
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void handleImportProjectVideos()}
+            disabled={isTraining || isUploadingSeed}
+          >
+            {isUploadingSeed ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Upload className="h-3.5 w-3.5" />
+            )}
+            {isUploadingSeed ? '导入中…' : '导入本地视频到项目'}
           </Button>
-        )}
-      </PageBanner>
-
-      {trainingError && (
-        <div
-          role="alert"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#f2c6c6] bg-[#fff5f5] px-4 py-3 text-xs text-[#b33838]"
-        >
-          <div className="flex min-w-0 items-center gap-2">
-            <AlertTriangle className="h-4 w-4 shrink-0" />
-            <span>{trainingError}</span>
-          </div>
-          {trainingErrorCode === 'MODEL_MISSING' && (
-            <Button size="sm" onClick={onGoSettings}>
-              <Download className="h-3.5 w-3.5" />
-              前往下载模型
+          {latestProfile && (
+            <Button variant="outline" size="sm" onClick={onViewLatestResult}>
+              查看最新报告 (v{latestProfile.version})
             </Button>
           )}
         </div>
-      )}
+      </PageBanner>
 
-      {isTraining && (
-        <Card className="space-y-2 border-[#b7e2d4] bg-[#f4fbf8] p-4">
-          <div className="flex items-center justify-between text-xs font-semibold text-[#173342]">
-            <span className="inline-flex items-center gap-2">
-              <Loader2 className="h-4 w-4 animate-spin text-[#0e9f8a]" />
-              {trainingProgress?.message || '正在分析参考视频风格特征…'}
-            </span>
-            <span className="tabular-nums text-[#0b6b5c]">
-              {trainingProgress?.progress ?? 5}%
-            </span>
-          </div>
-          <Progress value={trainingProgress?.progress ?? 5} trackClassName="h-2" />
-        </Card>
-      )}
+      <Tabs
+        value={tab}
+        onValueChange={(v) => setTab((v as StyleHubTab) || 'videos')}
+        className="space-y-4"
+      >
+        <TabsList className="flex-wrap">
+          <TabsTrigger value="videos" className="px-4">
+            <FileVideo className="h-4 w-4" />
+            项目视频 / 上传管理
+            <Badge variant="default" className="ml-1 px-1.5 py-0 text-[10px] tabular-nums">
+              {usableSeeds.length}
+            </Badge>
+          </TabsTrigger>
+          <TabsTrigger value="discover" className="px-4">
+            <Sparkles className="h-4 w-4" />
+            相似 YouTube 推荐
+            <Badge variant="neutral" className="ml-1 px-1.5 py-0 text-[10px] tabular-nums">
+              {similarCandidates.length}
+            </Badge>
+          </TabsTrigger>
+          <TabsTrigger value="pool" className="px-4">
+            <FolderOpen className="h-4 w-4" />
+            素材池
+            <Badge variant="neutral" className="ml-1 px-1.5 py-0 text-[10px] tabular-nums">
+              {crawlTasks.length}
+            </Badge>
+          </TabsTrigger>
+          <TabsTrigger value="manual" className="px-4">
+            <Search className="h-4 w-4" />
+            手动搜索/链接
+            <Badge variant="neutral" className="ml-1 px-1.5 py-0 text-[10px] tabular-nums">
+              {candidates.length}
+            </Badge>
+          </TabsTrigger>
+        </TabsList>
 
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        {/* Left: Reference video picker */}
-        <Card className="flex flex-col p-5 lg:col-span-4">
-          <div className="mb-4 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-base font-bold text-[#173342]">
-              <FileVideo className="h-4 w-4 text-[#0a7c6b]" />
-              <span>参考视频样本</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-medium text-[var(--ink-subtle)] tabular-nums">
-                {isTauri ? `${selectedVideoPaths.length}/10` : `${referenceVideos.length} 条`}
-              </span>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => void onPickReferenceVideos()}
-                disabled={isTraining}
-              >
-                <Plus className="h-3.5 w-3.5" />
-                选择本地视频
-              </Button>
-            </div>
-          </div>
-
-          {isTauri ? (
-            selectedVideoPaths.length === 0 ? (
-              <div className="flex flex-1 flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-[#cde2d8] bg-[#f8fcfa] px-4 py-10 text-center">
-                <FileVideo className="h-8 w-8 text-[#8fb4a7]" />
-                <div className="text-sm font-semibold text-[#173342]">尚未选择参考视频</div>
-                <p className="text-xs text-[#617981]">
-                  点击右上角「选择本地视频」，将通过系统原生对话框选取并复制到应用受控目录进行分析。
-                </p>
-              </div>
-            ) : (
-              <div className="flex flex-1 flex-col gap-2.5">
-                {selectedVideoPaths.map((p) => {
-                  const fileName = p.split(/[\\/]/).pop() || p
-                  return (
-                    <div
-                      key={p}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-[#e3efe9] bg-[#f9fdfb] px-3 py-2.5 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <div className="truncate font-semibold text-[#173342]" title={fileName}>
-                          {fileName}
-                        </div>
-                        <div className="truncate font-mono text-[10px] text-[#7a929e]" title={p}>
-                          {p}
-                        </div>
-                      </div>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        className="h-7 w-7 shrink-0 p-0 text-[#b33838]"
-                        onClick={() => onRemoveVideoPath(p)}
-                        disabled={isTraining}
-                        aria-label={`移除 ${fileName}`}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
-                    </div>
-                  )
-                })}
-              </div>
-            )
-          ) : (
-            <div className="flex flex-1 flex-col gap-2.5">
-              {referenceVideos.map((v) => (
-                <label
-                  key={v.id}
-                  className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-[#e3efe9] bg-[#f9fdfb] px-3 py-2.5 text-xs"
-                >
-                  <div className="min-w-0">
-                    <div className="truncate font-semibold text-[#173342]">{v.title}</div>
-                    <div className="text-[10px] text-[#7a929e]">{v.duration}</div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={v.included}
-                    onChange={(e) => onToggleVideo(v.id, e.target.checked)}
-                    className="h-4 w-4 accent-[#0e9f8a]"
-                  />
-                </label>
-              ))}
-            </div>
-          )}
-
-          <div className="mt-4 space-y-1.5 border-t border-[#edf5f1] pt-3.5">
-            <label
-              htmlFor="style-sample-text"
-              className="text-xs font-semibold text-[#46616e]"
+        {/* Tab 1: Unified Project Videos + Style Training */}
+        <TabsContent value="videos" className="space-y-5">
+          {trainingError && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#f2c6c6] bg-[#fff5f5] px-4 py-3 text-xs text-[#b33838]"
             >
-              可选解说样本文本（仅统计句长，不会回传原文）
-            </label>
-            <textarea
-              id="style-sample-text"
-              value={sampleText}
-              onChange={(e) => setSampleText(e.target.value)}
-              maxLength={20000}
-              rows={3}
-              placeholder="粘贴 1 段代表性的解说文稿，可统计平均句长与字数..."
-              className="w-full rounded-xl border border-[#d6e7df] bg-white px-3 py-2 text-xs text-[#173342] outline-none focus:border-[#0e9f8a]"
-            />
-          </div>
-        </Card>
-
-        {/* Middle: Real radar profile */}
-        <Card className="flex flex-col p-5 lg:col-span-4">
-          <div className="mb-2 flex items-center justify-between">
-            <div className="flex items-center gap-2 text-base font-bold text-[#173342]">
-              <Sparkles className="h-4 w-4 text-[#0e9f8a]" />
-              <span>风格维度雷达</span>
-            </div>
-            {latestProfile && (
-              <Badge variant="info" className="text-[10px]">
-                {engineBadgeLabel(latestProfile.engine)}
-              </Badge>
-            )}
-          </div>
-
-          {radarData ? (
-            <>
-              <div className="my-2 flex flex-1 items-center justify-center">
-                <StyleRadarChart data={radarData} />
+              <div className="flex min-w-0 items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>{trainingError}</span>
               </div>
-              <div className="mt-2 grid grid-cols-2 gap-2 border-t border-[#edf5f1] pt-3 text-xs">
-                {radarData.map((d) => (
-                  <div
-                    key={d.label}
-                    className="flex items-center justify-between rounded-lg bg-[#f6fcf9] px-2.5 py-1.5"
-                  >
-                    <span className="text-[#5a7280]">{d.label}</span>
-                    <span className="font-semibold text-[#173342] tabular-nums">
-                      {d.available ? `${d.current} 分` : '缺失'}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </>
-          ) : (
-            <div className="flex flex-1 flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-[#cde2d8] bg-[#f8fcfa] px-4 py-12 text-center">
-              <Sparkles className="h-7 w-7 text-[#8fb4a7]" />
-              <div className="text-sm font-semibold text-[#173342]">暂无风格分析档案</div>
-              <p className="text-xs text-[#617981]">
-                选择参考视频并点击「开始训练」，分析完成后将在此展示真实维度得分。
-              </p>
-            </div>
-          )}
-        </Card>
-
-        {/* Right: Confidence + History versions */}
-        <Card className="flex flex-col justify-between p-5 lg:col-span-4">
-          <div className="space-y-4">
-            <div className="flex items-center justify-between">
-              <div className="text-base font-bold text-[#173342]">当前风格档案</div>
-              {latestProfile && (
-                <Badge
-                  variant={
-                    (latestProfile.status ?? 'draft') === 'published'
-                      ? 'default'
-                      : (latestProfile.status ?? 'draft') === 'archived'
-                        ? 'neutral'
-                        : 'warning'
-                  }
-                  className="text-[10px]"
-                >
-                  {STYLE_STATUS_LABELS[latestProfile.status ?? 'draft']}
-                </Badge>
+              {trainingErrorCode === 'MODEL_MISSING' && (
+                <Button size="sm" onClick={onGoSettings}>
+                  <Download className="h-3.5 w-3.5" />
+                  前往下载模型
+                </Button>
               )}
             </div>
+          )}
 
-            {latestProfile ? (
-              <>
-                <div className="flex items-center justify-around rounded-2xl bg-[#f6fcf9] px-4 py-5">
-                  <ConfidenceRing value={confidencePct} size={112} />
-                  <div className="space-y-1.5">
-                    <div className="text-xs font-medium text-[#617981]">档案版本</div>
-                    <div className="text-3xl font-bold tracking-tight text-[#173342]">
-                      v{latestProfile.version}
-                    </div>
-                    <div className="text-[11px] text-[#5a7280]">
-                      分析视频 {latestProfile.sourceVideos.length} 条
-                    </div>
-                  </div>
-                </div>
-
-                {latestProfile.notes.length > 0 && (
-                  <ul className="space-y-1.5 text-xs text-[#46616e]">
-                    {latestProfile.notes.slice(0, 3).map((note) => (
-                      <li key={note} className="rounded-lg bg-[#f4faf7] px-2.5 py-1.5">
-                        {note}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </>
-            ) : (
-              <div className="rounded-2xl bg-[#f6fcf9] p-5 text-center text-xs text-[#617981]">
-                完成首次训练后将在此显示置信度、分析引擎与说明。
+          {isTraining && (
+            <Card className="space-y-2 border-[#b7e2d4] bg-[#f4fbf8] p-4">
+              <div className="flex items-center justify-between text-xs font-semibold text-[#173342]">
+                <span className="inline-flex items-center gap-2">
+                  <Loader2 className="h-4 w-4 animate-spin text-[#0a7c6b]" />
+                  {trainingProgress?.message || '正在分析项目视频风格特征…'}
+                </span>
+                <span className="tabular-nums text-[#085e51]">
+                  {trainingProgress?.progress ?? 5}%
+                </span>
               </div>
-            )}
-          </div>
+              <Progress value={trainingProgress?.progress ?? 5} trackClassName="h-2" />
+            </Card>
+          )}
 
-          <div className="mt-5 space-y-2 border-t border-[#edf5f1] pt-4">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-[#173342]">
-              <History className="h-3.5 w-3.5 text-[#0e9f8a]" />
-              历史版本（{styleProfiles.length}）
-            </div>
-            {styleProfiles.length === 0 ? (
-              <div className="text-xs text-[#7a929e]">暂无历史版本</div>
-            ) : (
-              <div className="max-h-40 space-y-1.5 overflow-y-auto pr-1">
-                {styleProfiles.map((prof) => (
-                  <button
-                    key={prof.id}
+          {/* Unified Project Video Library */}
+          <Card className="p-5">
+            <div className="mb-3.5 flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <FileVideo className="h-4 w-4 text-[#0a7c6b]" />
+                  <h2 className="text-base font-bold text-[#173342]">项目视频列表</h2>
+                  <Badge variant="default" className="text-[11px] tabular-nums">
+                    将分析 {isTauri ? `${selectedStylePaths.length}/${Math.min(usableSeeds.length, MAX_STYLE_VIDEOS)}` : referenceVideos.length} 条用于风格训练
+                  </Badge>
+                </div>
+                <p className="text-xs text-[#617981]">
+                  所有上传或抓取到项目的真实视频都统一保存在此处，默认同时参与风格分析（单次最多 {MAX_STYLE_VIDEOS} 条）与全量相似 YouTube 推荐（最多 50 条）
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {usableSeeds.length > 0 && styleExcludedPaths.length > 0 && (
+                  <Button
                     type="button"
-                    onClick={() => onSelectHistoryProfile(prof)}
-                    className={`flex w-full cursor-pointer items-center justify-between rounded-xl border px-3 py-2 text-left text-xs transition-colors ${
-                      latestProfile?.id === prof.id
-                        ? 'border-[#0e9f8a] bg-[#edf9f4]'
-                        : 'border-[#e3efe9] bg-[#f9fdfb] hover:border-[#b7dfd2]'
-                    }`}
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setStyleExcludedPaths([])}
                   >
-                    <div className="flex items-center gap-1.5">
-                      <span className="font-semibold text-[#173342]">v{prof.version}</span>
-                      <Badge
-                        variant={
-                          (prof.status ?? 'draft') === 'published'
-                            ? 'default'
-                            : (prof.status ?? 'draft') === 'archived'
-                              ? 'neutral'
-                              : 'warning'
-                        }
-                        className="px-1.5 py-0 text-[9px]"
+                    恢复全选
+                  </Button>
+                )}
+                {usableSeeds.length > 0 && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setTab('discover')}
+                  >
+                    <Sparkles className="h-3.5 w-3.5 text-[#0a7c6b]" />
+                    去发现相似 YouTube
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => void handleImportProjectVideos()}
+                  disabled={isTraining || isUploadingSeed}
+                >
+                  {isUploadingSeed ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Upload className="h-3.5 w-3.5" />
+                  )}
+                  导入本地视频
+                </Button>
+              </div>
+            </div>
+
+            {isTauri ? (
+              usableSeeds.length === 0 ? (
+                <div className="flex flex-col items-center justify-center gap-2.5 rounded-2xl border border-dashed border-[#cde2d8] bg-[#f8fcfa] px-4 py-10 text-center">
+                  <FileVideo className="h-8 w-8 text-[#8fb4a7]" />
+                  <div className="text-sm font-semibold text-[#173342]">当前项目暂无真实视频</div>
+                  <p className="max-w-md text-xs text-[#617981]">
+                    点击「导入本地视频」入库到当前项目素材池，或在「素材池」抓取 YouTube 视频，完成后可一键分析风格与发现相似内容。
+                  </p>
+                </div>
+              ) : (
+                <div className="grid max-h-[300px] grid-cols-1 gap-2.5 overflow-y-auto pr-1 md:grid-cols-2 xl:grid-cols-3">
+                  {usableSeeds.map((seed) => {
+                    const isChecked = !styleExcludedPaths.includes(seed.filePath)
+                    return (
+                      <div
+                        key={seed.key}
+                        className={`flex items-center gap-2.5 rounded-xl border p-2.5 transition-colors ${
+                          isChecked
+                            ? 'border-[#9ed5c3] bg-[#f2fbf7]'
+                            : 'border-[#e3efe9] bg-[#fbfefd] opacity-75'
+                        }`}
                       >
-                        {prof.status === 'published'
-                          ? '已发布'
-                          : prof.status === 'archived'
-                            ? '归档'
-                            : '草稿'}
-                      </Badge>
+                        <button
+                          type="button"
+                          onClick={() => toggleStylePath(seed.filePath)}
+                          aria-label={isChecked ? `取消勾选 ${seed.label}` : `勾选 ${seed.label}`}
+                          className="shrink-0 cursor-pointer text-[#0a7c6b]"
+                        >
+                          {isChecked ? (
+                            <CheckSquare className="h-4 w-4" />
+                          ) : (
+                            <Square className="h-4 w-4 text-[#9ab1aa]" />
+                          )}
+                        </button>
+                        <div className="relative h-12 w-20 shrink-0 overflow-hidden rounded-lg bg-[#162730]">
+                          <MediaThumb
+                            src={seed.thumbnail}
+                            alt={seed.label}
+                            className="h-full w-full object-cover"
+                            placeholderClassName="from-[#1b333f] to-[#12242d] text-white/45"
+                            iconClassName="h-4 w-4"
+                          />
+                          {seed.duration && (
+                            <span className="absolute bottom-0.5 right-0.5 rounded bg-black/75 px-1 py-0.5 text-[9px] font-semibold text-white tabular-nums">
+                              {seed.duration}
+                            </span>
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div
+                            className="truncate text-xs font-semibold text-[#173342]"
+                            title={seed.label}
+                          >
+                            {seed.label}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[#617981]">
+                            <Badge
+                              variant={seed.source === 'material' ? 'default' : 'neutral'}
+                              className="px-1.5 py-0 text-[10px]"
+                            >
+                              {seed.source === 'material' ? '项目视频' : '历史参考'}
+                            </Badge>
+                            {seed.duration && (
+                              <span className="inline-flex items-center gap-0.5 tabular-nums">
+                                <Clock className="h-2.5 w-2.5" />
+                                {seed.duration}
+                              </span>
+                            )}
+                            <span className="truncate text-[#7a929e]">{seed.statusLabel}</span>
+                          </div>
+                        </div>
+                        {seed.materialId ? (
+                          <button
+                            type="button"
+                            aria-label={`删除 ${seed.label}`}
+                            title="删除此项目视频"
+                            onClick={() => handleDeleteFromSeed(seed)}
+                            disabled={isTraining}
+                            className="shrink-0 cursor-pointer rounded-md p-1 text-[#99aeb4] hover:bg-[#feeeee] hover:text-[#b33838]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            aria-label={`移除 ${seed.label}`}
+                            title="从本次分析列表移除"
+                            onClick={() => {
+                              onRemoveVideoPath(seed.filePath)
+                              onRemoveLocalSeed?.(seed.filePath)
+                              setStyleExcludedPaths((prev) =>
+                                prev.includes(seed.filePath) ? prev : [...prev, seed.filePath]
+                              )
+                            }}
+                            disabled={isTraining}
+                            className="shrink-0 cursor-pointer rounded-md p-1 text-[#99aeb4] hover:bg-[#feeeee] hover:text-[#b33838]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              )
+            ) : (
+              <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                {referenceVideos.map((v) => (
+                  <label
+                    key={v.id}
+                    className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-[#e3efe9] bg-[#f9fdfb] px-3 py-2.5 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate font-semibold text-[#173342]">{v.title}</div>
+                      <div className="text-[10px] text-[#7a929e]">{v.duration}</div>
                     </div>
-                    <span className="font-mono text-[11px] font-semibold text-[#0b6b5c] tabular-nums">
-                      {Math.round(prof.confidence * 100)}%
-                    </span>
-                  </button>
+                    <input
+                      type="checkbox"
+                      checked={v.included}
+                      onChange={(e) => onToggleVideo(v.id, e.target.checked)}
+                      className="h-4 w-4 accent-[#0a7c6b]"
+                    />
+                  </label>
                 ))}
               </div>
             )}
-          </div>
-        </Card>
-      </div>
+          </Card>
 
-      <Card className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
-        <div className="flex items-center gap-2 text-sm text-[#5a7280]">
-          <Lightbulb className="h-4 w-4 text-[#0e9f8a]" />
-          <span>支持离线 FFmpeg 启发式回退；若本机已安装 faster-whisper，将自动补充口播字速分析</span>
-        </div>
-        <div className="flex items-center gap-3">
-          <Button
-            size="lg"
-            onClick={() => void onStartTraining(sampleText)}
-            disabled={!canStart}
-            className="min-w-[144px]"
-          >
-            {isTraining ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <Play className="h-4 w-4 fill-current" />
-            )}
-            {isTraining ? '分析中...' : '开始训练'}
-          </Button>
-          <Button
-            variant="secondary"
-            size="lg"
-            onClick={onViewLatestResult}
-            disabled={!latestProfile}
-            className="min-w-[144px]"
-          >
-            <Check className="h-4 w-4" />
-            {(latestProfile?.status ?? 'draft') === 'published' ? '查看已发布版本' : '人工评分并发布'}
-          </Button>
-        </div>
-      </Card>
+          {/* Style Analysis Trigger + Radar + History */}
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+            {/* Sample text + Action */}
+            <Card className="flex flex-col justify-between p-5 lg:col-span-5">
+              <div className="space-y-3">
+                <div className="flex items-center gap-2 text-base font-bold text-[#173342]">
+                  <Sparkles className="h-4 w-4 text-[#0a7c6b]" />
+                  <span>执行风格分析</span>
+                </div>
+                <p className="text-xs leading-relaxed text-[#5a7280]">
+                  调用本机 sidecar `pipeline.style` 提取镜头节奏、口播速度与音频活跃度特征；支持离线 FFmpeg 启发式回退。
+                </p>
+                <div className="space-y-1.5 pt-1">
+                  <label
+                    htmlFor="style-sample-text"
+                    className="text-xs font-semibold text-[#46616e]"
+                  >
+                    可选解说样本文本（仅统计句长，不会回传原文）
+                  </label>
+                  <textarea
+                    id="style-sample-text"
+                    value={sampleText}
+                    onChange={(e) => setSampleText(e.target.value)}
+                    maxLength={20000}
+                    rows={4}
+                    placeholder="粘贴 1 段代表性的解说文稿，可统计平均句长与字数..."
+                    className="w-full rounded-xl border border-[#d6e7df] bg-white px-3 py-2 text-xs text-[#173342] outline-none focus:border-[#0a7c6b]"
+                  />
+                </div>
+              </div>
+
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#edf5f1] pt-3.5">
+                <span className="inline-flex items-center gap-1.5 text-[11px] text-[#617981]">
+                  <Lightbulb className="h-3.5 w-3.5 text-[#0a7c6b]" />
+                  默认分析已勾选项目视频（最多 {MAX_STYLE_VIDEOS} 条）
+                </span>
+                <div className="flex items-center gap-2">
+                  <Button
+                    size="lg"
+                    onClick={() => void onStartTraining(sampleText, selectedStylePaths)}
+                    disabled={!canStartTraining}
+                    className="min-w-[144px]"
+                  >
+                    {isTraining ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Play className="h-4 w-4 fill-current" />
+                    )}
+                    {isTraining ? '分析中...' : '开始风格分析'}
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="lg"
+                    onClick={onViewLatestResult}
+                    disabled={!latestProfile}
+                  >
+                    <Check className="h-4 w-4" />
+                    {(latestProfile?.status ?? 'draft') === 'published' ? '查看已发布' : '评分与发布'}
+                  </Button>
+                </div>
+              </div>
+            </Card>
+
+            {/* Radar */}
+            <Card className="flex flex-col p-5 lg:col-span-4">
+              <div className="mb-2 flex items-center justify-between">
+                <div className="flex items-center gap-2 text-base font-bold text-[#173342]">
+                  <Sparkles className="h-4 w-4 text-[#0a7c6b]" />
+                  <span>风格维度雷达</span>
+                </div>
+                {latestProfile && (
+                  <Badge variant="info" className="text-[10px]">
+                    {engineBadgeLabel(latestProfile.engine)}
+                  </Badge>
+                )}
+              </div>
+
+              {radarData ? (
+                <>
+                  <div className="my-2 flex flex-1 items-center justify-center">
+                    <StyleRadarChart data={radarData} />
+                  </div>
+                  <div className="mt-2 grid grid-cols-2 gap-2 border-t border-[#edf5f1] pt-3 text-xs">
+                    {radarData.map((d) => (
+                      <div
+                        key={d.label}
+                        className="flex items-center justify-between rounded-lg bg-[#f6fcf9] px-2.5 py-1.5"
+                      >
+                        <span className="text-[#5a7280]">{d.label}</span>
+                        <span className="font-semibold text-[#173342] tabular-nums">
+                          {d.available ? `${d.current} 分` : '缺失'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <div className="flex flex-1 flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-[#cde2d8] bg-[#f8fcfa] px-4 py-10 text-center">
+                  <Sparkles className="h-7 w-7 text-[#8fb4a7]" />
+                  <div className="text-sm font-semibold text-[#173342]">暂无风格分析档案</div>
+                  <p className="text-xs text-[#617981]">点击「开始风格分析」后展示真实维度得分。</p>
+                </div>
+              )}
+            </Card>
+
+            {/* Confidence & Versions */}
+            <Card className="flex flex-col justify-between p-5 lg:col-span-3">
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="text-base font-bold text-[#173342]">当前档案</div>
+                  {latestProfile && (
+                    <Badge
+                      variant={
+                        (latestProfile.status ?? 'draft') === 'published'
+                          ? 'default'
+                          : (latestProfile.status ?? 'draft') === 'archived'
+                            ? 'neutral'
+                            : 'warning'
+                      }
+                      className="text-[10px]"
+                    >
+                      {STYLE_STATUS_LABELS[latestProfile.status ?? 'draft']}
+                    </Badge>
+                  )}
+                </div>
+                {latestProfile ? (
+                  <div className="flex items-center justify-around rounded-2xl bg-[#f6fcf9] px-3 py-4">
+                    <ConfidenceRing value={confidencePct} size={92} />
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-medium text-[#617981]">版本</div>
+                      <div className="text-2xl font-bold tracking-tight text-[#173342]">
+                        v{latestProfile.version}
+                      </div>
+                      <div className="text-[11px] text-[#5a7280]">
+                        {latestProfile.sourceVideos.length} 条样本
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded-2xl bg-[#f6fcf9] p-4 text-center text-xs text-[#617981]">
+                    暂无已训练版本
+                  </div>
+                )}
+              </div>
+
+              <div className="mt-4 space-y-2 border-t border-[#edf5f1] pt-3">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#173342]">
+                  <History className="h-3.5 w-3.5 text-[#0a7c6b]" />
+                  历史版本（{styleProfiles.length}）
+                </div>
+                {styleProfiles.length === 0 ? (
+                  <div className="text-xs text-[#7a929e]">暂无历史版本</div>
+                ) : (
+                  <div className="max-h-36 space-y-1.5 overflow-y-auto pr-1">
+                    {styleProfiles.map((prof) => (
+                      <button
+                        key={prof.id}
+                        type="button"
+                        onClick={() => onSelectHistoryProfile(prof)}
+                        className={`flex w-full cursor-pointer items-center justify-between rounded-xl border px-3 py-1.5 text-left text-xs transition-colors ${
+                          latestProfile?.id === prof.id
+                            ? 'border-[#0a7c6b] bg-[#edf9f4]'
+                            : 'border-[#e3efe9] bg-[#f9fdfb] hover:border-[#b7dfd2]'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-semibold text-[#173342]">v{prof.version}</span>
+                          <Badge
+                            variant={
+                              (prof.status ?? 'draft') === 'published'
+                                ? 'default'
+                                : (prof.status ?? 'draft') === 'archived'
+                                  ? 'neutral'
+                                  : 'warning'
+                            }
+                            className="px-1.5 py-0 text-[9px]"
+                          >
+                            {prof.status === 'published'
+                              ? '已发布'
+                              : prof.status === 'archived'
+                                ? '归档'
+                                : '草稿'}
+                          </Badge>
+                        </div>
+                        <span className="font-mono text-[11px] font-semibold text-[#085e51] tabular-nums">
+                          {Math.round(prof.confidence * 100)}%
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </Card>
+          </div>
+        </TabsContent>
+
+        {/* Tab 2: Auto Similar YouTube Discovery */}
+        <TabsContent value="discover" className="space-y-4">
+          <SimilarVideoFinderCard
+            seeds={seeds}
+            isSearching={isFindingSimilar}
+            isUploadingSeed={isUploadingSeed}
+            progress={similarProgress}
+            errorMessage={similarError}
+            errorCode={similarErrorCode}
+            hideCreatedVideos={hideCreatedVideos}
+            createdHistoryCount={creationHistory.length}
+            showHistoryPanel={showHistoryPanel}
+            onToggleHideCreated={onToggleHideCreated}
+            onToggleHistoryPanel={() => {
+              const next = !showHistoryPanel
+              setShowHistoryPanel(next)
+              if (next) void onRefreshHistory?.()
+            }}
+            onPickLocalSeeds={handleImportProjectVideos}
+            onDeleteSeed={handleDeleteFromSeed}
+            onRemoveLocalSeed={onRemoveLocalSeed}
+            onSearch={handleRunSimilarSearch}
+            onCancel={onCancelSimilar ?? (() => {})}
+            onRetry={handleRetrySimilar}
+            onGoSettings={onGoSettings}
+            onGoManualSearch={() => setTab('manual')}
+            onGoPool={() => setTab('pool')}
+          />
+          {showHistoryPanel && (
+            <CreationHistoryPanel
+              records={creationHistory}
+              loading={isLoadingHistory}
+              onRemove={onRemoveHistory}
+              onJumpProject={onJumpToProject}
+              onCopy={(_text, label) => onNotify(`已复制${label}`)}
+            />
+          )}
+          <CandidateVideoCard
+            mode="similar"
+            candidates={similarCandidates}
+            similarResult={similarResult}
+            loading={isFindingSimilar}
+            errorMessage={null}
+            onRetry={handleRetrySimilar}
+            onResetSimilar={onResetSimilar}
+            onShowCreatedCandidates={() => {
+              void onToggleHideCreated?.(false)
+              handleRunSimilarSearch({
+                ...lastSearchOptsRef.current,
+                hideCreated: false,
+              })
+            }}
+            onRefresh={() => {
+              onRefreshCandidateDedup?.()
+              onNotify('已刷新推荐候选列表与去重状态')
+            }}
+            onAddToPool={onAddCandidateToPool}
+            onSwitchToPool={() => setTab('pool')}
+          />
+        </TabsContent>
+
+        {/* Tab 3: Asset Pool */}
+        <TabsContent value="pool" className="space-y-4">
+          <CrawlTaskList
+            tasks={crawlTasks}
+            categories={categories}
+            onStartCrawl={onStartPoolCrawl}
+            onRetry={onRetryCrawl}
+            onSendToWorkbench={onSendToWorkbench}
+            onManualUpload={onManualUpload}
+            onImportLocal={onImportLocal}
+            onDiscard={onDiscardTask}
+            onRestore={onRestoreTask}
+            onDelete={onDeleteMaterial ? handleDeleteFromCrawlTask : undefined}
+            onChangeCollection={onChangeCollection}
+          />
+        </TabsContent>
+
+        {/* Tab 4: Manual Keyword Search / URL Parse */}
+        <TabsContent value="manual" className="space-y-4">
+          <SourceInputCards
+            onSearchKeyword={onSearchKeyword}
+            onParseUrl={onParseUrl}
+            searching={isSearchingCandidates}
+            parsing={isParsingUrl}
+            isDemoMode={isDemoMode}
+          />
+          <CandidateVideoCard
+            mode="manual"
+            candidates={candidates}
+            loading={isSearchingCandidates}
+            errorMessage={candidateError}
+            onRetry={onRetrySearch}
+            onRefresh={() => {
+              onRefreshCandidateDedup?.()
+              onNotify('已刷新候选视频列表与去重状态')
+            }}
+            onAddToPool={onAddCandidateToPool}
+            onSwitchToPool={() => setTab('pool')}
+          />
+        </TabsContent>
+      </Tabs>
+
+      <DeleteMaterialDialog
+        target={deleteTarget}
+        counts={deleteCounts}
+        loadingCounts={loadingCounts}
+        deleting={deletingMaterial}
+        error={deleteError}
+        onClose={() => !deletingMaterial && setDeleteTarget(null)}
+        onConfirm={handleConfirmDelete}
+      />
     </div>
   )
 }

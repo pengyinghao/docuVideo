@@ -1949,6 +1949,77 @@ impl TaskExecutor {
         })
     }
 
+    /// Safely deletes a material across ALL statuses.
+    /// - Checks `exports` references before cancelling tasks when `!force`.
+    /// - Best-effort cancels any active (`queued`/`running`/`paused`) tasks for the material.
+    /// - Deletes associated segments/scripts, unlinks episodes/batch_items/exports (when `force`),
+    ///   releases raw/published fingerprints, and leaves `creation_history` intact.
+    /// - Cleans `<data_dir>/cache/thumbs/<sanitized_id>` and optionally removes the local media file
+    ///   ONLY when it resolves strictly inside `<data_dir>/imports/` or `<data_dir>/media/` and is
+    ///   not referenced by any other material row.
+    pub async fn delete_material(
+        &self,
+        material_id: &str,
+        delete_files: bool,
+        force: bool,
+    ) -> AppResult<crate::models::DeleteMaterialResult> {
+        let counts = self.repo.get_material_related_counts(material_id)?;
+        if counts.exports_count > 0 && !force {
+            let mat = self.repo.get_material(material_id)?;
+            return Err(AppError::conflict(format!(
+                "素材「{}」已关联 {} 条导出记录，请确认保留导出记录并解除关联后再删除",
+                mat.title, counts.exports_count
+            ))
+            .with_details(serde_json::json!({
+                "reason": "has_exports",
+                "exportCount": counts.exports_count,
+                "materialId": material_id,
+            })));
+        }
+
+        let active_task_ids = self.repo.list_active_task_ids_for_material(material_id)?;
+        let mut cancelled_tasks_count = 0usize;
+        for tid in active_task_ids {
+            if self.cancel_task(&tid).await.is_ok() {
+                cancelled_tasks_count += 1;
+            }
+        }
+
+        let (mat, mut summary) = self.repo.delete_material_record(material_id, force)?;
+        summary.cancelled_tasks_count = cancelled_tasks_count;
+
+        let sanitized = sanitize_path_component(&mat.id);
+        let (removed_thumbs, thumb_bytes) =
+            crate::maintenance::remove_material_thumb_cache_dir(&self.data_dir, &sanitized);
+        summary.removed_thumb_files = removed_thumbs;
+        summary.freed_bytes = summary.freed_bytes.saturating_add(thumb_bytes);
+
+        if delete_files {
+            if let Some(raw_fp) = mat.file_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if is_demo_media_path(raw_fp) {
+                    summary.skipped_files.push(raw_fp.to_string());
+                } else {
+                    let still_used = self
+                        .repo
+                        .is_file_path_referenced_by_other_material(&mat.id, raw_fp)
+                        .unwrap_or(true);
+                    if still_used {
+                        summary.skipped_files.push(raw_fp.to_string());
+                    } else if let Some(freed) =
+                        remove_managed_media_file(&self.data_dir, raw_fp)
+                    {
+                        summary.deleted_files.push(raw_fp.to_string());
+                        summary.freed_bytes = summary.freed_bytes.saturating_add(freed);
+                    } else {
+                        summary.skipped_files.push(raw_fp.to_string());
+                    }
+                }
+            }
+        }
+
+        Ok(summary)
+    }
+
     /// Searches YouTube for videos similar to one or more project seed videos (materials,
     /// style-training reference videos, or newly selected local videos) via sidecar
     /// `ingest.findSimilar`. Copies external paths into `<data_dir>/imports/references/`.
@@ -1974,7 +2045,7 @@ impl TaskExecutor {
     where
         F: FnMut(SimilarSearchProgressEvent) + Send,
     {
-        const MAX_SEEDS: usize = 5;
+        const MAX_SEEDS: usize = 50;
         let effective_limit = limit.unwrap_or(10);
         if !(1..=20).contains(&effective_limit) {
             return Err(AppError::new(
@@ -2135,17 +2206,21 @@ impl TaskExecutor {
             });
         }
 
-        // 3. Optional auto-discovery from current project's ready/used materials & latest style refs
-        if raw_seeds.is_empty() && include_project_seeds.unwrap_or(false) {
+        // 3. Auto-discovery from ALL real usable local videos in the current project
+        //    (defaults to true when no explicit seeds are supplied).
+        let explicit_requested = !raw_seeds.is_empty();
+        let mut total_available_seeds: usize = 0;
+        let mut auto_capped_note: Option<String> = None;
+        if raw_seeds.is_empty() && include_project_seeds.unwrap_or(true) {
             if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
-                if let Ok(mats) = self.repo.list_materials(Some(pid), None) {
+                let mut seen_auto_paths = std::collections::HashSet::new();
+                if let Ok(mut mats) = self.repo.list_materials(Some(pid), None) {
+                    // Prioritize ready/used materials first, then any other status with a real local file.
+                    mats.sort_by_key(|m| match m.status {
+                        MaterialStatus::Ready | MaterialStatus::Used => 0_u8,
+                        _ => 1_u8,
+                    });
                     for mat in mats {
-                        if raw_seeds.len() >= MAX_SEEDS {
-                            break;
-                        }
-                        if !matches!(mat.status, MaterialStatus::Ready | MaterialStatus::Used) {
-                            continue;
-                        }
                         let fp = mat.file_path.as_deref().map(str::trim).unwrap_or("");
                         if is_demo_material(&mat) || is_demo_media_path(fp) {
                             skipped_demo.push(serde_json::json!({
@@ -2157,12 +2232,24 @@ impl TaskExecutor {
                             continue;
                         }
                         if !is_usable_local_seed_path(fp) {
-                            skipped_missing.push(serde_json::json!({
-                                "materialId": mat.id,
-                                "title": mat.title,
-                                "path": fp,
-                                "reason": if fp.is_empty() { "empty" } else { "missing_or_unreadable" },
-                            }));
+                            if !fp.is_empty() {
+                                skipped_missing.push(serde_json::json!({
+                                    "materialId": mat.id,
+                                    "title": mat.title,
+                                    "path": fp,
+                                    "reason": "missing_or_unreadable",
+                                }));
+                            }
+                            continue;
+                        }
+                        let canon_key = std::fs::canonicalize(fp)
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|_| fp.to_string());
+                        if !seen_auto_paths.insert(canon_key) {
+                            continue;
+                        }
+                        total_available_seeds += 1;
+                        if raw_seeds.len() >= MAX_SEEDS {
                             continue;
                         }
                         raw_seeds.push(ResolvedSeed {
@@ -2184,53 +2271,59 @@ impl TaskExecutor {
                         });
                     }
                 }
-                if raw_seeds.len() < MAX_SEEDS {
-                    if let Ok(profiles) = self.repo.list_style_profiles(pid) {
-                        for profile in profiles {
-                            for src in profile.source_videos {
-                                if raw_seeds.len() >= MAX_SEEDS {
-                                    break;
-                                }
-                                let trimmed = src.trim();
-                                if trimmed.is_empty() {
-                                    continue;
-                                }
-                                if is_demo_media_path(trimmed) {
-                                    skipped_demo.push(serde_json::json!({
-                                        "path": trimmed,
-                                        "reason": "demo",
-                                    }));
-                                    continue;
-                                }
-                                if !is_usable_local_seed_path(trimmed) {
-                                    skipped_missing.push(serde_json::json!({
-                                        "path": trimmed,
-                                        "reason": "missing_or_unreadable",
-                                    }));
-                                    continue;
-                                }
-                                if raw_seeds.iter().any(|s| s.raw_path == trimmed) {
-                                    continue;
-                                }
-                                let title = Path::new(trimmed)
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .map(|s| s.to_string());
-                                raw_seeds.push(ResolvedSeed {
-                                    raw_path: trimmed.to_string(),
-                                    fallback_title: title,
-                                    fallback_duration: None,
-                                    fallback_thumbnail: None,
-                                    source_kind: "style_reference",
-                                });
+                if let Ok(profiles) = self.repo.list_style_profiles(pid) {
+                    for profile in profiles {
+                        for src in profile.source_videos {
+                            let trimmed = src.trim();
+                            if trimmed.is_empty() {
+                                continue;
                             }
+                            if is_demo_media_path(trimmed) {
+                                skipped_demo.push(serde_json::json!({
+                                    "path": trimmed,
+                                    "reason": "demo",
+                                }));
+                                continue;
+                            }
+                            if !is_usable_local_seed_path(trimmed) {
+                                skipped_missing.push(serde_json::json!({
+                                    "path": trimmed,
+                                    "reason": "missing_or_unreadable",
+                                }));
+                                continue;
+                            }
+                            let canon_key = std::fs::canonicalize(trimmed)
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|_| trimmed.to_string());
+                            if !seen_auto_paths.insert(canon_key) {
+                                continue;
+                            }
+                            total_available_seeds += 1;
                             if raw_seeds.len() >= MAX_SEEDS {
-                                break;
+                                continue;
                             }
+                            let title = Path::new(trimmed)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(|s| s.to_string());
+                            raw_seeds.push(ResolvedSeed {
+                                raw_path: trimmed.to_string(),
+                                fallback_title: title,
+                                fallback_duration: None,
+                                fallback_thumbnail: None,
+                                source_kind: "style_reference",
+                            });
                         }
                     }
                 }
+                if total_available_seeds > MAX_SEEDS {
+                    auto_capped_note = Some(format!(
+                        "当前项目共有 {total_available_seeds} 条可用真实视频，已自动选取前 {MAX_SEEDS} 条参与相似分析"
+                    ));
+                }
             }
+        } else {
+            total_available_seeds = raw_seeds.len();
         }
 
         if raw_seeds.is_empty() {
@@ -2247,8 +2340,12 @@ impl TaskExecutor {
             })));
         }
 
-        // Validate and deduplicate canonical source paths before importing
+        // Validate and deduplicate canonical source paths before importing.
+        // Files already stored inside app-managed `<data_dir>/imports/` or `<data_dir>/media/`
+        // are reused in place to avoid duplicating up to 50 videos on every search.
         let refs_dir = self.data_dir.join("imports").join("references");
+        let managed_imports_dir = std::fs::canonicalize(self.data_dir.join("imports")).ok();
+        let managed_media_dir = std::fs::canonicalize(self.data_dir.join("media")).ok();
         let mut seen_canonical = std::collections::HashSet::new();
         let mut imported_seeds: Vec<(String, ResolvedSeed)> = Vec::new();
         for seed in raw_seeds {
@@ -2261,30 +2358,58 @@ impl TaskExecutor {
             }
             // Reject parent traversal / relative paths before checking duplicates
             let src_path = Path::new(trimmed);
+            let mut canonical_opt = None;
             if src_path.is_absolute()
                 && !src_path
                     .components()
                     .any(|c| matches!(c, std::path::Component::ParentDir))
             {
                 if let Ok(canon) = std::fs::canonicalize(src_path) {
-                    if !seen_canonical.insert(canon) {
+                    if !seen_canonical.insert(canon.clone()) {
                         continue;
                     }
+                    canonical_opt = Some(canon);
                 }
             }
             if imported_seeds.len() >= MAX_SEEDS {
-                return Err(AppError::new(
-                    crate::error::ErrorCode::BadRequest,
-                    format!("每次最多支持选择 {MAX_SEEDS} 条种子视频进行相似推荐"),
-                ));
+                if explicit_requested {
+                    return Err(AppError::new(
+                        crate::error::ErrorCode::BadRequest,
+                        format!("每次最多支持传入 {MAX_SEEDS} 条种子视频进行相似推荐"),
+                    ));
+                }
+                break;
             }
-            let imported_path = validate_and_import_media_file(
-                trimmed,
-                &refs_dir,
-                FilePickKind::Video,
-                MAX_VIDEO_IMPORT_BYTES,
-            )?;
-            let imported_str = imported_path.display().to_string();
+            let already_managed = canonical_opt.as_ref().is_some_and(|canon| {
+                let in_imports = managed_imports_dir
+                    .as_ref()
+                    .is_some_and(|dir| canon.starts_with(dir));
+                let in_media = managed_media_dir
+                    .as_ref()
+                    .is_some_and(|dir| canon.starts_with(dir));
+                if !(in_imports || in_media) {
+                    return false;
+                }
+                let ext = canon
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                FilePickKind::Video.extensions().contains(&ext.as_str())
+            });
+            let imported_str = if already_managed {
+                canonical_opt
+                    .map(|c| c.display().to_string())
+                    .unwrap_or_else(|| trimmed.to_string())
+            } else {
+                let imported_path = validate_and_import_media_file(
+                    trimmed,
+                    &refs_dir,
+                    FilePickKind::Video,
+                    MAX_VIDEO_IMPORT_BYTES,
+                )?;
+                imported_path.display().to_string()
+            };
             if !is_usable_local_seed_path(&imported_str) {
                 continue;
             }
@@ -2389,7 +2514,7 @@ impl TaskExecutor {
             ),
         });
 
-        let timeout_secs = 180_u64;
+        let timeout_secs = (120_u64 + (imported_paths.len() as u64) * 3).clamp(180, 300);
         let stream_res = tokio::time::timeout(
             std::time::Duration::from_secs(timeout_secs),
             client.stream_events(&snap.task_id, 0, |evt| {
@@ -2483,13 +2608,18 @@ impl TaskExecutor {
             });
 
         let queries_out = parse_string_array(result.get("queries"));
-        let notes_out = match result.get("notes") {
+        let mut notes_out = match result.get("notes") {
             Some(serde_json::Value::Array(_)) => parse_string_array(result.get("notes")),
             Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
                 vec![s.trim().to_string()]
             }
             _ => Vec::new(),
         };
+        if let Some(cap_note) = auto_capped_note {
+            if !notes_out.contains(&cap_note) {
+                notes_out.insert(0, cap_note);
+            }
+        }
         let method = result
             .get("method")
             .and_then(|v| v.as_str())
@@ -2541,6 +2671,22 @@ impl TaskExecutor {
             }
         }
         let filtered_created_count = sidecar_excluded_count.max(local_excluded_ids.len() as u32).max(sidecar_excluded_count + local_filtered_count);
+        let skipped_seeds = result
+            .get("skippedSeeds")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let used_seed_count = references_out.len();
+        let used_seed_summary = if !skipped_seeds.is_empty() {
+            format!(
+                "已分析 {used_seed_count} 条有效项目视频（跳过 {} 条无效/不可读种子）",
+                skipped_seeds.len()
+            )
+        } else if total_available_seeds > used_seed_count {
+            format!("已自动分析 {used_seed_count}/{total_available_seeds} 条项目真实视频")
+        } else {
+            format!("已自动分析全部 {used_seed_count} 条项目真实视频")
+        };
 
         Ok(SimilarSearchResult {
             task_id: snap.task_id,
@@ -2555,6 +2701,9 @@ impl TaskExecutor {
             hide_created_applied: hide_created,
             timings_ms,
             notes: notes_out,
+            total_available_seeds: Some(total_available_seeds.max(used_seed_count) as u32),
+            used_seed_summary: Some(used_seed_summary),
+            skipped_seeds,
         })
     }
 
@@ -2591,11 +2740,12 @@ impl TaskExecutor {
     where
         F: FnMut(StyleProgressEvent) + Send,
     {
+        const MAX_STYLE_VIDEOS: usize = 50;
         let _ = self.repo.get_project(project_id)?;
-        if video_paths.is_empty() || video_paths.len() > 10 {
+        if video_paths.is_empty() || video_paths.len() > MAX_STYLE_VIDEOS {
             return Err(AppError::new(
                 crate::error::ErrorCode::BadRequest,
-                "请选择 1–10 条本地参考视频进行分析",
+                format!("请选择 1–{MAX_STYLE_VIDEOS} 条本地参考视频进行分析"),
             ));
         }
         if let Some(txt) = sample_text {
@@ -2608,10 +2758,40 @@ impl TaskExecutor {
         }
 
         let refs_dir = self.data_dir.join("imports").join("references");
+        let managed_imports_dir = std::fs::canonicalize(self.data_dir.join("imports")).ok();
+        let managed_media_dir = std::fs::canonicalize(self.data_dir.join("media")).ok();
         let mut imported_paths = Vec::with_capacity(video_paths.len());
         for raw in video_paths {
             if is_demo_media_path(raw) {
                 return Err(AppError::validation(DEMO_MATERIAL_ERROR_MSG));
+            }
+            let raw_path = Path::new(raw.trim());
+            let already_managed = raw_path.is_absolute()
+                && !raw_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                && std::fs::canonicalize(raw_path).ok().is_some_and(|canon| {
+                    let in_imports = managed_imports_dir
+                        .as_ref()
+                        .is_some_and(|dir| canon.starts_with(dir));
+                    let in_media = managed_media_dir
+                        .as_ref()
+                        .is_some_and(|dir| canon.starts_with(dir));
+                    if !(in_imports || in_media) {
+                        return false;
+                    }
+                    let ext = canon
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    FilePickKind::Video.extensions().contains(&ext.as_str())
+                });
+            if already_managed {
+                if let Ok(canon) = std::fs::canonicalize(raw_path) {
+                    imported_paths.push(canon.display().to_string());
+                    continue;
+                }
             }
             let copied = validate_and_import_media_file(
                 raw,
@@ -2974,7 +3154,7 @@ impl TaskExecutor {
             .repo
             .list_exports(Some(project_id))?
             .into_iter()
-            .filter(|e| e.material_id == material_id)
+            .filter(|e| e.material_id.as_deref() == Some(material_id))
             .count() as i64;
         let revision = (existing_count + 1).max(1);
         let pkg_name = format!(
@@ -4851,4 +5031,39 @@ pub fn parse_export_resolution(raw: &str) -> (u32, u32, bool) {
     } else {
         (1920, 1080, false)
     }
+}
+
+/// Safely removes a single media file ONLY when its canonical path resides strictly inside
+/// `<data_dir>/imports/` or `<data_dir>/media/`, rejecting symlinks and path traversal.
+/// Returns `Some(freed_bytes)` when removed, or `None` if skipped/outside managed dirs.
+pub fn remove_managed_media_file(data_dir: &Path, raw_path: &str) -> Option<u64> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || is_demo_media_path(trimmed) {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let link_meta = std::fs::symlink_metadata(path).ok()?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return None;
+    }
+    let canon = std::fs::canonicalize(path).ok()?;
+    let allowed_roots = [data_dir.join("imports"), data_dir.join("media")];
+    let inside_managed = allowed_roots.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .ok()
+            .is_some_and(|canon_root| canon.starts_with(&canon_root))
+    });
+    if !inside_managed {
+        return None;
+    }
+    let bytes = link_meta.len();
+    std::fs::remove_file(&canon).ok()?;
+    Some(bytes)
 }

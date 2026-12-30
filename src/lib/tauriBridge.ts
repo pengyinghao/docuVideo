@@ -15,6 +15,7 @@ import {
   type BudgetSummary,
   type CallbackEndpointInfo,
   type Category,
+  type ClearTaskHistoryResult,
   type ClearTempCacheResult,
   type CliQuotasResponse,
   type CloudApiTestResult,
@@ -24,6 +25,8 @@ import {
   type CreationHistoryRecord,
   type CreationStatsSummary,
   type CreatorProfile,
+  type DeleteMaterialResult,
+  type DeleteTaskResult,
   type DeviceInfo,
   type EditSummary,
   type EdlDocument,
@@ -37,6 +40,7 @@ import {
   type ExternalAgentPatch,
   type MaintenanceReport,
   type Material,
+  type MaterialRelatedCounts,
   type MaterialStatus,
   type MediaPeaksResult,
   type ModelActionResult,
@@ -366,6 +370,20 @@ export const tauriApi = {
   resumeTask: (taskId: string): Promise<TaskRecord> => tauriInvoke('resume_task', { taskId }),
   cancelTask: (taskId: string): Promise<TaskRecord> => tauriInvoke('cancel_task', { taskId }),
   retryTask: (taskId: string): Promise<TaskRecord> => tauriInvoke('retry_task', { taskId }),
+  deleteTask: (taskId: string): Promise<DeleteTaskResult> =>
+    tauriInvoke('delete_task', { taskId }),
+  clearTaskHistory: (params?: {
+    projectId?: string
+    status?: 'completed' | 'failed' | 'cancelled' | 'all_terminal'
+    beforeDays?: number
+  }): Promise<ClearTaskHistoryResult> => tauriInvoke('clear_task_history', params ?? {}),
+  getMaterialRelatedCounts: (materialId: string): Promise<MaterialRelatedCounts> =>
+    tauriInvoke('get_material_related_counts', { materialId }),
+  deleteMaterial: (params: {
+    materialId: string
+    deleteFiles?: boolean
+    force?: boolean
+  }): Promise<DeleteMaterialResult> => tauriInvoke('delete_material', params),
   dispatchNextTask: (): Promise<TaskRecord | null> => tauriInvoke('dispatch_next_task'),
   getQueueState: (): Promise<QueueState> => tauriInvoke('get_queue_state'),
   getBudgetState: (projectId: string): Promise<BudgetState> =>

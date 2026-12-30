@@ -260,7 +260,7 @@ def test_fused_scan_reuses_decode_without_changing_scene_samples(source, tmp_pat
     assert not list((tmp_path / "tmp").glob("task-*"))
 
 
-def test_parallel_style_error_cancels_other_video(monkeypatch):
+def test_parallel_style_fatal_error_cancels_other_video(monkeypatch):
     from docuvideo_sidecar.pipeline import style
     from docuvideo_sidecar.runner import check_cancel
 
@@ -275,7 +275,7 @@ def test_parallel_style_error_cancels_other_video(monkeypatch):
     def cuts(media, path, info, threshold, cancel):
         entered.wait(timeout=3)
         if path == "failed":
-            raise SidecarError("PROCESS_FAILED", "fixture decode failed")
+            raise SidecarError("FFMPEG_NOT_FOUND", "fixture executable unavailable")
         try:
             wait_for(cancel.is_set, seconds=3)
             check_cancel(cancel)
@@ -285,7 +285,7 @@ def test_parallel_style_error_cancels_other_video(monkeypatch):
     monkeypatch.setattr(style, "_video_stats", cuts)
     with pytest.raises(SidecarError) as exc:
         analyze_style(MediaStub(), {"videoPaths": ["failed", "other"], "useModel": False})
-    assert exc.value.code == "PROCESS_FAILED"
+    assert exc.value.code == "FFMPEG_NOT_FOUND"
     assert stopped.is_set()
 
 

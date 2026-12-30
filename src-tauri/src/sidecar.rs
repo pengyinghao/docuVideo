@@ -103,18 +103,76 @@ pub trait LogForwarder: Send + Sync {
     fn forward(&self, event: &SidecarLogEvent);
 }
 
+/// Window-based rate limiter for forwarded sidecar logs to prevent IPC/UI storms
+/// during verbose FFmpeg/VLM output while preserving summary visibility of suppressed bursts.
+pub struct LogRateLimiter {
+    window: Duration,
+    max_per_window: usize,
+    state: Mutex<(std::time::Instant, usize, usize)>,
+}
+
+impl LogRateLimiter {
+    pub fn new(window: Duration, max_per_window: usize) -> Self {
+        Self {
+            window,
+            max_per_window: max_per_window.max(1),
+            state: Mutex::new((std::time::Instant::now(), 0, 0)),
+        }
+    }
+
+    /// Returns `(allow_emit, suppressed_count_to_report)` for an incoming log event.
+    pub fn check(&self) -> (bool, usize) {
+        let Ok(mut guard) = self.state.lock() else {
+            return (true, 0);
+        };
+        let (window_start, emitted, suppressed) = &mut *guard;
+        let now = std::time::Instant::now();
+        if now.duration_since(*window_start) >= self.window {
+            let prev_suppressed = *suppressed;
+            *window_start = now;
+            *emitted = 1;
+            *suppressed = 0;
+            return (true, prev_suppressed);
+        }
+        if *emitted < self.max_per_window {
+            *emitted += 1;
+            (true, 0)
+        } else {
+            *suppressed += 1;
+            (false, 0)
+        }
+    }
+}
+
 pub struct TauriLogForwarder {
     app: tauri::AppHandle,
+    limiter: LogRateLimiter,
 }
 
 impl TauriLogForwarder {
     pub fn new(app: tauri::AppHandle) -> Self {
-        Self { app }
+        Self {
+            app,
+            limiter: LogRateLimiter::new(Duration::from_millis(100), 20),
+        }
     }
 }
 
 impl LogForwarder for TauriLogForwarder {
     fn forward(&self, event: &SidecarLogEvent) {
+        let (allow, suppressed) = self.limiter.check();
+        if !allow {
+            return;
+        }
+        if suppressed > 0 {
+            let summary = SidecarLogEvent {
+                name: event.name.clone(),
+                stream: event.stream.clone(),
+                line: format!("[... {suppressed} burst log lines suppressed ...]"),
+                timestamp: event.timestamp.clone(),
+            };
+            let _ = self.app.emit(EVENT_SIDECAR_LOG, &summary);
+        }
         let _ = self.app.emit(EVENT_SIDECAR_LOG, event);
     }
 }

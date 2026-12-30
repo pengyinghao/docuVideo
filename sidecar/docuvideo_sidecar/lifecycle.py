@@ -12,6 +12,7 @@ from threading import Event, Thread
 
 import fcntl
 
+from .model_worker import close_model_workers
 from .runner import drain_processes, shutdown_requested
 
 
@@ -41,6 +42,7 @@ def service_lifetime(server, *, parent_pid, poll_seconds=5):
         shutdown_requested.set()
         if watcher:
             watcher.join()
+        close_model_workers()
         drain_processes()
         signal.signal(signal.SIGTERM, old_handler)
 

@@ -7,6 +7,7 @@ import shutil
 import sys
 from array import array
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from fractions import Fraction
 from pathlib import Path
 from time import monotonic
@@ -14,8 +15,19 @@ from time import monotonic
 from ..config import Config
 from ..contracts import local_file, number, seconds_to_us
 from ..errors import SidecarError, require
-from ..lifecycle import staging_directory
+from ..lifecycle import staging_directory, task_scratch
+from ..pipeline.cache import ByteCache, file_revision
 from ..runner import ProcessRunner, check_cancel
+
+JPEG_SCALE = ("scale=w='min({edge},iw)':h='min({edge},ih)':"
+              "force_original_aspect_ratio=decrease:force_divisible_by=2")
+# One-shot MJPEG starts at q=5. Constant quality also keeps later frames
+# from being quantized to the image sequence's default bitrate.
+JPEG_QUALITY = "5"
+X264_PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium",
+                "slow", "slower", "veryslow", "placebo")
+DEFAULT_X264_PRESET = "fast"
+DEFAULT_X264_CRF = 20
 
 TARGET_LUFS = -14
 TARGET_TRUE_PEAK = -1.5
@@ -27,6 +39,7 @@ class Media:
     def __init__(self, config=None, runner=None):
         self.config = config or Config()
         self.run = runner or ProcessRunner()
+        self._probe_cache = ByteCache(2 * 1024 * 1024)
 
     def available(self):
         try:
@@ -38,10 +51,17 @@ class Media:
 
     def probe(self, path, cancel_event=None):
         path = local_file(path)
-        info = json.loads(self.run([
-            self.config.ffprobe, "-v", "error", "-protocol_whitelist", "file",
-            "-show_streams", "-show_format", "-of", "json", str(path),
-        ], cancel_event=cancel_event))
+        check_cancel(cancel_event)
+        revision = (self.config.ffprobe, file_revision(path))
+        raw = self._probe_cache.get(revision)
+        if raw is None:
+            raw = self.run([
+                self.config.ffprobe, "-v", "error", "-protocol_whitelist", "file",
+                "-show_streams", "-show_format", "-of", "json", str(path),
+            ], cancel_event=cancel_event)
+            if revision[1] == file_revision(path):
+                self._probe_cache.put(revision, raw, cancel_event)
+        info = json.loads(raw)
         streams = info.get("streams", [])
         video = next((s for s in streams if s["codec_type"] == "video"
                       and not s.get("disposition", {}).get("attached_pic")), {})
@@ -142,28 +162,120 @@ class Media:
             result.append(round(max(map(abs, samples[left:right]), default=0) / 32768, 5))
         return result
 
-    def jpeg_at(self, path, timestamp, cancel_event=None):
+    def jpeg_at(self, path, timestamp, cancel_event=None, *, max_edge=320):
         timestamp = seconds_to_us(timestamp) / 1e6
         frame = self.ffmpeg([
             "-ss", str(timestamp), *self.local_input(path), "-map", "0:V:0", "-frames:v", "1",
-            "-vf", "scale=w='min(320,iw)':h='min(320,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2", "-c:v", "mjpeg", "-f", "image2pipe", "pipe:1",
+            "-vf", JPEG_SCALE.format(edge=max_edge), "-c:v", "mjpeg", "-q:v", JPEG_QUALITY, "-f", "image2pipe", "pipe:1",
         ], cancel_event=cancel_event)
         require(frame.startswith(b"\xff\xd8"), "No visual evidence frame at requested time",
                 "INVALID_MEDIA")
         return frame
+
+    def jpegs_at(self, path, times, cancel_event=None, *, max_edge=320):
+        """Select the first video frame at or after each timestamp in one decode."""
+        require(type(max_edge) is int and 64 <= max_edge <= 960, "Invalid JPEG edge")
+        rounded = {time: seconds_to_us(time) / 1e6 for time in times}
+        ordered = sorted(set(rounded.values()))
+        if not ordered:
+            return {}
+        seek = max(0, ordered[0] - 1)
+        # Binary search the requested timestamps inside the filter expression.
+        # The index changes once per crossed threshold, avoiding one FFmpeg
+        # expression evaluation per timestamp on every decoded video frame.
+        def index_expression(first, end):
+            if first == end:
+                return str(first)
+            middle = (first + end) // 2
+            return (f"if(lt(t,{ordered[middle] - seek:.6f}),"
+                    f"{index_expression(first, middle)},{index_expression(middle + 1, end)})")
+
+        selector = f"st(1,{index_expression(0, len(ordered))});if(gt(ld(1),ld(0)),st(0,ld(1)))"
+        with task_scratch(self.config.work_dir) as work:
+            work = Path(work)
+            self.ffmpeg([
+                "-ss", str(seek), *self.local_input(path), "-map", "0:V:0", "-an", "-filter_threads", "1",
+                "-vf", f"select='{selector}'," + JPEG_SCALE.format(edge=max_edge),
+                "-frames:v", str(len(ordered)), "-fps_mode", "passthrough",
+                "-c:v", "mjpeg", "-q:v", JPEG_QUALITY, "-threads:v", "1", str(work / "%06d.jpg"),
+            ], cancel_event=cancel_event)
+            files = sorted(work.glob("*.jpg"))
+            if len(files) == len(ordered):
+                frames = {time: file.read_bytes() for time, file in zip(ordered, files)}
+            else:
+                # Low-frame-rate sources can cross multiple thresholds in one
+                # frame. Re-seek when the one-to-one mapping cannot be verified.
+                frames = {time: self.jpeg_at(path, time, cancel_event, max_edge=max_edge)
+                          for time in ordered}
+        check_cancel(cancel_event)
+        return {time: frames[timestamp] for time, timestamp in rounded.items()}
+
+    @staticmethod
+    def _visual_filter(interval):
+        return f"fps=1/{interval}:start_time=0:round=up,scale=32:18,format=gray"
+
+    @staticmethod
+    def _sample_frames(raw, interval):
+        size = 32 * 18
+        return [(i // size * interval, raw[i:i + size]) for i in range(0, len(raw) - size + 1, size)]
 
     def visual_samples(self, path, interval, cancel_event=None):
         info = self.probe(path, cancel_event)
         require(info["hasVideo"], "Video stream required", "INVALID_MEDIA")
         interval = max(interval, info["duration"] / 2400)
         raw = self.ffmpeg([
-            *self.local_input(path), "-map", f"0:{info['videoStreamIndex']}", "-vf",
-            f"fps=1/{interval}:start_time=0:round=up,scale=32:18,format=gray",
-            "-f", "rawvideo", "-pix_fmt", "gray", "-an", "pipe:1",
+            *self.local_input(path), "-map", f"0:{info['videoStreamIndex']}",
+            "-vf", self._visual_filter(interval), "-f", "rawvideo", "-pix_fmt", "gray", "-an", "pipe:1",
         ], cancel_event=cancel_event)
-        size = 32 * 18
-        return info["duration"], [(i // size * interval, raw[i:i + size])
-                                  for i in range(0, len(raw) - size + 1, size)]
+        return info["duration"], self._sample_frames(raw, interval)
+
+    @contextmanager
+    def visual_evidence(self, path, interval, cancel_event=None, *, max_edge=320):
+        """Share the scene-scan decode with the JPEG stream for typical clips."""
+        info = self.probe(path, cancel_event)
+        require(info["hasVideo"], "Video stream required", "INVALID_MEDIA")
+        interval = max(interval, info["duration"] / 2400)
+        if math.ceil(info["duration"] / interval) <= 300:
+            with task_scratch(self.config.work_dir) as directory:
+                directory = Path(directory)
+                index = f"floor((t+0.0000005)/{interval})"
+                previous = f"floor((prev_t+0.0000005)/{interval})"
+                graph = (
+                    f"[0:{info['videoStreamIndex']}]split[scan][frames];"
+                    f"[scan]{self._visual_filter(interval)}[gray];"
+                    f"[frames]select='isnan(prev_t)+gt({index},{previous})',"
+                    + JPEG_SCALE.format(edge=max_edge)
+                    + f",setpts='floor((T+0.0000005)/{interval})/TB',settb=1/1[jpegs]"
+                )
+                try:
+                    raw = self.ffmpeg([
+                        *self.local_input(path), "-filter_complex_threads", "1", "-filter_complex", graph,
+                        "-map", "[gray]", "-threads:v", "1", "-f", "rawvideo", "pipe:1",
+                        "-map", "[jpegs]", "-fps_mode", "passthrough", "-enc_time_base", "1/1",
+                        "-c:v", "mjpeg", "-q:v", JPEG_QUALITY, "-threads:v", "1",
+                        "-frame_pts", "1", str(directory / "%06d.jpg"),
+                    ], cancel_event=cancel_event)
+                except SidecarError as exc:
+                    if exc.code not in ("PROCESS_FAILED", "INVALID_MEDIA"):
+                        raise
+                else:
+                    def extract(times):
+                        result, missing = {}, []
+                        for time in times:
+                            check_cancel(cancel_event)
+                            frame = directory / f"{round(time / interval):06d}.jpg"
+                            if frame.is_file():
+                                result[time] = frame.read_bytes()
+                            else:
+                                missing.append(time)
+                        if missing:
+                            result.update(self.jpegs_at(path, missing, cancel_event, max_edge=max_edge))
+                        return result
+
+                    yield info["duration"], self._sample_frames(raw, interval), extract
+                    return
+        duration, samples = self.visual_samples(path, interval, cancel_event)
+        yield duration, samples, lambda times: self.jpegs_at(path, times, cancel_event, max_edge=max_edge)
 
     def validate_video(self, path, cancel_event=None):
         info = self.probe(path, cancel_event)
@@ -179,7 +291,8 @@ class Media:
                           srt_file=None, burn_subtitles=False, fade_sec=0, vertical=False,
                           retime_narration=False, bgm_path=None, bgm_volume=0.15, bgm_fade_sec=0,
                           bgm_authorized=False, loudness_norm=True, bgm_ducking=True,
-                          encoder="libx264", cancel_event=None):
+                          encoder="libx264", preset=DEFAULT_X264_PRESET, crf=DEFAULT_X264_CRF,
+                          cancel_event=None):
         info = self.probe(source, cancel_event)
         require(info["hasVideo"], "Video stream required", "INVALID_MEDIA")
         duration = edl["outputDuration"]
@@ -194,6 +307,9 @@ class Media:
         require(type(vertical) is bool, "vertical must be a boolean")
         require(type(loudness_norm) is bool, "loudnessNorm must be a boolean")
         require(encoder in ("libx264", "h264_videotoolbox"), "Invalid render encoder")
+        require(preset in X264_PRESETS, "Invalid x264 preset")
+        number(crf, 0, 51, "render.crf")
+        x264_options = ["-preset", preset, "-crf", str(crf)]
         require(type(bgm_ducking) is bool or isinstance(bgm_ducking, dict), "Invalid bgmDucking")
         duck_options = bgm_ducking if isinstance(bgm_ducking, dict) else {"enabled": bgm_ducking}
         enabled = duck_options.get("enabled", True)
@@ -390,6 +506,8 @@ class Media:
             args += ["-allow_sw", "0", "-b:v", str(max(400_000, (
                 (1080 * 1920 if vertical else info["width"] * info["height"]) * rate
             ) // 10))]
+        else:
+            args += x264_options
         if audio_labels:
             args += ["-map", "[normalized]" if loudness["applied"] else "[audio]", "-c:a", "aac"]
         if srt_file and not burn_subtitles:
@@ -399,7 +517,7 @@ class Media:
         args += ["-map_metadata", "-1", "-map_chapters", "-1", "-movflags", "+faststart",
                  "-movie_timescale", "1000000",
                  "-t", str(max(duration, float(frame_count * tick))), str(Path(output).resolve())]
-        return {"args": args, "filterGraph": filtergraph, "outputDuration": duration,
+        return {"args": args, "x264Options": x264_options, "filterGraph": filtergraph, "outputDuration": duration,
                 "frameCount": frame_count, "frameRate": str(rate),
                 "loudnessNorm": loudness, "bgmDucking": ducking, "analysisArgs": analysis_args,
                 "stagedSubtitle": str(local_file(srt_file)) if burn_subtitles else None}
@@ -494,13 +612,15 @@ class Media:
                 fallback_args = plan["args"].copy()
                 fallback_args[fallback_args.index("-c:v") + 1] = "libx264"
                 hardware_flags = fallback_args.index("-allow_sw")
-                del fallback_args[hardware_flags:hardware_flags + 4]
+                fallback_args[hardware_flags:hardware_flags + 4] = plan["x264Options"]
                 if progress:
                     progress("render", reported, "Retrying with libx264")
                 info = encode(fallback_args)
             check_cancel(cancel_event)
             publish_file(staged, destination)
-        return {"path": str(destination), **info, "encoder": encoder,
+        x264_settings = ({"preset": plan["x264Options"][1], "crf": float(plan["x264Options"][3])}
+                         if encoder["used"] == "libx264" else {})
+        return {"path": str(destination), **info, "encoder": encoder, **x264_settings,
                 "loudnessNorm": plan["loudnessNorm"], "bgmDucking": plan["bgmDucking"]}
 
 

@@ -1,5 +1,6 @@
 """Bounded local reuse of serialized inference results."""
 from collections import OrderedDict
+from pathlib import Path
 from threading import Lock
 
 from ..runner import check_cancel
@@ -36,3 +37,11 @@ class ByteCache:
 def file_revision(path):
     info = path.stat()
     return str(path.resolve()), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def runtime_revision(interpreter, package):
+    path = Path(interpreter).absolute()
+    # A venv entry point survives in-place runtime upgrades. Fingerprint the
+    # package metadata as well as the executable for supported runtime venvs.
+    metadata = path.parent.parent.glob(f"lib/python*/site-packages/{package}-*.dist-info/METADATA")
+    return file_revision(path), tuple(file_revision(file) for file in sorted(metadata))

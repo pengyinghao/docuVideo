@@ -12,9 +12,10 @@ from typing import Protocol
 from .. import models
 from ..contracts import US, local_file, seconds_to_us
 from ..errors import SidecarError, require
+from ..model_worker import asr_worker
 from ..media.edl import from_request, map_interval, source_to_output
 from ..runner import CommandFailed, ProcessRunner, check_cancel
-from .cache import ByteCache, file_revision
+from .cache import ByteCache, file_revision, runtime_revision
 from .ingest import fingerprint
 from .providers import provider_error
 from .script import speech_char_count
@@ -115,8 +116,8 @@ class FasterWhisperProvider:
         try:
             revisions = whisper_revisions(model)
             audio_revision = file_revision(audio)
-            key = (fingerprint(audio, cancel_event), revisions, file_revision(Path(interpreter)),
-                   self.reset_context)
+            runtime = runtime_revision(interpreter, "faster_whisper")
+            key = (fingerprint(audio, cancel_event), revisions, runtime, self.reset_context)
             data = self.cache.get(key)
             if data is not None and file_revision(audio) == audio_revision:
                 check_cancel(cancel_event)
@@ -124,13 +125,19 @@ class FasterWhisperProvider:
             require(self.ready(), "Download the faster-whisper model and install the local ASR runtime",
                     "MODEL_MISSING")
             command = [self.python, "-B", "-m", "docuvideo_sidecar.asr_worker", str(model.resolve()), str(audio)]
-            if self.reset_context:
-                command.append("--reset-context")
-            data = ProcessRunner()(command, timeout=180, cancel_event=cancel_event,
-                                   missing_code="MODEL_MISSING",
-                                   env=os.environ | {"HF_HUB_OFFLINE": "1", "HF_HOME": str(
-                                       self.models_dir / "asr/.hf")})
-            result = json.loads(data)
+            env = os.environ | {"HF_HUB_OFFLINE": "1", "HF_HOME": str(self.models_dir / "asr/.hf")}
+            if os.environ.get("DOCUVIDEO_ASR_PERSISTENT", "1") != "0":
+                result = asr_worker.request(
+                    [*command[:-1], "--serve"], (revisions, runtime, env["HF_HOME"]),
+                    [str(audio), self.reset_context], timeout=180, cancel_event=cancel_event, env=env,
+                )
+                data = json.dumps(result, ensure_ascii=False).encode()
+            else:
+                if self.reset_context:
+                    command.append("--reset-context")
+                data = ProcessRunner()(command, timeout=180, cancel_event=cancel_event,
+                                       missing_code="MODEL_MISSING", env=env)
+                result = json.loads(data)
             if file_revision(audio) == audio_revision and revisions == whisper_revisions(model):
                 self.cache.put(key, data, cancel_event)
             return result

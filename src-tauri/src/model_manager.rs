@@ -578,9 +578,38 @@ pub fn resolve_bridge_endpoint(settings: &AppSettings) -> (String, u16) {
     (DEFAULT_BRIDGE_URL.to_string(), DEFAULT_BRIDGE_PORT)
 }
 
+/// Resolves the configured `OLLAMA_NUM_PARALLEL` value from environment (default `"2"` for
+/// 24GB Apple Silicon hosts paired with parallel Python VLM requests; clamped to `1..=8`).
+/// Lower-RAM hosts may override with `DOCUVIDEO_OLLAMA_NUM_PARALLEL=1` or `OLLAMA_NUM_PARALLEL=1`.
+fn resolve_ollama_num_parallel() -> String {
+    let raw = std::env::var("DOCUVIDEO_OLLAMA_NUM_PARALLEL")
+        .ok()
+        .or_else(|| std::env::var("OLLAMA_NUM_PARALLEL").ok());
+    raw.and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|n| n.clamp(1, 8).to_string())
+        .unwrap_or_else(|| "2".to_string())
+}
+
+/// Resolves the configured `OLLAMA_MAX_LOADED_MODELS` value from environment (default `"2"`).
+fn resolve_ollama_max_loaded_models() -> String {
+    let raw = std::env::var("DOCUVIDEO_OLLAMA_MAX_LOADED_MODELS")
+        .ok()
+        .or_else(|| std::env::var("OLLAMA_MAX_LOADED_MODELS").ok());
+    raw.and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|n| n.clamp(1, 8).to_string())
+        .unwrap_or_else(|| "2".to_string())
+}
+
 /// Builds environment variables for the managed `ollama serve` subprocess.
 /// Keeps ALL Ollama blobs/manifests and home config strictly under `<modelsRoot>` so nothing
 /// leaks into `~/.ollama`.
+///
+/// Concurrency & residency trade-off (24GB Apple Silicon target):
+/// - `OLLAMA_MAX_LOADED_MODELS=2` keeps Qwen3-VL + Qwen3 LLM resident to avoid ~7.6s cold reloads.
+/// - `OLLAMA_NUM_PARALLEL=2` enables 2 concurrent requests (paired with parallel Python VLM calls).
+/// - Estimated steady RSS: ~6-9GB combined (~250-600MB extra KV cache per parallel slot for 2B-4B
+///   quantized models at typical 2K-4K ctx). Hosts with <=16GB RAM can override either variable via
+///   `DOCUVIDEO_OLLAMA_NUM_PARALLEL=1` / `OLLAMA_NUM_PARALLEL=1` or `OLLAMA_MAX_LOADED_MODELS=1`.
 pub fn build_ollama_env_vars(
     data_dir: &Path,
     models_root: &Path,
@@ -602,11 +631,14 @@ pub fn build_ollama_env_vars(
         ("HOME".to_string(), ollama_home.display().to_string()),
         ("TMPDIR".to_string(), work_dir.display().to_string()),
         ("OLLAMA_NO_CLOUD".to_string(), "1".to_string()),
-        // Keep up to 2 models resident (e.g. Qwen3-VL + Qwen3 LLM) on 24GB Apple Silicon
-        // to avoid ~7.6s cold reload thrashing when alternating segmentation and script tasks.
-        // Memory trade-off: higher steady RSS (~5-8GB combined); lower-RAM hosts may override
-        // via external env or reduce this value.
-        ("OLLAMA_MAX_LOADED_MODELS".to_string(), "2".to_string()),
+        (
+            "OLLAMA_MAX_LOADED_MODELS".to_string(),
+            resolve_ollama_max_loaded_models(),
+        ),
+        (
+            "OLLAMA_NUM_PARALLEL".to_string(),
+            resolve_ollama_num_parallel(),
+        ),
     ]
 }
 
@@ -1407,6 +1439,9 @@ pub fn map_task_event_to_model_progress(
     }
 }
 
+/// Short TTL for caching offline model directory scans to avoid repeated WalkDir storms.
+pub const OFFLINE_MODEL_SCAN_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Manages unified model directory state, sidecar `/models` queries, and active model tasks.
 #[derive(Clone)]
 pub struct ModelManager {
@@ -1418,6 +1453,7 @@ pub struct ModelManager {
     emitter: Arc<dyn ModelProgressEmitter>,
     active_tasks: Arc<Mutex<HashMap<String, String>>>, // modelId -> sidecarTaskId
     cached_models: Arc<Mutex<Vec<ModelItem>>>,
+    offline_scan_cache: Arc<Mutex<Option<(PathBuf, std::time::Instant, ModelsListResponse)>>>,
 }
 
 impl ModelManager {
@@ -1439,6 +1475,13 @@ impl ModelManager {
             emitter,
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
             cached_models: Arc::new(Mutex::new(Vec::new())),
+            offline_scan_cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn invalidate_offline_scan_cache(&self) {
+        if let Ok(mut guard) = self.offline_scan_cache.lock() {
+            *guard = None;
         }
     }
 
@@ -1539,6 +1582,7 @@ impl ModelManager {
             Some(canonical_str.clone())
         };
         let saved = self.repo.update_settings(settings)?;
+        self.invalidate_offline_scan_cache();
 
         // Restart managed sidecar if currently running so it picks up the new env vars.
         if let Ok(st) = self.sidecar.status(crate::sidecar::TRUSTED_SIDECAR_NAME) {
@@ -1569,11 +1613,15 @@ impl ModelManager {
             .unwrap_or_default()
     }
 
-    /// Queries `GET /models` from the running sidecar; degrades gracefully to local directory scan if unavailable.
+    /// Queries `GET /models` from the running sidecar; degrades gracefully to cached,
+    /// `spawn_blocking` local directory scan if unavailable.
     pub async fn list_models(&self, client: &SidecarClient) -> AppResult<ModelsListResponse> {
         let settings = self.repo.get_settings().unwrap_or_default();
         let root = resolve_models_root(&self.data_dir, &settings);
-        ensure_model_dirs(&root)?;
+        let root_for_dirs = root.clone();
+        tokio::task::spawn_blocking(move || ensure_model_dirs(&root_for_dirs))
+            .await
+            .map_err(|e| AppError::internal(format!("模型目录准备任务异常：{e}")))??;
         let active = self.active_tasks_snapshot();
 
         match client.list_models().await {
@@ -1586,7 +1634,10 @@ impl ModelManager {
                     resp.subdirs = MODEL_SUBDIRS.iter().map(|s| s.to_string()).collect();
                 }
                 if resp.disk_free_bytes == 0 {
-                    resp.disk_free_bytes = disk_free_bytes(&root);
+                    let root_for_df = root.clone();
+                    resp.disk_free_bytes = tokio::task::spawn_blocking(move || disk_free_bytes(&root_for_df))
+                        .await
+                        .unwrap_or(0);
                 }
                 for m in &mut resp.models {
                     if let Some(tid) = active.get(&m.id) {
@@ -1602,17 +1653,44 @@ impl ModelManager {
                 Ok(resp)
             }
             Err(err) => {
-                let mut scanned = scan_local_models(
-                    &root,
-                    &active,
-                    Some(format!(
-                        "本地推理服务未就绪（{}），已显示本地目录扫描状态",
-                        err.message
-                    )),
+                if let Ok(guard) = self.offline_scan_cache.lock() {
+                    if let Some((cached_root, stored_at, cached_resp)) = guard.as_ref() {
+                        if *cached_root == root
+                            && stored_at.elapsed() < OFFLINE_MODEL_SCAN_CACHE_TTL
+                        {
+                            let mut resp = cached_resp.clone();
+                            for m in &mut resp.models {
+                                if let Some(tid) = active.get(&m.id) {
+                                    m.task_id = Some(tid.clone());
+                                    if m.status != "installed" {
+                                        m.status = "downloading".to_string();
+                                    }
+                                }
+                            }
+                            let resolved = resolve_active_models(&root, &settings, &resp.models);
+                            annotate_active_models(&mut resp, &resolved);
+                            return Ok(resp);
+                        }
+                    }
+                }
+
+                let root_for_scan = root.clone();
+                let active_for_scan = active.clone();
+                let note = format!(
+                    "本地推理服务未就绪（{}），已显示本地目录扫描状态",
+                    err.message
                 );
+                let mut scanned = tokio::task::spawn_blocking(move || {
+                    scan_local_models(&root_for_scan, &active_for_scan, Some(note))
+                })
+                .await
+                .map_err(|e| AppError::internal(format!("离线模型扫描任务异常：{e}")))?;
                 let resolved = resolve_active_models(&root, &settings, &scanned.models);
                 annotate_active_models(&mut scanned, &resolved);
                 self.set_cached_models(scanned.models.clone());
+                if let Ok(mut guard) = self.offline_scan_cache.lock() {
+                    *guard = Some((root, std::time::Instant::now(), scanned.clone()));
+                }
                 Ok(scanned)
             }
         }

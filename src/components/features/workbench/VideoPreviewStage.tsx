@@ -20,6 +20,8 @@ import {
 } from '@/components/ui'
 import { DEMO_VIDEO_SRC, resolveMediaSrc } from '@/lib/media'
 import { formatPreciseTimecode } from '@/lib/edl'
+import type { TimelineClock } from '@/lib/timelinePlayback'
+import { LiveTimecode } from '@/components/features/workbench/LiveTimecode'
 
 interface VideoPreviewStageProps {
   videoRef: React.RefObject<HTMLVideoElement | null>
@@ -34,7 +36,7 @@ interface VideoPreviewStageProps {
   activeChapterTitle: string
   activeChapterRange: string
   isActiveChapterDeleted: boolean
-  timelineSec: number
+  timelineClock: TimelineClock
   keptTotalSec: number
   isPlaying: boolean
   showSubtitles: boolean
@@ -55,7 +57,7 @@ const ASPECT_LABELS: Record<string, string> = {
   '9:16': '竖屏裁切 9:16',
 }
 
-export function VideoPreviewStage({
+export const VideoPreviewStage = React.memo(function VideoPreviewStage({
   videoRef,
   videoBRef,
   activeVideoSlot = 'A',
@@ -68,7 +70,7 @@ export function VideoPreviewStage({
   activeChapterTitle,
   activeChapterRange,
   isActiveChapterDeleted,
-  timelineSec,
+  timelineClock,
   keptTotalSec,
   isPlaying,
   showSubtitles,
@@ -225,7 +227,7 @@ export function VideoPreviewStage({
               )}
             </button>
             <span className="text-xs font-semibold text-[#173342] tabular-nums">
-              {formatPreciseTimecode(timelineSec)}{' '}
+              <LiveTimecode clock={timelineClock} />{' '}
               <span className="font-normal text-[#7a929e]">
                 / {formatPreciseTimecode(keptTotalSec)}
               </span>
@@ -318,4 +320,4 @@ export function VideoPreviewStage({
       </div>
     </Card>
   )
-}
+})

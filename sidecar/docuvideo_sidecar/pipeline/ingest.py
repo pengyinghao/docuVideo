@@ -18,6 +18,9 @@ from ..errors import SidecarError, require
 from ..media.ffmpeg import publish_file
 from ..lifecycle import staging_directory
 from ..runner import CommandFailed, check_cancel
+from .cache import ByteCache, file_revision
+
+_fingerprints = ByteCache(16 * 1024, max_entries=256)
 
 
 def canonical_url(url):
@@ -44,12 +47,21 @@ def canonical_url(url):
 
 
 def fingerprint(path, cancel_event=None):
+    check_cancel(cancel_event)
+    path = Path(path)
+    revision = file_revision(path)
+    cached = _fingerprints.get(revision)
+    if cached is not None:
+        return cached
     digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
+    with path.open("rb") as stream:
         while data := stream.read(1024 * 1024):
             check_cancel(cancel_event)
             digest.update(data)
-    return digest.hexdigest()
+    value = digest.hexdigest()
+    if file_revision(path) == revision:
+        _fingerprints.put(revision, value, cancel_event)
+    return value
 
 
 def validate_rights(rights, *, platform=False):

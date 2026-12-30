@@ -1,5 +1,7 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::backup::BackupService;
 use crate::callback::{CallbackEndpointInfo, CallbackEndpointPublicInfo, InternalCallbackServer};
@@ -8,8 +10,8 @@ use crate::executor::TaskExecutor;
 use crate::file_picker::FilePicker;
 use crate::model_manager::{
     build_bridge_env_vars_with_models, build_ollama_env_vars, build_sidecar_env_vars_with_models,
-    resolve_bridge_endpoint, resolve_models_root, ModelManager, DEFAULT_OLLAMA_HOST,
-    DEFAULT_OLLAMA_PORT, DEFAULT_OLLAMA_URL,
+    resolve_bridge_endpoint, resolve_models_root, ModelManager, StorageSummary,
+    DEFAULT_OLLAMA_HOST, DEFAULT_OLLAMA_PORT, DEFAULT_OLLAMA_URL,
 };
 use crate::repo::Repository;
 use crate::secrets::SecretService;
@@ -19,6 +21,9 @@ use crate::sidecar::{
 };
 use crate::tasks::TaskService;
 use crate::time_util::now_iso8601;
+
+/// Short TTL for caching filesystem storage summary scans (`tmp/`, `cache/`, `models/`).
+pub const STORAGE_SUMMARY_CACHE_TTL: Duration = Duration::from_secs(4);
 
 /// Shared desktop application state managed by Tauri.
 pub struct AppState {
@@ -36,6 +41,8 @@ pub struct AppState {
     pub callback_server: Mutex<Option<InternalCallbackServer>>,
     pub file_picker: Mutex<Option<Arc<dyn FilePicker>>>,
     pub quota_cache: Mutex<Option<crate::quotas::QuotaCacheEntry>>,
+    pub storage_summary_cache: Mutex<Option<(Instant, StorageSummary)>>,
+    shutting_down: AtomicBool,
 }
 
 impl AppState {
@@ -67,7 +74,19 @@ impl AppState {
             callback_server: Mutex::new(None),
             file_picker: Mutex::new(None),
             quota_cache: Mutex::new(None),
+            storage_summary_cache: Mutex::new(None),
+            shutting_down: AtomicBool::new(false),
         }
+    }
+
+    pub fn invalidate_storage_summary_cache(&self) {
+        if let Ok(mut guard) = self.storage_summary_cache.lock() {
+            *guard = None;
+        }
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
     }
 
     pub fn set_file_picker(&self, picker: Arc<dyn FilePicker>) {
@@ -210,9 +229,19 @@ impl AppState {
         )
     }
 
-    /// Best-effort sidecar auto-start invoked on desktop app startup.
+    /// Best-effort sidecar auto-start invoked on desktop app startup (off main thread).
     /// Never fails or blocks window initialization; logs failure and leaves status `stopped`.
     pub fn auto_start_sidecar_on_startup(&self) -> SidecarStatusInfo {
+        if self.is_shutting_down() {
+            return SidecarStatusInfo {
+                name: TRUSTED_SIDECAR_NAME.to_string(),
+                binary_path: None,
+                state: SidecarState::Stopped,
+                pid: None,
+                started_at: None,
+                last_exit_code: None,
+            };
+        }
         match self.try_start_sidecar() {
             Ok(status) => status,
             Err(err) => {
@@ -244,6 +273,7 @@ impl AppState {
     }
 
     pub fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         self.sidecar.stop_all();
         if let Ok(mut guard) = self.callback_server.lock() {
             if let Some(srv) = guard.take() {

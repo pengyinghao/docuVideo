@@ -1,3 +1,4 @@
+import * as React from 'react'
 import { CheckCheck, CheckCircle2, Plus, RotateCcw, Scissors, Trash2 } from 'lucide-react'
 import { Badge, Button, Card } from '@/components/ui'
 import { getClipDuration, getClipSpeed, SEGMENT_SPEED_PRESETS } from '@/lib/edl'
@@ -20,7 +21,7 @@ interface ChaptersPanelProps {
   onAddChapter: () => void
 }
 
-export function ChaptersPanel({
+export const ChaptersPanel = React.memo(function ChaptersPanel({
   chapters,
   activeChapterId,
   suggestedCount,
@@ -222,4 +223,4 @@ export function ChaptersPanel({
       </div>
     </Card>
   )
-}
+})

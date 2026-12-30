@@ -18,7 +18,7 @@ interface WorkbenchHeaderProps {
   onGoExport: () => void
 }
 
-export function WorkbenchHeader({
+export const WorkbenchHeader = React.memo(function WorkbenchHeader({
   title,
   projectName,
   styleLabel,
@@ -110,4 +110,4 @@ export function WorkbenchHeader({
       </div>
     </Card>
   )
-}
+})

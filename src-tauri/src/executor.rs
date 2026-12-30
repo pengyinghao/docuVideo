@@ -23,6 +23,60 @@ use crate::repo::Repository;
 use crate::sidecar_client::{map_sidecar_error_code, SidecarClient, SidecarTaskEvent};
 use crate::tasks::TaskService;
 
+/// Maximum number of cached waveform peak JSON files retained under `<data_dir>/cache/peaks`.
+pub const PEAKS_CACHE_MAX_FILES: usize = 200;
+/// Maximum total bytes retained under `<data_dir>/cache/peaks` (50 MiB).
+pub const PEAKS_CACHE_MAX_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Prunes `<data_dir>/cache/peaks` using mtime-based LRU so total entries stay within
+/// `max_files` and total size stays within `max_bytes`. Returns count of removed files.
+pub fn prune_peaks_cache_dir(peaks_dir: &Path, max_files: usize, max_bytes: u64) -> usize {
+    let Ok(read_dir) = std::fs::read_dir(peaks_dir) else {
+        return 0;
+    };
+    let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with(".tmp-") || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        total_bytes = total_bytes.saturating_add(len);
+        entries.push((path, len, mtime));
+    }
+
+    if entries.len() <= max_files && total_bytes <= max_bytes {
+        return 0;
+    }
+
+    // Oldest modified first (LRU eviction).
+    entries.sort_by_key(|(_, _, mtime)| *mtime);
+    let mut remaining_files = entries.len();
+    let mut removed = 0usize;
+
+    for (path, len, _) in entries {
+        if remaining_files <= max_files && total_bytes <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            remaining_files = remaining_files.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(len);
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Sidecar task mapping result built from current SQLite state.
 #[derive(Debug, Clone)]
 pub struct SidecarTaskRequest {
@@ -2162,46 +2216,9 @@ impl TaskExecutor {
             return Err(AppError::validation("演示资源无需通过 sidecar 提取波形"));
         }
 
-        let target_path = Path::new(target_raw);
-        let meta = std::fs::metadata(target_path).map_err(|e| {
-            AppError::io(format!(
-                "无法读取媒体文件元信息 '{}': {e}",
-                target_path.display()
-            ))
-        })?;
-        if !meta.is_file() {
-            return Err(AppError::validation(format!(
-                "媒体路径不是普通文件: '{}'",
-                target_path.display()
-            )));
-        }
-
-        let canonical_str = std::fs::canonicalize(target_path)
-            .unwrap_or_else(|_| target_path.to_path_buf())
-            .display()
-            .to_string();
-        let size_bytes = meta.len();
-        let modified_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-
+        let target_raw_owned = target_raw.to_string();
         let peaks_dir = self.data_dir.join("cache").join("peaks");
-        let path_hash = {
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            let mut h = DefaultHasher::new();
-            canonical_str.hash(&mut h);
-            h.finish()
-        };
-        let cache_file = peaks_dir.join(format!(
-            "{}-{:016x}-b{}.json",
-            sanitize_path_component(material_id),
-            path_hash,
-            requested_buckets
-        ));
+        let mat_id_owned = material_id.to_string();
 
         #[derive(serde::Serialize, serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -2214,23 +2231,79 @@ impl TaskExecutor {
             peaks: Vec<f64>,
         }
 
-        if let Ok(raw) = std::fs::read_to_string(&cache_file) {
-            if let Ok(cached) = serde_json::from_str::<CachedPeaksPayload>(&raw) {
-                if cached.path == canonical_str
-                    && cached.size_bytes == size_bytes
-                    && cached.modified_ns == modified_ns
-                    && cached.buckets == requested_buckets
-                {
-                    return Ok(crate::models::MediaPeaksResult {
-                        material_id: material_id.to_string(),
-                        path: canonical_str,
-                        buckets: cached.buckets,
-                        peaks: cached.peaks,
-                        duration_sec: cached.duration_sec,
-                        cached: true,
-                    });
+        let (canonical_str, size_bytes, modified_ns, cache_file, cached_hit) = {
+            let peaks_dir_read = peaks_dir.clone();
+            let target_read = target_raw_owned.clone();
+            let mat_id_read = mat_id_owned.clone();
+            tokio::task::spawn_blocking(move || -> AppResult<_> {
+                let target_path = Path::new(&target_read);
+                let meta = std::fs::metadata(target_path).map_err(|e| {
+                    AppError::io(format!(
+                        "无法读取媒体文件元信息 '{}': {e}",
+                        target_path.display()
+                    ))
+                })?;
+                if !meta.is_file() {
+                    return Err(AppError::validation(format!(
+                        "媒体路径不是普通文件: '{}'",
+                        target_path.display()
+                    )));
                 }
-            }
+                let canonical_str = std::fs::canonicalize(target_path)
+                    .unwrap_or_else(|_| target_path.to_path_buf())
+                    .display()
+                    .to_string();
+                let size_bytes = meta.len();
+                let modified_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let path_hash = {
+                    use std::collections::hash_map::DefaultHasher;
+                    use std::hash::{Hash, Hasher};
+                    let mut h = DefaultHasher::new();
+                    canonical_str.hash(&mut h);
+                    h.finish()
+                };
+                let cache_file = peaks_dir_read.join(format!(
+                    "{}-{:016x}-b{}.json",
+                    sanitize_path_component(&mat_id_read),
+                    path_hash,
+                    requested_buckets
+                ));
+                let mut hit: Option<crate::models::MediaPeaksResult> = None;
+                if let Ok(raw) = std::fs::read_to_string(&cache_file) {
+                    if let Ok(cached) = serde_json::from_str::<CachedPeaksPayload>(&raw) {
+                        if cached.path == canonical_str
+                            && cached.size_bytes == size_bytes
+                            && cached.modified_ns == modified_ns
+                            && cached.buckets == requested_buckets
+                        {
+                            // Best-effort LRU touch so frequently accessed peaks stay warm.
+                            if let Ok(f) = std::fs::File::options().write(true).open(&cache_file) {
+                                let _ = f.set_modified(std::time::SystemTime::now());
+                            }
+                            hit = Some(crate::models::MediaPeaksResult {
+                                material_id: mat_id_read,
+                                path: canonical_str.clone(),
+                                buckets: cached.buckets,
+                                peaks: cached.peaks,
+                                duration_sec: cached.duration_sec,
+                                cached: true,
+                            });
+                        }
+                    }
+                }
+                Ok((canonical_str, size_bytes, modified_ns, cache_file, hit))
+            })
+            .await
+            .map_err(|e| AppError::internal(format!("读取波形缓存任务异常：{e}")))??
+        };
+
+        if let Some(hit) = cached_hit {
+            return Ok(hit);
         }
 
         let client = self.sidecar_client()?;
@@ -2297,26 +2370,37 @@ impl TaskExecutor {
                 }
             });
 
-        if std::fs::create_dir_all(&peaks_dir).is_ok() {
-            let cached = CachedPeaksPayload {
-                path: canonical_str.clone(),
-                size_bytes,
-                modified_ns,
-                buckets: requested_buckets,
-                duration_sec,
-                peaks: peaks.clone(),
-            };
-            if let Ok(json) = serde_json::to_string(&cached) {
-                let tmp_path = peaks_dir.join(format!(
-                    ".tmp-{}-{}.json",
-                    sanitize_path_component(material_id),
-                    &Uuid::new_v4().simple().to_string()[..8]
-                ));
-                if std::fs::write(&tmp_path, json).is_ok() {
-                    let _ = std::fs::rename(&tmp_path, &cache_file);
+        let peaks_dir_write = peaks_dir.clone();
+        let cache_file_write = cache_file.clone();
+        let mat_id_write = mat_id_owned.clone();
+        let cached_write = CachedPeaksPayload {
+            path: canonical_str.clone(),
+            size_bytes,
+            modified_ns,
+            buckets: requested_buckets,
+            duration_sec,
+            peaks: peaks.clone(),
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            if std::fs::create_dir_all(&peaks_dir_write).is_ok() {
+                if let Ok(json) = serde_json::to_string(&cached_write) {
+                    let tmp_path = peaks_dir_write.join(format!(
+                        ".tmp-{}-{}.json",
+                        sanitize_path_component(&mat_id_write),
+                        &Uuid::new_v4().simple().to_string()[..8]
+                    ));
+                    if std::fs::write(&tmp_path, json).is_ok() {
+                        let _ = std::fs::rename(&tmp_path, &cache_file_write);
+                        let _ = prune_peaks_cache_dir(
+                            &peaks_dir_write,
+                            PEAKS_CACHE_MAX_FILES,
+                            PEAKS_CACHE_MAX_BYTES,
+                        );
+                    }
                 }
             }
-        }
+        })
+        .await;
 
         Ok(crate::models::MediaPeaksResult {
             material_id: material_id.to_string(),
@@ -2525,12 +2609,11 @@ fn log_inference_metadata(task_id: &str, result: &serde_json::Value) {
 }
 
 fn apply_sidecar_event(
-    repo: &Repository,
+    _repo: &Repository,
     tasks: &TaskService,
     task: &TaskRecord,
     evt: &SidecarTaskEvent,
 ) {
-    let _ = repo.update_task_sidecar_cursor(&task.id, evt.seq);
     match evt.status.as_str() {
         "completed" => {
             if let Some(ref res) = evt.result {

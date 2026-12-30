@@ -1282,42 +1282,64 @@ pub fn open_models_dir(state: State<'_, AppState>) -> AppResult<String> {
 pub async fn get_storage_summary(
     state: State<'_, AppState>,
 ) -> AppResult<crate::model_manager::StorageSummary> {
+    if let Ok(guard) = state.storage_summary_cache.lock() {
+        if let Some((stored_at, cached)) = guard.as_ref() {
+            if stored_at.elapsed() < crate::state::STORAGE_SUMMARY_CACHE_TTL {
+                return Ok(cached.clone());
+            }
+        }
+    }
     let settings = state.repo.get_settings()?;
-    let sidecar_models = match state.executor.sidecar_client() {
-        Ok(client) => state
-            .model_manager
-            .list_models(&client)
-            .await
-            .ok()
-            .map(|r| r.models),
-        Err(_) => None,
+    let cached_models = state.model_manager.cached_models_snapshot();
+    let sidecar_models = if !cached_models.is_empty() {
+        Some(cached_models)
+    } else {
+        None
     };
-    Ok(crate::model_manager::compute_storage_summary(
-        &state.data_dir,
-        &settings,
-        sidecar_models.as_deref(),
-    ))
+    let data_dir = state.data_dir.clone();
+    let summary = tokio::task::spawn_blocking(move || {
+        crate::model_manager::compute_storage_summary(
+            &data_dir,
+            &settings,
+            sidecar_models.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| crate::error::AppError::internal(format!("存储统计任务异常：{e}")))?;
+
+    if let Ok(mut guard) = state.storage_summary_cache.lock() {
+        *guard = Some((std::time::Instant::now(), summary.clone()));
+    }
+    Ok(summary)
 }
 
 #[tauri::command]
 pub async fn clear_temp_cache(
     state: State<'_, AppState>,
 ) -> AppResult<crate::model_manager::ClearTempCacheResult> {
+    state.invalidate_storage_summary_cache();
     let settings = state.repo.get_settings()?;
-    let sidecar_models = match state.executor.sidecar_client() {
-        Ok(client) => state
-            .model_manager
-            .list_models(&client)
-            .await
-            .ok()
-            .map(|r| r.models),
-        Err(_) => None,
+    let cached_models = state.model_manager.cached_models_snapshot();
+    let sidecar_models = if !cached_models.is_empty() {
+        Some(cached_models)
+    } else {
+        None
     };
-    crate::model_manager::clear_temp_cache_dirs(
-        &state.data_dir,
-        &settings,
-        sidecar_models.as_deref(),
-    )
+    let data_dir = state.data_dir.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        crate::model_manager::clear_temp_cache_dirs(
+            &data_dir,
+            &settings,
+            sidecar_models.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| crate::error::AppError::internal(format!("清理缓存任务异常：{e}")))??;
+
+    if let Ok(mut guard) = state.storage_summary_cache.lock() {
+        *guard = Some((std::time::Instant::now(), result.storage.clone()));
+    }
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------

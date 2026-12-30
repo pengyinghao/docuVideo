@@ -7,7 +7,7 @@ from pathlib import Path
 from ..contracts import number, seconds_to_us, US
 from ..errors import require
 from ..media.edl import from_request
-from ..media.ffmpeg import publish_directory
+from ..media.ffmpeg import DEFAULT_X264_CRF, DEFAULT_X264_PRESET, publish_directory
 from ..lifecycle import staging_directory
 from ..runner import check_cancel
 from .ingest import validate_rights
@@ -118,6 +118,7 @@ def export_package(media, payload, *, progress=None, cancel_event=None):
             bgm_authorized=rights.get("bgmApproved") is True,
             loudness_norm=options.get("loudnessNorm", True),
             bgm_ducking=options.get("bgmDucking", True), encoder=options.get("encoder", "libx264"),
+            preset=options.get("preset", DEFAULT_X264_PRESET), crf=options.get("crf", DEFAULT_X264_CRF),
             progress=progress, cancel_event=cancel_event,
         )
         metadata = {
@@ -128,7 +129,7 @@ def export_package(media, payload, *, progress=None, cancel_event=None):
             "render": options | {key: output[key] for key in (
                 "width", "height", "fps", "frameRate", "frameCount", "videoDuration",
                 "loudnessNorm", "bgmDucking", "encoder",
-            )},
+            )} | {key: output[key] for key in ("preset", "crf") if key in output},
             "rightsSnapshotSha256": snapshot_sha256,
             **{key: snapshot[key] for key in ("projectId", "materialId", "exportId") if key in snapshot},
             "generatedAt": datetime.now(timezone.utc).isoformat(),

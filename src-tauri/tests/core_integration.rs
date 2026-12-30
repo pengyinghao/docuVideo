@@ -2332,6 +2332,10 @@ fn test_managed_runtime_env_vars_and_stack_orchestration() {
         ollama_map.get("OLLAMA_MAX_LOADED_MODELS").map(String::as_str),
         Some("2")
     );
+    assert_eq!(
+        ollama_map.get("OLLAMA_NUM_PARALLEL").map(String::as_str),
+        Some("2")
+    );
 
     let bridge_envs = build_bridge_env_vars(&data_dir, &settings, DEFAULT_OLLAMA_URL, None);
     let bridge_map: std::collections::HashMap<_, _> = bridge_envs.iter().cloned().collect();
@@ -3914,4 +3918,161 @@ async fn get_media_peaks_stub_success_cache_invalidation_and_failure() {
     assert_eq!(call_count.load(Ordering::SeqCst), 3);
 
     stub.abort();
+}
+
+#[test]
+fn task_progress_throttle_coalesces_burst_preserves_stage_and_terminal() {
+    use docuvideo_lib::models::TaskProgressCallback;
+
+    let (_dir, repo) = setup_seeded_repo();
+    let emitter = Arc::new(RecordingEmitter::new());
+    let tasks = TaskService::new(repo.clone(), emitter.clone());
+
+    let task = tasks
+        .enqueue(CreateTaskInput {
+            project_id: "proj-batie".to_string(),
+            material_id: Some("mat-batie-27".to_string()),
+            kind: TaskKind::Export,
+            stage: Some("encode".to_string()),
+            payload: None,
+            priority: None,
+            estimated_cost: None,
+            idempotency_key: None,
+            model_used: None,
+        })
+        .unwrap();
+    let _ = tasks.dispatch_next().unwrap();
+    let baseline_events = emitter.snapshot().len();
+
+    // Burst 50 rapid progress ticks in the same stage: must be throttled heavily.
+    let burst_start = std::time::Instant::now();
+    for i in 0..50 {
+        let _ = tasks
+            .apply_progress_callback(
+                &task.id,
+                TaskProgressCallback {
+                    status: Some(TaskStatus::Running),
+                    stage: Some("encode".to_string()),
+                    progress: i,
+                    model_used: None,
+                    message: Some(format!("frame {i}")),
+                    seq: Some((i + 1) as u64),
+                    payload: None,
+                },
+            )
+            .unwrap();
+    }
+    let burst_ms = burst_start.elapsed().as_secs_f64() * 1000.0;
+    let after_burst_events = emitter.snapshot().len() - baseline_events;
+    assert!(
+        after_burst_events <= 3,
+        "expected 50-event burst to be throttled to <=3 emits, got {after_burst_events} ({burst_ms:.2}ms)"
+    );
+
+    // Stage change MUST flush immediately despite throttle window.
+    let _ = tasks
+        .apply_progress_callback(
+            &task.id,
+            TaskProgressCallback {
+                status: Some(TaskStatus::Running),
+                stage: Some("mux".to_string()),
+                progress: 60,
+                model_used: None,
+                message: Some("muxing audio".to_string()),
+                seq: Some(60),
+                payload: None,
+            },
+        )
+        .unwrap();
+    let after_stage_events = emitter.snapshot().len() - baseline_events;
+    assert_eq!(after_stage_events, after_burst_events + 1);
+
+    // Duplicate seq MUST still be deduplicated idempotently.
+    let _ = tasks
+        .apply_progress_callback(
+            &task.id,
+            TaskProgressCallback {
+                status: Some(TaskStatus::Running),
+                stage: Some("finalize".to_string()),
+                progress: 90,
+                model_used: None,
+                message: Some("dup".to_string()),
+                seq: Some(60),
+                payload: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(emitter.snapshot().len() - baseline_events, after_stage_events);
+
+    // Terminal completion MUST flush immediately and never be dropped.
+    let done = tasks
+        .apply_complete_callback(
+            &task.id,
+            TaskCompleteCallback {
+                stage: Some("done".to_string()),
+                model_used: None,
+                message: Some("ok".to_string()),
+                seq: Some(100),
+                result_payload: None,
+                actual_cost: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(done.status, TaskStatus::Completed);
+    assert_eq!(done.progress, 100);
+    assert_eq!(repo.get_task(&task.id).unwrap().sidecar_cursor_seq, 100);
+    assert_eq!(emitter.snapshot().len() - baseline_events, after_stage_events + 1);
+}
+
+#[test]
+fn log_rate_limiter_suppresses_burst_and_reports_count() {
+    use docuvideo_lib::sidecar::LogRateLimiter;
+
+    let limiter = LogRateLimiter::new(std::time::Duration::from_millis(80), 3);
+    assert_eq!(limiter.check(), (true, 0));
+    assert_eq!(limiter.check(), (true, 0));
+    assert_eq!(limiter.check(), (true, 0));
+    // Burst overflow suppressed
+    assert_eq!(limiter.check(), (false, 0));
+    assert_eq!(limiter.check(), (false, 0));
+    // After window elapses, next event is allowed and carries suppressed count
+    std::thread::sleep(std::time::Duration::from_millis(90));
+    assert_eq!(limiter.check(), (true, 2));
+}
+
+#[test]
+fn prune_peaks_cache_evicts_oldest_by_count_and_bytes() {
+    use docuvideo_lib::executor::prune_peaks_cache_dir;
+
+    let dir = tempfile::tempdir().unwrap();
+    let peaks_dir = dir.path();
+    let base_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+
+    // Write 4 json files with ascending mtimes + 1 tmp file (ignored)
+    let tmp_file = peaks_dir.join(".tmp-keep.json");
+    std::fs::write(&tmp_file, [b'x'; 20]).unwrap();
+
+    for i in 0..4u64 {
+        let p = peaks_dir.join(format!("mat-{i}.json"));
+        let f = std::fs::File::create(&p).unwrap();
+        use std::io::Write;
+        let mut f = f;
+        f.write_all(&[b'a'; 100]).unwrap();
+        f.set_modified(base_time + std::time::Duration::from_secs(i * 10)).unwrap();
+    }
+
+    // Limit to 2 files: mat-0 and mat-1 should be evicted
+    let removed = prune_peaks_cache_dir(peaks_dir, 2, 10_000);
+    assert_eq!(removed, 2);
+    assert!(!peaks_dir.join("mat-0.json").exists());
+    assert!(!peaks_dir.join("mat-1.json").exists());
+    assert!(peaks_dir.join("mat-2.json").exists());
+    assert!(peaks_dir.join("mat-3.json").exists());
+    assert!(tmp_file.exists());
+
+    // Limit to 150 bytes: mat-2 (100B, older) evicted, mat-3 (100B) kept
+    let removed_bytes = prune_peaks_cache_dir(peaks_dir, 10, 150);
+    assert_eq!(removed_bytes, 1);
+    assert!(!peaks_dir.join("mat-2.json").exists());
+    assert!(peaks_dir.join("mat-3.json").exists());
 }

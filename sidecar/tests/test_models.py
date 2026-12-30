@@ -425,6 +425,7 @@ def test_optional_asr_installation_health_and_worker(tmp_path, monkeypatch):
         commands.append(command)
         return b"[]"
 
+    monkeypatch.setenv("DOCUVIDEO_ASR_PERSISTENT", "0")
     monkeypatch.setattr(subtitle, "ProcessRunner", lambda: run)
     provider = FasterWhisperProvider(cfg.whisper_path)
     assert provider.transcribe(audio) == provider.transcribe(audio) == []

@@ -88,3 +88,45 @@ export function getEdlSignature(clips: readonly PlaybackSliceLike[]): string {
     )
     .join('|')
 }
+
+export type TimelineClockListener = (sec: number, force: boolean) => void
+
+export interface TimelineClock {
+  getTime: () => number
+  setTime: (sec: number, opts?: { force?: boolean }) => void
+  subscribe: (listener: TimelineClockListener) => () => void
+  getSubscriberCount: () => number
+}
+
+/**
+ * Lightweight external playback clock decoupling high-frequency rAF playhead updates
+ * from React state/reconciliation so heavy workbench panels never re-render at 60fps.
+ */
+export function createTimelineClock(initialSec = 0): TimelineClock {
+  let current = Number.isFinite(initialSec) && initialSec > 0 ? initialSec : 0
+  let lastNotified = current
+  const listeners = new Set<TimelineClockListener>()
+
+  return {
+    getTime: () => current,
+    setTime: (sec: number, opts?: { force?: boolean }) => {
+      const safe = Number.isFinite(sec) && sec > 0 ? sec : 0
+      const force = Boolean(opts?.force)
+      current = safe
+      if (!force && Math.abs(safe - lastNotified) < 0.0005) {
+        return
+      }
+      lastNotified = safe
+      listeners.forEach((listener) => {
+        listener(safe, force)
+      })
+    },
+    subscribe: (listener: TimelineClockListener) => {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+    getSubscriberCount: () => listeners.size,
+  }
+}

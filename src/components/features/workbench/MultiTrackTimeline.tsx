@@ -20,6 +20,7 @@ import {
   VolumeX,
 } from 'lucide-react'
 import { Badge, Button, Card, Slider } from '@/components/ui'
+import { LiveTimecode } from '@/components/features/workbench/LiveTimecode'
 import { WaveformCanvas } from '@/components/features/workbench/WaveformCanvas'
 import {
   DEFAULT_DEMO_DURATION_SEC,
@@ -28,6 +29,7 @@ import {
   type KeepClipSlice,
 } from '@/lib/edl'
 import { DEMO_AUDIO_SRC, DEMO_PEAKS_SRC, resolveMediaSrc } from '@/lib/media'
+import type { TimelineClock } from '@/lib/timelinePlayback'
 import { loadAudioPeaks, slicePeaksForRange, type AudioPeaksData } from '@/lib/waveform'
 import { formatMmSs } from '@/lib/workbench'
 import type { WorkbenchChapter } from '@/types/app'
@@ -36,7 +38,7 @@ interface MultiTrackTimelineProps {
   chapters: WorkbenchChapter[]
   keepClips: KeepClipSlice[]
   activeChapterId: string
-  timelineSec: number
+  timelineClock: TimelineClock
   sourceTotalSec: number
   keptTotalSec: number
   sourceDurationSec: number
@@ -79,11 +81,11 @@ function pickTickStep(pxPerSec: number): { major: number; minor: number } {
   return { major: 15, minor: 5 }
 }
 
-export function MultiTrackTimeline({
+export const MultiTrackTimeline = React.memo(function MultiTrackTimeline({
   chapters,
   keepClips,
   activeChapterId,
-  timelineSec,
+  timelineClock,
   sourceTotalSec,
   keptTotalSec,
   sourceDurationSec,
@@ -134,6 +136,9 @@ export function MultiTrackTimeline({
   } | null>(null)
 
   const scrollContainerRef = React.useRef<HTMLDivElement | null>(null)
+  const playheadRef = React.useRef<HTMLDivElement | null>(null)
+  const narrationPlayedRefs = React.useRef<Map<string, HTMLDivElement>>(new Map())
+  const originalPlayedRefs = React.useRef<Map<string, HTMLDivElement>>(new Map())
   const scrubbingRef = React.useRef(false)
   const attemptedPeaksRef = React.useRef<Set<string>>(new Set())
   const maxSrcOut = React.useMemo(
@@ -210,18 +215,66 @@ export function MultiTrackTimeline({
     setPxPerSec(next)
   }, [keptTotalSec])
 
-  // Auto-scroll playhead into view while playing
+  // Imperatively sync playhead GPU transform, active-clip played progress overlays, and auto-scroll
+  // directly from TimelineClock so 60fps playback produces ZERO React re-renders.
+  const keepClipsRef = React.useRef(keepClips)
+  keepClipsRef.current = keepClips
+  const trackWidthPxRef = React.useRef(trackWidthPx)
+  trackWidthPxRef.current = trackWidthPx
+  const isPlayingRef = React.useRef(isPlaying)
+  isPlayingRef.current = isPlaying
+  const autoScrollRef = React.useRef(autoScroll)
+  autoScrollRef.current = autoScroll
+
   React.useEffect(() => {
-    if (!isPlaying || !autoScroll) return
-    const el = scrollContainerRef.current
-    if (!el) return
-    const playheadX = LABEL_COL_PX + timelineSec * pxPerSec
-    const left = el.scrollLeft + LABEL_COL_PX
-    const right = el.scrollLeft + el.clientWidth - 36
-    if (playheadX < left || playheadX > right) {
-      el.scrollLeft = Math.max(0, playheadX - el.clientWidth * 0.35)
+    const applyTime = (sec: number) => {
+      const px = pxPerSecRef.current
+      const maxX = Math.max(0, trackWidthPxRef.current - 2)
+      const x = Math.min(maxX, Math.max(0, sec * px))
+      if (playheadRef.current) {
+        playheadRef.current.style.transform = `translate3d(${x}px, 0, 0)`
+      }
+
+      const playing = isPlayingRef.current
+      const clips = keepClipsRef.current
+      for (const clip of clips) {
+        const id = clip.chapter.id
+        const ratio =
+          playing && sec >= clip.timelineStart && sec <= clip.timelineEnd
+            ? Math.max(0, Math.min(1, (sec - clip.timelineStart) / Math.max(0.1, clip.duration)))
+            : 0
+        const transform = ratio > 0 ? `scaleX(${ratio})` : 'scaleX(0)'
+        const opacity = ratio > 0 ? '1' : '0'
+        const nEl = narrationPlayedRefs.current.get(id)
+        if (nEl) {
+          nEl.style.transform = transform
+          nEl.style.opacity = opacity
+        }
+        const oEl = originalPlayedRefs.current.get(id)
+        if (oEl) {
+          oEl.style.transform = transform
+          oEl.style.opacity = opacity
+        }
+      }
+
+      if (playing && autoScrollRef.current) {
+        const el = scrollContainerRef.current
+        if (el) {
+          const playheadX = LABEL_COL_PX + sec * px
+          const left = el.scrollLeft + LABEL_COL_PX
+          const right = el.scrollLeft + el.clientWidth - 36
+          if (playheadX < left || playheadX > right) {
+            el.scrollLeft = Math.max(0, playheadX - el.clientWidth * 0.35)
+          }
+        }
+      }
     }
-  }, [isPlaying, autoScroll, timelineSec, pxPerSec])
+
+    applyTime(timelineClock.getTime())
+    return timelineClock.subscribe((sec) => {
+      applyTime(sec)
+    })
+  }, [timelineClock, pxPerSec, trackWidthPx, keepClips, isPlaying, autoScroll])
 
   // Keyboard shortcuts for Undo / Redo (Cmd+Z / Cmd+Shift+Z)
   React.useEffect(() => {
@@ -454,7 +507,7 @@ export function MultiTrackTimeline({
           )}
 
           <Badge variant="solid" className="px-2.5 py-0.5 text-[11px] tabular-nums">
-            {formatPreciseTimecode(timelineSec)}
+            <LiveTimecode clock={timelineClock} />
           </Badge>
 
           {sourcePeaks && (
@@ -753,10 +806,6 @@ export function MultiTrackTimeline({
                       const peaks = np
                         ? slicePeaksForRange(np, 0, np.durationSec, bars)
                         : slicePeaksForRange(sourcePeaks, clip.srcIn, clip.srcOut, bars)
-                      const playedRatio =
-                        isPlaying && timelineSec >= clip.timelineStart && timelineSec <= clip.timelineEnd
-                          ? (timelineSec - clip.timelineStart) / Math.max(0.1, clip.duration)
-                          : 0
 
                       return (
                         <div
@@ -776,6 +825,14 @@ export function MultiTrackTimeline({
                           }`}
                           title={`解说音频：${ch.title}（点击试听按钮可单独播放）`}
                         >
+                          <div
+                            ref={(node) => {
+                              if (node) narrationPlayedRefs.current.set(ch.id, node)
+                              else narrationPlayedRefs.current.delete(ch.id)
+                            }}
+                            style={{ transform: 'scaleX(0)', transformOrigin: 'left center', opacity: 0 }}
+                            className="pointer-events-none absolute inset-0 bg-[#0a7565]/18 will-change-transform"
+                          />
                           {ch.audioSrc && (
                             <button
                               type="button"
@@ -797,12 +854,10 @@ export function MultiTrackTimeline({
                               )}
                             </button>
                           )}
-                          <div className="h-6 min-w-0 flex-1">
+                          <div className="relative h-6 min-w-0 flex-1">
                             <WaveformCanvas
                               peaks={peaks}
                               color="#26a994"
-                              playedColor="#0a7565"
-                              playedRatio={playedRatio}
                             />
                           </div>
                         </div>
@@ -857,10 +912,6 @@ export function MultiTrackTimeline({
                       const widthPx = Math.max(24, clip.duration * pxPerSec)
                       const bars = Math.max(12, Math.min(80, Math.round(widthPx / 4.5)))
                       const peaks = slicePeaksForRange(sourcePeaks, clip.srcIn, clip.srcOut, bars)
-                      const playedRatio =
-                        isPlaying && timelineSec >= clip.timelineStart && timelineSec <= clip.timelineEnd
-                          ? (timelineSec - clip.timelineStart) / Math.max(0.1, clip.duration)
-                          : 0
                       return (
                         <div
                           key={clip.chapter.id}
@@ -870,11 +921,17 @@ export function MultiTrackTimeline({
                           }}
                           className="pointer-events-none absolute top-1 bottom-1 overflow-hidden rounded-lg border border-[#d6e9e3] bg-[#edf7f4] px-1.5"
                         >
+                          <div
+                            ref={(node) => {
+                              if (node) originalPlayedRefs.current.set(clip.chapter.id, node)
+                              else originalPlayedRefs.current.delete(clip.chapter.id)
+                            }}
+                            style={{ transform: 'scaleX(0)', transformOrigin: 'left center', opacity: 0 }}
+                            className="pointer-events-none absolute inset-0 bg-[#0b6b5c]/16 will-change-transform"
+                          />
                           <WaveformCanvas
                             peaks={peaks}
                             color="#0e9f8a"
-                            playedColor="#0b6b5c"
-                            playedRatio={playedRatio}
                             muted={originalMuted}
                           />
                         </div>
@@ -915,10 +972,14 @@ export function MultiTrackTimeline({
                     })}
                   </div>
 
-                  {/* Draggable Playhead Overlay */}
+                  {/* Draggable Playhead Overlay (GPU-composited translate3d, zero React re-renders) */}
                   <div
-                    style={{ left: `${Math.min(trackWidthPx - 2, Math.max(0, timelineSec * pxPerSec))}px` }}
-                    className="pointer-events-none absolute inset-y-0 z-10 w-0.5 bg-[#0e9f8a]"
+                    ref={playheadRef}
+                    style={{
+                      left: 0,
+                      transform: `translate3d(${Math.min(trackWidthPx - 2, Math.max(0, timelineClock.getTime() * pxPerSec))}px, 0, 0)`,
+                    }}
+                    className="pointer-events-none absolute inset-y-0 z-10 w-0.5 bg-[#0e9f8a] will-change-transform"
                   >
                     <div
                       onPointerDown={(e) => {
@@ -1005,4 +1066,4 @@ export function MultiTrackTimeline({
       </div>
     </Card>
   )
-}
+})

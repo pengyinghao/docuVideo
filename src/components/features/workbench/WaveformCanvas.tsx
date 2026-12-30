@@ -9,7 +9,7 @@ interface WaveformCanvasProps {
   className?: string
 }
 
-export function WaveformCanvas({
+export const WaveformCanvas = React.memo(function WaveformCanvas({
   peaks,
   color,
   playedRatio = 0,
@@ -69,4 +69,4 @@ export function WaveformCanvas({
   }, [peaks, color, playedColor, playedRatio, muted])
 
   return <canvas ref={canvasRef} className={`block h-full w-full ${className}`} />
-}
+})

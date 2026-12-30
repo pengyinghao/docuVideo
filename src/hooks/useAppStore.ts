@@ -682,17 +682,34 @@ export function useAppStore() {
         const unlistenTask = await tauriApi.onTaskProgress((evt) => {
           const prevRaw = rustTasksRef.current.get(evt.taskId)
           if (prevRaw) {
-            const updatedRaw: TaskRecord = {
-              ...prevRaw,
-              status: evt.status,
-              stage: evt.stage || prevRaw.stage,
-              progress: evt.progress,
-              errorMessage: evt.status === 'failed' ? (evt.message ?? prevRaw.errorMessage) : prevRaw.errorMessage,
+            const nextStage = evt.stage || prevRaw.stage
+            const nextErrorMessage =
+              evt.status === 'failed' ? (evt.message ?? prevRaw.errorMessage) : prevRaw.errorMessage
+            const isTerminal =
+              evt.status === 'completed' ||
+              evt.status === 'failed' ||
+              evt.status === 'cancelled'
+            const changed =
+              prevRaw.status !== evt.status ||
+              prevRaw.stage !== nextStage ||
+              prevRaw.progress !== evt.progress ||
+              prevRaw.errorMessage !== nextErrorMessage
+            if (!changed && !isTerminal) {
+              return
             }
-            rustTasksRef.current.set(evt.taskId, updatedRaw)
-            setBatchTasks((prev) =>
-              prev.map((item) => (item.id === evt.taskId ? mapTaskFromRust(updatedRaw) : item))
-            )
+            if (changed) {
+              const updatedRaw: TaskRecord = {
+                ...prevRaw,
+                status: evt.status,
+                stage: nextStage,
+                progress: evt.progress,
+                errorMessage: nextErrorMessage,
+              }
+              rustTasksRef.current.set(evt.taskId, updatedRaw)
+              setBatchTasks((prev) =>
+                prev.map((item) => (item.id === evt.taskId ? mapTaskFromRust(updatedRaw) : item))
+              )
+            }
           } else {
             // Unknown task id (e.g., created by sidecar): refresh list from SQLite
             tauriApi
@@ -751,10 +768,35 @@ export function useAppStore() {
       }
 
       try {
+        let logBuffer: SidecarLogEvent[] = []
+        let logFlushTimer: number | null = null
+        const flushLogs = () => {
+          logFlushTimer = null
+          if (logBuffer.length === 0) return
+          const batch = logBuffer
+          logBuffer = []
+          setSidecarLogs((prev) => {
+            if (batch.length >= 100) return batch.slice(-100)
+            const combined = prev.length + batch.length > 100 ? prev.slice(-(100 - batch.length)) : prev
+            return [...combined, ...batch]
+          })
+        }
         const unlistenLog = await tauriApi.onSidecarLog((evt) => {
-          setSidecarLogs((prev) => [...prev.slice(-99), evt])
+          logBuffer.push(evt)
+          if (logBuffer.length > 100) {
+            logBuffer = logBuffer.slice(-100)
+          }
+          if (logFlushTimer === null) {
+            logFlushTimer = window.setTimeout(flushLogs, 200)
+          }
         })
-        unlisteners.push(unlistenLog)
+        unlisteners.push(() => {
+          if (logFlushTimer !== null) {
+            window.clearTimeout(logFlushTimer)
+            logFlushTimer = null
+          }
+          unlistenLog()
+        })
       } catch {
         // Non-fatal in environments without sidecar emitter
       }

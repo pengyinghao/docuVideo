@@ -8,11 +8,12 @@ import select
 import socket
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from threading import Event, Lock, Thread
+from threading import BoundedSemaphore, Event, Thread
 from urllib.parse import parse_qs, urlsplit
 
 from .errors import SidecarError, require
 from .models import change_model, default_model, manifest, models_root, ollama_directory, ollama_imported, ollama_manifest
+from .pipeline.parallel import concurrency
 from .pipeline.providers import local_request, provider_error
 from .runner import check_cancel
 
@@ -107,7 +108,7 @@ class OllamaBridge:
             "segment": os.environ.get("DOCUVIDEO_VLM_FALLBACK", default_model("vlm")["ollamaModel"]),
             "script": os.environ.get("DOCUVIDEO_LLM_FALLBACK", default_model("llm")["ollamaModel"]),
         }
-        self.lock = Lock()
+        self.slots = BoundedSemaphore(concurrency("DOCUVIDEO_VLM_CONCURRENCY", 1))
 
     def capabilities(self, installed, preferred):
         result = {}
@@ -147,7 +148,7 @@ class OllamaBridge:
             if tag not in installed:
                 continue
             # Bound queueing under concurrent visual and script jobs.
-            if not self.lock.acquire(timeout=0.1):
+            if not self.slots.acquire(timeout=0.1):
                 raise SidecarError("INFERENCE_UNAVAILABLE", "Ollama bridge is busy")
             try:
                 response = local_request(self.base + "/api/chat", {
@@ -167,7 +168,7 @@ class OllamaBridge:
             except (KeyError, TypeError, ValueError, MemoryError) as exc:
                 failure = provider_error(exc)
             finally:
-                self.lock.release()
+                self.slots.release()
         raise failure
 
 

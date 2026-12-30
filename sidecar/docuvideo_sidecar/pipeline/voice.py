@@ -12,10 +12,11 @@ from ..callback import loopback_post
 from ..contracts import number
 from ..errors import SidecarError, require
 from ..media.ffmpeg import publish_file
+from ..model_worker import kokoro_worker, piper_worker
 from ..models import all_files, manifest, model_status, safe_path
 from ..lifecycle import staging_directory
 from ..runner import CommandFailed, ProcessRunner, check_cancel
-from .cache import ByteCache, file_revision
+from .cache import ByteCache, file_revision, runtime_revision
 from .providers import provider_error
 
 DEFAULT_VOICE = "voice-docu-male"
@@ -111,6 +112,23 @@ class PiperProvider:
             binary = shutil.which(str(Path(self.config.asr_python).expanduser().parent / "piper"))
         return binary
 
+    def worker_python(self, executable):
+        if os.environ.get("DOCUVIDEO_PIPER_PERSISTENT", "1") == "0":
+            return None
+        # Only reuse the installed Python launcher. Custom binaries and wrapper
+        # scripts keep their CLI behavior, including custom synthesis defaults.
+        with executable.open("rb") as stream:
+            header = stream.read(512)
+        first_line = header.split(b"\n", 1)[0]
+        if not first_line.startswith(b"#!") or b"from piper_tts.__main__ import main" not in header:
+            return None
+        interpreter = Path(os.fsdecode(first_line[2:]))
+        runtime = shutil.which(self.config.asr_python or sys.executable)
+        if (runtime and interpreter.is_absolute() and os.access(interpreter, os.X_OK)
+                and interpreter.parent.resolve() == Path(runtime).parent.resolve()):
+            return interpreter
+        return None
+
     def resources(self):
         directory = self.model.parent
         bert = directory / "g2pW/bert"
@@ -132,8 +150,11 @@ class PiperProvider:
         check_cancel(cancel_event)
         text = apply_pronunciations(text, params)
         executable = Path(self.executable()).resolve()
+        python = self.worker_python(executable)
+        runtime = runtime_revision(python, "piper_tts") if python else None
+        revisions = tuple(file_revision(path) for path in (executable, *self.resources()))
         key = (sha256(text.encode("utf-8")).digest(), params.get("speed", 1), params.get("pauseMs", 0),
-               tuple(file_revision(path) for path in (executable, *self.resources())))
+               revisions, runtime)
         # The caller controls the output basename, so reserve a dedicated workspace.
         with staging_directory(self.config.work_dir, output.parent) as directory:
             source, wave = Path(directory) / "text.txt", Path(directory) / "voice.wav"
@@ -150,8 +171,16 @@ class PiperProvider:
                                     "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
                                     "PYTHONDONTWRITEBYTECODE": "1"}
                 try:
-                    self.media.run(args, cwd=self.model.parent, env=env, timeout=90,
-                                   cancel_event=cancel_event, missing_code="MODEL_MISSING")
+                    if python is None:
+                        self.media.run(args, cwd=self.model.parent, env=env, timeout=90,
+                                       cancel_event=cancel_event, missing_code="MODEL_MISSING")
+                    else:
+                        piper_worker.request(
+                            [str(python), "-B", "-m", "docuvideo_sidecar.piper_worker", str(self.model)],
+                            (revisions, runtime, env["HF_HOME"]),
+                            [str(source), str(wave), params.get("speed", 1), params.get("pauseMs", 0)],
+                            timeout=90, cancel_event=cancel_event, env=env, cwd=self.model.parent,
+                        )
                 except CommandFailed as exc:
                     raise provider_error(exc.stderr) from exc
                 except SidecarError as exc:
@@ -199,19 +228,26 @@ class KokoroProvider:
                           for asset in all_files(self.model) if not asset.get("outputs"))
         interpreter = shutil.which(self.python)
         require(interpreter, "Kokoro runtime unavailable", "MODEL_MISSING")
-        key = (sha256(request_json.encode("utf-8")).digest(), revisions, file_revision(Path(interpreter)))
+        runtime = runtime_revision(interpreter, "sherpa_onnx")
+        key = (sha256(request_json.encode("utf-8")).digest(), revisions, runtime)
         with staging_directory(self.config.work_dir, output.parent) as directory:
             request, wave = Path(directory) / "request.json", Path(directory) / "voice.wav"
             cached = self.cache.get(key)
             if cached is not None:
                 wave.write_bytes(cached)
             else:
-                require(self.ready(), "Install the local sherpa-onnx runtime", "MODEL_MISSING")
+                command = [self.python, "-B", "-m", "docuvideo_sidecar.kokoro_worker", str(model_path)]
                 request.write_text(request_json, encoding="utf-8")
                 try:
-                    self.media.run([self.python, "-B", "-m", "docuvideo_sidecar.kokoro_worker",
-                                    str(model_path), str(request), str(wave)], timeout=90,
-                                   cancel_event=cancel_event, missing_code="MODEL_MISSING")
+                    if os.environ.get("DOCUVIDEO_KOKORO_PERSISTENT", "1") != "0":
+                        kokoro_worker.request(
+                            [*command, "--serve"], (revisions, runtime),
+                            [str(request), str(wave)], timeout=90, cancel_event=cancel_event,
+                        )
+                    else:
+                        require(self.ready(), "Install the local sherpa-onnx runtime", "MODEL_MISSING")
+                        self.media.run([*command, str(request), str(wave)], timeout=90,
+                                       cancel_event=cancel_event, missing_code="MODEL_MISSING")
                 except CommandFailed as exc:
                     raise provider_error(exc.stderr) from exc
                 except SidecarError as exc:

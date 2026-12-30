@@ -167,21 +167,47 @@ export function WorkbenchPage({
     player.keepClips[0]?.chapter ??
     chapters[0]
 
+  const isPlayingRef = React.useRef(player.isPlaying)
+  isPlayingRef.current = player.isPlaying
+
+  const handleTogglePreview = React.useCallback(() => {
+    const wasPlaying = isPlayingRef.current
+    player.togglePlay()
+    onNotify(
+      wasPlaying ? '已暂停 EDL 预览播放' : '开始按 EDL 顺序播放（自动跳过已删除段）'
+    )
+  }, [onNotify, player.togglePlay])
+
+  const handleToggleSubtitles = React.useCallback(() => {
+    setShowSubtitles((s) => !s)
+  }, [])
+
+  const handleToggleOriginalMuted = React.useCallback(() => {
+    setOriginalMuted((m) => !m)
+  }, [])
+
   const handleSelectChapter = React.useCallback(
     (id: string) => {
       setActiveChapterId(id)
       player.jumpToChapter(id)
     },
-    [player]
+    [player.jumpToChapter]
   )
 
   const handleSplitAtPlayhead = React.useCallback(() => {
-    const res = onSplitAtTimeline(player.timelineSec)
+    const res = onSplitAtTimeline(player.getTimelineSec())
     if (res.ok && res.newChapterId) {
       setActiveChapterId(res.newChapterId)
     }
     onNotify(res.message)
-  }, [onNotify, onSplitAtTimeline, player.timelineSec])
+  }, [onNotify, onSplitAtTimeline, player.getTimelineSec])
+
+  const handleSeek = React.useCallback(
+    (sec: number) => {
+      player.seekToTimeline(sec)
+    },
+    [player.seekToTimeline]
+  )
 
   const handleTrimPreview = React.useCallback(
     (id: string, nextSrcIn: number, nextSrcOut: number) => {
@@ -214,13 +240,7 @@ export function WorkbenchPage({
         compressionRatio={edlTotals.compressionRatio}
         isPlaying={player.isPlaying}
         onTitleChange={setTitle}
-        onTogglePreview={() => {
-          const wasPlaying = player.isPlaying
-          player.togglePlay()
-          onNotify(
-            wasPlaying ? '已暂停 EDL 预览播放' : '开始按 EDL 顺序播放（自动跳过已删除段）'
-          )
-        }}
+        onTogglePreview={handleTogglePreview}
         onGoExport={onGoExport}
       />
 
@@ -255,7 +275,7 @@ export function WorkbenchPage({
           activeChapterTitle={activeChapter?.title ?? '未选中分段'}
           activeChapterRange={activeChapter?.range ?? '--:--'}
           isActiveChapterDeleted={activeChapter?.status === 'delete'}
-          timelineSec={player.timelineSec}
+          timelineClock={player.timelineClock}
           keptTotalSec={edlTotals.keptTotalSec}
           isPlaying={player.isPlaying}
           showSubtitles={showSubtitles}
@@ -264,9 +284,9 @@ export function WorkbenchPage({
           originalVolume={originalVolume}
           aspectRatio={aspectRatio}
           onTogglePlay={player.togglePlay}
-          onToggleSubtitles={() => setShowSubtitles((s) => !s)}
+          onToggleSubtitles={handleToggleSubtitles}
           onNarrationVolumeChange={setNarrationVolume}
-          onToggleOriginalMuted={() => setOriginalMuted((m) => !m)}
+          onToggleOriginalMuted={handleToggleOriginalMuted}
           onOriginalVolumeChange={setOriginalVolume}
           onAspectRatioChange={setAspectRatio}
         />
@@ -302,7 +322,7 @@ export function WorkbenchPage({
         chapters={chapters}
         keepClips={player.keepClips}
         activeChapterId={activeChapter?.id ?? ''}
-        timelineSec={player.timelineSec}
+        timelineClock={player.timelineClock}
         sourceTotalSec={edlTotals.sourceTotalSec}
         keptTotalSec={edlTotals.keptTotalSec}
         sourceDurationSec={player.sourceDurationSec}
@@ -321,7 +341,7 @@ export function WorkbenchPage({
         redoCount={redoCount}
         onUndo={onUndo}
         onRedo={onRedo}
-        onSeek={(sec) => player.seekToTimeline(sec)}
+        onSeek={handleSeek}
         onSelectChapter={handleSelectChapter}
         onToggleChapter={onToggleChapter}
         onSplitAtPlayhead={handleSplitAtPlayhead}
@@ -329,7 +349,7 @@ export function WorkbenchPage({
         onTrimCommit={handleTrimCommit}
         onReorderChapters={onReorderChapters}
         onMoveChapterStep={onMoveChapterStep}
-        onToggleOriginalMuted={() => setOriginalMuted((m) => !m)}
+        onToggleOriginalMuted={handleToggleOriginalMuted}
         onAuditionChapter={player.auditionChapterAudio}
         onReanalyze={onReanalyze}
         isAnalyzing={isAnalyzing}

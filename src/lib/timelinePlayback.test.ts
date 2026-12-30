@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   clampPlaybackRate,
   clampSeekTarget,
+  createTimelineClock,
   findNextPreloadClip,
   getEdlSignature,
   getNarrationFadeLeadSec,
@@ -87,5 +88,35 @@ describe('timelinePlayback helpers', () => {
     assert.notEqual(sig1, sigReordered)
     assert.notEqual(sig1, sigTrimmed)
     assert.notEqual(sig1, sigAudio)
+  })
+
+  it('decouples high-frequency clock updates via subscribe without duplicate noise', () => {
+    const clock = createTimelineClock(0)
+    const seen: Array<{ sec: number; force: boolean }> = []
+    const unsub = clock.subscribe((sec, force) => {
+      seen.push({ sec, force })
+    })
+    assert.equal(clock.getSubscriberCount(), 1)
+    assert.equal(clock.getTime(), 0)
+
+    clock.setTime(0.0001) // below epsilon, ignored unless forced
+    assert.equal(seen.length, 0)
+
+    clock.setTime(1.25)
+    clock.setTime(1.25) // duplicate ignored
+    assert.equal(seen.length, 1)
+    assert.deepEqual(seen[0], { sec: 1.25, force: false })
+
+    clock.setTime(1.25, { force: true }) // boundary/seek always flushes
+    assert.equal(seen.length, 2)
+    assert.deepEqual(seen[1], { sec: 1.25, force: true })
+
+    clock.setTime(-5)
+    assert.equal(clock.getTime(), 0)
+
+    unsub()
+    assert.equal(clock.getSubscriberCount(), 0)
+    clock.setTime(3.0)
+    assert.equal(seen.length, 3)
   })
 })

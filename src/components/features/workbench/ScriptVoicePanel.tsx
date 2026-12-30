@@ -119,7 +119,7 @@ function renderHighlightedText(text: string) {
   return parts
 }
 
-export function ScriptVoicePanel({
+export const ScriptVoicePanel = React.memo(function ScriptVoicePanel({
   chapters,
   activeChapterId,
   activeSceneSummary,
@@ -905,4 +905,4 @@ export function ScriptVoicePanel({
       </Tabs>
     </Card>
   )
-}
+})

@@ -1,5 +1,6 @@
 """Extract aggregate style statistics from local reference videos."""
 
+import os
 import re
 from pathlib import Path
 
@@ -8,6 +9,7 @@ from ..errors import SidecarError, require
 from ..lifecycle import task_scratch
 from ..media.edl import interval_union
 from ..runner import check_cancel
+from .parallel import concurrency, ordered_analysis
 from .script import speech_char_count
 
 SCENE_THRESHOLD = 0.30
@@ -94,33 +96,46 @@ def analyze_style(media, payload, *, provider=None, progress=None, cancel_event=
     scene_threshold = number(payload.get("sceneThreshold", SCENE_THRESHOLD), 0, 1, "sceneThreshold")
     silence_db = number(payload.get("silenceDb", -40), -90, -1, "silenceDb")
     silence_sec = number(payload.get("silenceMinSec", 0.25), 0.01, 10, "silenceMinSec")
-    videos, fallback_codes = [], set()
-    for index, path in enumerate(paths):
-        check_cancel(cancel_event)
-        info = media.probe(path, cancel_event)
+    def analyze(path, cancel, advance):
+        info = media.probe(path, cancel)
         require(info["hasVideo"], "Reference must have a playable video stream", "INVALID_MEDIA")
         duration = info["duration"]
-        cuts = _video_stats(media, path, info, scene_threshold, cancel_event)
-        active = (_active_audio(media, path, duration, silence_db, silence_sec, cancel_event)
+        cuts = _video_stats(media, path, info, scene_threshold, cancel)
+        advance(0.25, "Detected reference scene cuts")
+        active = (_active_audio(media, path, duration, silence_db, silence_sec, cancel)
                   if info["hasAudio"] else 0)
-        chars, speech = None, None
+        advance(0.45, "Measured reference audio activity")
+        chars, speech, fallback = None, None, None
         if use_model and active > 0:
             try:
-                chars, speech = _speech_stats(media, path, duration, provider, cancel_event)
+                chars, speech = _speech_stats(media, path, duration, provider, cancel)
             except SidecarError as exc:
                 if not allow_fallback or exc.code not in FALLBACK_CODES:
                     raise
-                fallback_codes.add(exc.code)
-        videos.append({
+                fallback = exc.code
+        video = {
             "durationSec": duration, "cutCount": cuts, "shotCount": cuts + 1,
             "avgShotDurationSec": duration / (cuts + 1), "hasAudioTrack": info["hasAudio"],
             "activeAudioSec": active, "speechSec": speech, "speechCharCount": chars,
             "speechCharsPerSec": chars / speech if speech else None,
             "speechDetected": bool(speech) if speech is not None else (False if not active else None),
             "speechEngine": "faster-whisper" if speech is not None else "missing",
-        })
-        if progress:
-            progress("style", (index + 1) / len(paths) * 99, "Analyzed reference video")
+        }
+        advance(1, "Analyzed reference video")
+        return video, fallback
+
+    def report(fraction, message):
+        progress("style", fraction * 99, message)
+
+    workers = concurrency("DOCUVIDEO_STYLE_CONCURRENCY", 2)
+    if use_model and os.environ.get("DOCUVIDEO_ASR_PERSISTENT", "1") == "0":
+        workers = 1
+    analyzed = ordered_analysis(
+        paths, workers, analyze, cancel_event=cancel_event,
+        report=report if progress else None,
+    )
+    videos = [video for video, _ in analyzed]
+    fallback_codes = {fallback for _, fallback in analyzed if fallback}
 
     check_cancel(cancel_event)
     total = sum(video["durationSec"] for video in videos)

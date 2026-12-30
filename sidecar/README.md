@@ -35,7 +35,11 @@ FFmpeg 测试需要 `libx264`、AAC 与 libass（烧录字幕）。测试生成�
 | `DOCUVIDEO_PIPER_MODEL`、`DOCUVIDEO_PIPER_BIN` | 默认 `<modelsRoot>/tts/piper-huayan/zh_CN-huayan-medium.onnx`，可显式指定 ONNX 路径。Piper CLI 默认先查 PATH，再查当前 Python 同目录和 `DOCUVIDEO_ASR_PYTHON` 同目录。显式指定路径时按该路径查找 |
 | `DOCUVIDEO_TTS_URL` | 已获审核许可的其他声线槽位可调用的本机 TTS 桥 |
 | `DOCUVIDEO_WHISPER_PATH`、`DOCUVIDEO_ASR_MODEL` | 默认 `<modelsRoot>/asr/faster-whisper-small`，可显式指定权重路径。若提供旧版仓库 ID，权重目录不全时可读取旧 Hugging Face 快照 |
-| `DOCUVIDEO_ASR_PYTHON` | ASR 与 Kokoro 辅助进程的 Python 路径，开发模式默认当前解释器。冻结版设置为独立 venv 的 Python |
+| `DOCUVIDEO_ASR_PYTHON` | ASR 和 TTS 辅助运行时的 Python 路径，开发模式默认当前解释器。冻结版设置为独立 venv 的 Python |
+| `DOCUVIDEO_ASR_PERSISTENT`、`DOCUVIDEO_PIPER_PERSISTENT`、`DOCUVIDEO_KOKORO_PERSISTENT` | 默认 `1`，各自设为 `0` 可使用单次进程 |
+| `DOCUVIDEO_STYLE_CONCURRENCY` | 每个风格任务同时预处理的视频数，默认 `2`，可设为 `1`。同一 ASR 模型逐条推理 |
+| `DOCUVIDEO_VLM_CONCURRENCY` | 本地视觉窗口并发数，默认 `1`，可设为 `2`。在引擎和桥中设置相同的值，并给支持并行的 Ollama 配置 `OLLAMA_NUM_PARALLEL=2` |
+| `DOCUVIDEO_VLM_FRAME_EDGE` | VLM JPEG 最长边，默认 320，可设 64–960。按原纵横比缩放，尺寸对齐偶数 |
 | `DOCUVIDEO_WORK_DIR` | 运行目录，默认启动目录下 `.tmp`。同卷暂存使用 `<work>/tmp/task-*`，跨卷暂存使用产物同卷目录，以便原子发布 |
 | `DOCUVIDEO_TASK_SCRATCH_RETENTION_HOURS` | 启动清理的暂存保留时长，默认 24 小时。清理只扫描 `<work>/tmp/task-*`，跳过活动目录和符号链接 |
 | `DOCUVIDEO_PROCESS_STALL_SECONDS` | 流式命令无输出阈值，默认 120 秒，设为 0 关闭。FFmpeg 导出和风格分析使用进度行，yt-dlp 使用下载进度 |
@@ -93,7 +97,7 @@ FFmpeg 测试需要 `libx264`、AAC 与 libass（烧录字幕）。测试生成�
 | `pipeline.subtitle` | `text,confirmed` 与 `audioPath` 或 `audioDuration`，可选 `outputStart,clipDuration` 或 `edl,sourceStart`，可选 `checkAsr,alignment`。返回 `cues,srt,asrCues,syncReview` |
 | `export` | `sourcePath,edl,outputDir,project,collection,episode,revision,editPlanVersion,source,rights,quality,planConfirmed,budgetApproved,cues`，可选 `exportId,render`，返回包路径、文件清单和元数据 |
 
-`media.peaks` 可作为 WKWebView 波形兜底。提交鉴权的 `POST /tasks` 后，从完成事件的 `result.peaks` 读取结果。`path` 是允许根目录下的绝对本地路径，受理和 worker 执行时均解析路径，越出允许根的路径及符号链接返回 `PATH_FORBIDDEN`。`buckets` 接受 1–100000 的整数。对第一条音轨按单声道 8 kHz PCM 顺序分桶，每桶返回绝对振幅峰值除以 32768，范围 0–1，保留最多五位小数。音轨存在时返回请求的桶数，无样本的桶为 0。返回字段只有 `peaks`，媒体时长可取 `media.probe` 的 `duration`，桶覆盖解码后的音轨。sidecar 每次请求重新探测和解码，无波形缓存。Apple M4、FFmpeg 9.1 下对 5 分钟合成 WAV 请求 200 桶，连续五次耗时 237–265 ms，中位数 243 ms，包含探测、解码和分桶。基准数据见 `.tmp/optimize2/peaks-benchmark.json`。
+`media.peaks` 可作为 WKWebView 波形兜底。提交鉴权的 `POST /tasks` 后，从完成事件的 `result.peaks` 读取结果。`path` 是允许根目录下的绝对本地路径，受理和 worker 执行时均解析路径，越出允许根的路径及符号链接返回 `PATH_FORBIDDEN`。`buckets` 接受 1–100000 的整数。对第一条音轨按单声道 8 kHz PCM 顺序分桶，每桶返回绝对振幅峰值除以 32768，范围 0–1，保留最多五位小数。音轨存在时返回请求的桶数，无样本的桶为 0。返回字段只有 `peaks`，媒体时长可取 `media.probe` 的 `duration`，桶覆盖解码后的音轨。sidecar 每次请求重新解码音轨，波形结果无缓存。媒体探测结果可按文件版本复用。Apple M4、FFmpeg 9.1 下对 5 分钟合成 WAV 请求 200 桶，连续五次耗时 237–265 ms，中位数 243 ms，包含探测、解码和分桶。基准数据见 `.tmp/optimize2/peaks-benchmark.json`。
 
 EDL 段为 `{id,srcIn,srcOut,order,status}`。按 `order` 排列 `keep/pending`，`removed/deleted/delete` 表示确认删减。Rust `EdlDocument` 使用 `originalDurationSec` 和 `clips[].{segmentId,order,srcInSec,srcOutSec}`。支持 `srcIn/srcOut` 简写。全部 clips 均省略 `order` 时按数组顺序，全部提供时按唯一非负整数排序，允许跳号。示例 `clips:[{srcIn:4,srcOut:8,order:1},{srcIn:0,srcOut:4,order:2}]` 的成片先播放 4–8 秒，然后播放 0–4 秒。源区间单独校验无重叠、无越界且 `srcIn < srcOut`。预览的 `timelineIn/timelineOut`（兼容别名 `outputIn/outputOut`）、成片时长和双向映射均由时间线重算。时间为秒，按微秒取整并用半开区间，落在删除段或最终边界时返回 `null`。未覆盖源区间计入删减。 `fullFidelity:true` 恢复整段源时间线。
 
@@ -294,7 +298,7 @@ bridge 默认已传 `keep_alive:90s`。实测 `OLLAMA_MAX_LOADED_MODELS=1` 时�
 | Piper 64 cues | 36.38 → 23.89 | 210.54 → 170.92 | 652.92 → 652.92 | 12 → 1 |
 | 重复口播 28 cues | 39.09 → 16.69 | 238.13 → 129.75 | 608.54 → 159.13 | 6 → 1 |
 
-ASR 单任务仍使用可终止的模型子进程。引擎进程内以音频 SHA-256、模型文件版本和解码选项复用词时码，最多 8 MiB。另有 4 MiB 缓存复用相同音频、文案、词时码和时间映射的对齐结果。Piper 和 Kokoro 分别缓存最多 16 MiB 原始合成音频，声线、文案、发音规则、合成参数和模型文件变更会区分缓存项。发布时各任务仍生成独立音频文件。缓存均随进程退出释放，可用 `.tmp/optimize/reuse.py` 复跑对齐和分段合成。已有导出从调用方接收审批通过的 cues 并重复使用；sidecar 导出本身无需再次转写。
+ASR 由可终止的模型子进程执行。引擎进程内以音频 SHA-256、模型文件版本和解码选项复用词时码，最多 8 MiB。另有 4 MiB 缓存复用相同音频、文案、词时码和时间映射的对齐结果。Piper 和 Kokoro 分别缓存最多 16 MiB 原始合成音频，声线、文案、发音规则、合成参数和模型文件变更会区分缓存项。发布时各任务仍生成独立音频文件。缓存均随进程退出释放，可用 `.tmp/optimize/reuse.py` 复跑对齐和分段合成。已有导出从调用方接收审批通过的 cues 并重复使用；sidecar 导出本身无需再次转写。
 
 本机重复请求实测，短音频和 60 秒音频包含媒体探测、ASR、对齐和 SRT，配音为相同两句的三次重复中位数。
 
@@ -314,6 +318,16 @@ ASR 单任务仍使用可终止的模型子进程。引擎进程内以音频 SHA
 云端请求仅包含指定模型、系统指令和任务所需素材。文案请求携带画面简述、授权备注、草稿及字数预算，视觉请求携带本段时码和采样 JPEG。sidecar 的云端传输在内存中构造请求，日志和临时文件不记录云端请求正文或密钥。模型供应商的处理和保留策略以其实际配置为准。成功响应可带 `cloudUsage`，沿用供应商返回的 `prompt_tokens`、`completion_tokens`、`total_tokens`，视觉结果同时报告逐段及任务合计。缺失字段省略，任务合计只包含每条成功云端推理都上报的字段。HTTP 429 在总体时限内遵守 `Retry-After`，最多重试两次。上游仍可能对请求计费，sidecar 返回 token 用量，金额由实际账单确认。
 
 本轮使用既有运行时和 Python 标准库。执行 `.venv/bin/pytest -q` 可验证 stall/总时限/取消、父进程退出、环境脱敏、Range 中断续传、读写互斥、字幕显示、缓存失效与云端回环桩。原始基准及测试日志保存在 `.tmp/optimize/`。
+
+### 常驻模型与批量媒体处理
+
+每个引擎进程分别按需启动一个 CPU ASR、Piper 和 Kokoro 子进程。字幕与风格分析共享同一 ASR 权重，解码选项按请求传入。Kokoro 的三个 speaker 共享模型，声线 ID 按请求传入。与辅助 Python 同一运行时目录的 Piper Python 入口复用已加载的声线，独立运行时和自定义 CLI 仍走单次合成。模型文件或受支持 venv 的运行时版本更新会使原有 worker 和缓存项失效。空闲五分钟退出，切换模型时释放旧进程。主动取消会先请求在段或句边界停止，原生推理超过一秒未返回时终止进程组。超时终止同一进程组，崩溃的请求最多自动重试一次。
+
+Small ASR 实测驻留约 0.8–0.9 GiB，Huayan 和 Kokoro 各约 0.5 GiB。三者近期都使用时，RSS 合计约 1.9 GiB，另有任务暂存、FFmpeg、引擎和 Ollama 占用。大模型和更长音频的峰值另计。风格分析最多两个 FFmpeg 预处理单元，ASR 仍使用一个模型实例。关闭 ASR 驻留时，有 ASR 的风格任务使用串行处理。
+
+VLM 的场景采样和 JPEG 输出在短片上共享一次 FFmpeg 解码，最多预生成 300 张候选图，只读取入选关键帧。JPEG 使用固定量化值以匹配旧单帧路径。更长的输入按最多 32 个窗口一批抽帧。低帧率、PTS 跳变和批量解码失败时可逐点重试。云端及带云回退路由的窗口保持串行。更大的 JPEG 可提供更多画面细节，也会提高模型处理时间和内存占用。320 像素保留现有输入尺寸，调高需按素材检验。
+
+导出默认使用 libx264 的 `fast` preset 和 CRF 20。调用方可用 `render.preset` 和 `render.crf` 覆盖，CRF 接受 0–51。较低的 CRF 通常提升重编码画质并增大文件。硬件编码按既有策略使用码率，回退到 libx264 时使用同一 preset 和 CRF。导出结果记录 libx264 的生效值。基准与验证日志见 `.tmp/optimize3/`。
 
 ### 冻结版辅助运行时安装
 

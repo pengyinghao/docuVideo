@@ -45,6 +45,7 @@ use crate::tasks::{TaskService, TauriProgressEmitter};
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
+            let setup_started = std::time::Instant::now();
             let raw_data_dir = app
                 .path()
                 .app_data_dir()
@@ -106,10 +107,6 @@ pub fn run() {
             .map_err(|e| std::io::Error::other(e.to_string()))?;
             app_state.set_callback_server(cb_server);
 
-            // Best-effort auto-start of the sole trusted docuvideo-engine sidecar.
-            // Failure only logs/retains `stopped` state and never blocks window launch.
-            let _ = app_state.auto_start_sidecar_on_startup();
-
             app.manage(app_state);
             // Enforce min window size, light theme, and matching mint background on the native window layer
             // so WKWebView never flashes black edges during live resize and cannot shrink below 1280x800.
@@ -128,8 +125,23 @@ pub fn run() {
                     tracing::warn!("failed to set main window theme: {err}");
                 }
             }
+
+            // Boot the managed runtime stack (ollama -> bridge -> docuvideo-engine) off the main
+            // setup thread so initial window creation and first paint are never blocked by port
+            // probes, model directory scans, or subprocess launch sleeps (~500ms-1.5s+).
+            let startup_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                if let Some(state) = startup_handle.try_state::<AppState>() {
+                    let _ = state.auto_start_sidecar_on_startup();
+                }
+            });
+
             // Poll sidecar health asynchronously, then reconcile running tasks, sync voices, and drain queue.
             commands::spawn_post_start_reconcile(executor);
+            tracing::info!(
+                startup_setup_ms = setup_started.elapsed().as_millis() as u64,
+                "Tauri setup completed"
+            );
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

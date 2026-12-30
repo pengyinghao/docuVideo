@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
@@ -18,6 +20,20 @@ pub const EVENT_TASK_PROGRESS: &str = "task://progress";
 pub const DEFAULT_MAX_CONCURRENCY: usize = 1;
 /// Default maximum number of waiting `queued` tasks allowed in the local queue.
 pub const DEFAULT_QUEUE_LIMIT: usize = 50;
+/// Minimum interval between persisted/emitted non-terminal progress updates for the same task.
+pub const PROGRESS_THROTTLE_INTERVAL: Duration = Duration::from_millis(150);
+/// Progress delta threshold that may bypass throttling after a short cooldown.
+pub const PROGRESS_THROTTLE_FORCE_DELTA: i32 = 10;
+/// Minimum cooldown even when progress jumps rapidly by >= `PROGRESS_THROTTLE_FORCE_DELTA`.
+pub const PROGRESS_THROTTLE_MIN_COOLDOWN: Duration = Duration::from_millis(50);
+
+struct ProgressThrottleState {
+    last_persisted_at: Instant,
+    last_progress: i32,
+    last_stage: String,
+    last_status: TaskStatus,
+    last_record: TaskRecord,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -92,6 +108,7 @@ pub struct TaskService {
     emitter: Arc<dyn ProgressEmitter>,
     max_concurrency: usize,
     queue_limit: usize,
+    progress_throttle: Arc<Mutex<HashMap<String, ProgressThrottleState>>>,
 }
 
 impl TaskService {
@@ -102,6 +119,7 @@ impl TaskService {
             emitter,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             queue_limit: DEFAULT_QUEUE_LIMIT,
+            progress_throttle: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -229,6 +247,9 @@ impl TaskService {
 
     /// Applies an incremental progress callback reported by the Python sidecar.
     /// Deduplicates callbacks with persisted `(task_id, seq)` keys (RV-01 / D05).
+    /// Non-terminal progress updates without stage/status changes are throttled to protect
+    /// SQLite write throughput and frontend IPC; stage changes, terminal states, and errors
+    /// always persist and emit immediately.
     pub fn apply_progress_callback(
         &self,
         task_id: &str,
@@ -240,6 +261,38 @@ impl TaskService {
                 .and_then(|p| p.get("seq"))
                 .and_then(|v| v.as_u64())
         });
+        let is_explicit_terminal = matches!(
+            cb.status,
+            Some(TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled)
+        );
+        let can_throttle = !is_explicit_terminal
+            && cb.progress < 100
+            && cb.payload.is_none()
+            && cb.model_used.is_none();
+
+        if can_throttle {
+            if let Ok(guard) = self.progress_throttle.lock() {
+                if let Some(entry) = guard.get(task_id) {
+                    let same_status = cb.status.map(|s| s == entry.last_status).unwrap_or(true);
+                    let same_stage = cb
+                        .stage
+                        .as_deref()
+                        .map(|s| s.is_empty() || s == entry.last_stage)
+                        .unwrap_or(true);
+                    let elapsed = entry.last_persisted_at.elapsed();
+                    let delta = (cb.progress - entry.last_progress).abs();
+                    let should_flush = !same_status
+                        || !same_stage
+                        || elapsed >= PROGRESS_THROTTLE_INTERVAL
+                        || (delta >= PROGRESS_THROTTLE_FORCE_DELTA
+                            && elapsed >= PROGRESS_THROTTLE_MIN_COOLDOWN);
+                    if !should_flush {
+                        return Ok(entry.last_record.clone());
+                    }
+                }
+            }
+        }
+
         if !self
             .repo
             .record_callback_event_if_new(task_id, effective_seq, "progress")?
@@ -254,6 +307,9 @@ impl TaskService {
             existing.status,
             TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
         ) {
+            if let Ok(mut guard) = self.progress_throttle.lock() {
+                guard.remove(task_id);
+            }
             return Ok(existing);
         }
         let updated = if next_status == TaskStatus::Cancelled {
@@ -279,6 +335,25 @@ impl TaskService {
         if let Some(seq_val) = effective_seq {
             let _ = self.repo.update_task_sidecar_cursor(task_id, seq_val);
         }
+        if matches!(
+            updated.status,
+            TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
+        ) {
+            if let Ok(mut guard) = self.progress_throttle.lock() {
+                guard.remove(task_id);
+            }
+        } else if let Ok(mut guard) = self.progress_throttle.lock() {
+            guard.insert(
+                task_id.to_string(),
+                ProgressThrottleState {
+                    last_persisted_at: Instant::now(),
+                    last_progress: updated.progress,
+                    last_stage: updated.stage.clone(),
+                    last_status: updated.status,
+                    last_record: updated.clone(),
+                },
+            );
+        }
         self.emit_event(
             &updated.id,
             &updated.stage,
@@ -296,6 +371,9 @@ impl TaskService {
         task_id: &str,
         cb: TaskCompleteCallback,
     ) -> AppResult<TaskRecord> {
+        if let Ok(mut guard) = self.progress_throttle.lock() {
+            guard.remove(task_id);
+        }
         if !self
             .repo
             .record_callback_event_if_new(task_id, cb.seq, "complete")?
@@ -335,6 +413,9 @@ impl TaskService {
         task_id: &str,
         cb: TaskFailCallback,
     ) -> AppResult<TaskRecord> {
+        if let Ok(mut guard) = self.progress_throttle.lock() {
+            guard.remove(task_id);
+        }
         if !self
             .repo
             .record_callback_event_if_new(task_id, cb.seq, "fail")?

@@ -14,6 +14,7 @@ from docuvideo_sidecar.pipeline.voice import PiperProvider
 
 
 def test_asr_cache_reuses_content_and_respects_model_context_and_cancellation(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOCUVIDEO_ASR_PERSISTENT", "0")
     model = tmp_path / "asr"
     model.mkdir()
     for name in ASR_FILES:

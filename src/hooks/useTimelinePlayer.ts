@@ -12,11 +12,13 @@ import {
   clampPlaybackRate,
   clampSeekTarget,
   clampUnit,
+  createTimelineClock,
   findNextPreloadClip,
   getEdlSignature,
   getNarrationFadeLeadSec,
   getSeamLeadSec,
   isContiguousClip,
+  type TimelineClock,
 } from '@/lib/timelinePlayback'
 import type { WorkbenchChapter } from '@/types/app'
 
@@ -60,7 +62,7 @@ const OTHER_SLOT: Record<MediaSlot, MediaSlot> = { A: 'B', B: 'A' }
 const NARRATION_FADE_OUT_MS = 28
 const NARRATION_FADE_IN_MS = 22
 const SWAP_FALLBACK_TIMEOUT_MS = 2000
-const UI_SYNC_INTERVAL_MS = 24
+const UI_SYNC_INTERVAL_MS = 16
 const PRELOAD_DEFER_MS = 20
 const PRELOAD_SEEK_TOLERANCE_SEC = 0.2
 
@@ -81,7 +83,11 @@ export function useTimelinePlayer({
   const auditionAudioRef = React.useRef<HTMLAudioElement | null>(null)
 
   const [isPlaying, setIsPlaying] = React.useState(false)
-  const [timelineSec, setTimelineSec] = React.useState(0)
+  const timelineClockRef = React.useRef<TimelineClock | null>(null)
+  if (!timelineClockRef.current) {
+    timelineClockRef.current = createTimelineClock(0)
+  }
+  const timelineClock = timelineClockRef.current
   const [sourceDurationSec, setSourceDurationSec] = React.useState(() =>
     initialSourceDurationSec && initialSourceDurationSec > 0
       ? roundSec(initialSourceDurationSec)
@@ -103,8 +109,13 @@ export function useTimelinePlayer({
   activeClipIdRef.current = activeClipId
   const activeVideoSlotRef = React.useRef<MediaSlot>(activeVideoSlot)
   const activeNarrationSlotRef = React.useRef<MediaSlot>('A')
-  const timelineSecRef = React.useRef(timelineSec)
-  timelineSecRef.current = timelineSec
+  const getTimelineSec = React.useCallback(() => timelineClock.getTime(), [timelineClock])
+  const setTimelineClockImmediate = React.useCallback(
+    (sec: number, force = true) => {
+      timelineClock.setTime(sec, { force })
+    },
+    [timelineClock]
+  )
   const narrationVolumeRef = React.useRef(narrationVolume)
   narrationVolumeRef.current = narrationVolume
   const originalVolumeRef = React.useRef(originalVolume)
@@ -660,8 +671,7 @@ export function useTimelinePlayer({
       videoPreloadRef.current = null
       preloadTokenRef.current += 1
 
-      timelineSecRef.current = nextClip.timelineStart
-      setTimelineSec(nextClip.timelineStart)
+      setTimelineClockImmediate(nextClip.timelineStart, true)
       lastUiSyncRef.current = performance.now()
       setActiveClipImmediate(nextClip.chapter.id)
       syncNarrationForClip(nextClip.chapter.audioSrc, 0, true, { crossfade: true })
@@ -673,6 +683,7 @@ export function useTimelinePlayer({
       getVideoEl,
       schedulePreloadsForClip,
       setActiveClipImmediate,
+      setTimelineClockImmediate,
       syncNarrationForClip,
     ]
   )
@@ -728,16 +739,14 @@ export function useTimelinePlayer({
       const hit = mapTimelineToSource(chaptersRef.current, sec)
       pendingSwapRef.current = null
       if (!hit) {
-        setTimelineSec(0)
-        timelineSecRef.current = 0
+        setTimelineClockImmediate(0, true)
         pauseAllVideos()
         pauseAllNarration(false)
         prepareStandbyVideo(null)
         return
       }
       const nextComposed = roundSec(hit.clip.timelineStart + hit.offsetInClip)
-      setTimelineSec(nextComposed)
-      timelineSecRef.current = nextComposed
+      setTimelineClockImmediate(nextComposed, true)
       lastUiSyncRef.current = performance.now()
       setActiveClipImmediate(hit.clip.chapter.id)
 
@@ -767,6 +776,7 @@ export function useTimelinePlayer({
       schedulePreloadsForClip,
       seekSlotTo,
       setActiveClipImmediate,
+      setTimelineClockImmediate,
       syncNarrationForClip,
     ]
   )
@@ -813,7 +823,7 @@ export function useTimelinePlayer({
     }
 
     const total = clips[clips.length - 1].timelineEnd
-    let startSec = timelineSecRef.current
+    let startSec = getTimelineSec()
     if (startSec >= total - 0.08) {
       startSec = 0
     }
@@ -822,8 +832,7 @@ export function useTimelinePlayer({
 
     pendingSwapRef.current = null
     const startComposed = roundSec(hit.clip.timelineStart + hit.offsetInClip)
-    setTimelineSec(startComposed)
-    timelineSecRef.current = startComposed
+    setTimelineClockImmediate(startComposed, true)
     lastUiSyncRef.current = performance.now()
     setActiveClipImmediate(hit.clip.chapter.id)
 
@@ -851,11 +860,13 @@ export function useTimelinePlayer({
   }, [
     applyVideoStack,
     enforceSingleVideoAudio,
+    getTimelineSec,
     getVideoEl,
     pause,
     schedulePreloadsForClip,
     seekSlotTo,
     setActiveClipImmediate,
+    setTimelineClockImmediate,
     stopAudition,
     syncNarrationForClip,
   ])
@@ -877,8 +888,7 @@ export function useTimelinePlayer({
     pendingSwapRef.current = null
     setIsPlaying(false)
     isPlayingRef.current = false
-    setTimelineSec(0)
-    timelineSecRef.current = 0
+    setTimelineClockImmediate(0, true)
     pauseAllVideos()
     pauseAllNarration(false)
     if (!initialSourceDurationSec || initialSourceDurationSec <= 0) {
@@ -889,6 +899,7 @@ export function useTimelinePlayer({
     invalidateVideoPreload,
     pauseAllNarration,
     pauseAllVideos,
+    setTimelineClockImmediate,
     videoSrc,
   ])
 
@@ -932,7 +943,7 @@ export function useTimelinePlayer({
           return
         }
         if (slot === activeVideoSlotRef.current) {
-          const hit = mapTimelineToSource(chaptersRef.current, timelineSecRef.current)
+          const hit = mapTimelineToSource(chaptersRef.current, getTimelineSec())
           if (hit && Math.abs(video.currentTime - hit.srcTime) > 0.1) {
             try {
               video.currentTime = clampSeekTarget(hit.srcTime, video.duration)
@@ -976,7 +987,7 @@ export function useTimelinePlayer({
     return () => {
       cleanups.forEach((fn) => fn())
     }
-  }, [applyVideoStack, enforceSingleVideoAudio, getVideoEl])
+  }, [applyVideoStack, enforceSingleVideoAudio, getTimelineSec, getVideoEl])
 
   // React to EDL edits (delete / reorder / trim / split / voice regenerate)
   React.useEffect(() => {
@@ -991,13 +1002,12 @@ export function useTimelinePlayer({
       isPlayingRef.current = false
       pauseAllVideos()
       pauseAllNarration(false)
-      setTimelineSec(0)
-      timelineSecRef.current = 0
+      setTimelineClockImmediate(0, true)
       return
     }
 
     const maxEnd = keepClips[keepClips.length - 1].timelineEnd
-    if (timelineSecRef.current > maxEnd) {
+    if (getTimelineSec() > maxEnd) {
       seekToTimeline(Math.max(0, maxEnd - 0.05), { keepPlaying: false })
       setIsPlaying(false)
       isPlayingRef.current = false
@@ -1009,7 +1019,7 @@ export function useTimelinePlayer({
       const curIdx = keepClips.findIndex((c) => c.chapter.id === activeClipIdRef.current)
       if (curIdx === -1) {
         // Active clip was deleted or replaced: reposition smoothly to the clip at the current timeline time.
-        const hit = mapTimelineToSource(chaptersRef.current, timelineSecRef.current)
+        const hit = mapTimelineToSource(chaptersRef.current, getTimelineSec())
         if (hit) {
           setActiveClipImmediate(hit.clip.chapter.id)
           if (isPlayingRef.current) {
@@ -1041,7 +1051,7 @@ export function useTimelinePlayer({
       }
     } else if (!prevSig) {
       // Initial mount or recovery from empty EDL: align active clip/frame to timelineSec and warm up standby.
-      const hit = mapTimelineToSource(chaptersRef.current, timelineSecRef.current)
+      const hit = mapTimelineToSource(chaptersRef.current, getTimelineSec())
       if (hit) {
         setActiveClipImmediate(hit.clip.chapter.id)
         const activeVideo = getVideoEl(activeVideoSlotRef.current)
@@ -1052,6 +1062,7 @@ export function useTimelinePlayer({
       }
     }
   }, [
+    getTimelineSec,
     getVideoEl,
     invalidateVideoPreload,
     keepClips,
@@ -1061,6 +1072,7 @@ export function useTimelinePlayer({
     seekSlotTo,
     seekToTimeline,
     setActiveClipImmediate,
+    setTimelineClockImmediate,
     syncNarrationForClip,
   ])
 
@@ -1118,8 +1130,7 @@ export function useTimelinePlayer({
             pendingSwap.fallbackTried = true
             pendingSwapRef.current = null
             setActiveClipImmediate(nextClip.chapter.id)
-            timelineSecRef.current = nextClip.timelineStart
-            setTimelineSec(nextClip.timelineStart)
+            setTimelineClockImmediate(nextClip.timelineStart, true)
             lastUiSyncRef.current = now
             seekSlotTo(activeSlot, nextClip.srcIn, true)
             syncNarrationForClip(nextClip.chapter.audioSrc, 0, true, { crossfade: true })
@@ -1194,8 +1205,7 @@ export function useTimelinePlayer({
               const composed = roundSec(nextClip.timelineStart + offset)
               setActiveClipImmediate(nextClip.chapter.id)
               video.playbackRate = clampPlaybackRate(rate * nextClip.speed)
-              timelineSecRef.current = composed
-              setTimelineSec(composed)
+              setTimelineClockImmediate(composed, true)
               lastUiSyncRef.current = now
               syncNarrationForClip(nextClip.chapter.audioSrc, offset, true, { crossfade: true })
               schedulePreloadsForClip(clips, clipIdx + 1, false)
@@ -1238,8 +1248,7 @@ export function useTimelinePlayer({
             } else {
               // Single-video fallback: hold frame during seek and jump straight to nextClip.srcIn.
               setActiveClipImmediate(nextClip.chapter.id)
-              timelineSecRef.current = nextClip.timelineStart
-              setTimelineSec(nextClip.timelineStart)
+              setTimelineClockImmediate(nextClip.timelineStart, true)
               lastUiSyncRef.current = now
               seekSlotTo(activeSlot, nextClip.srcIn, true)
               syncNarrationForClip(nextClip.chapter.audioSrc, 0, true, { crossfade: true })
@@ -1255,17 +1264,15 @@ export function useTimelinePlayer({
             pauseAllNarration(true)
             setIsPlaying(false)
             isPlayingRef.current = false
-            timelineSecRef.current = clip.timelineEnd
-            setTimelineSec(clip.timelineEnd)
+            setTimelineClockImmediate(clip.timelineEnd, true)
             return
           }
         } else {
           const offset = Math.max(0, Math.min(clip.duration, (curSrc - clip.srcIn) / clip.speed))
           const composed = roundSec(clip.timelineStart + offset)
-          timelineSecRef.current = composed
           if (now - lastUiSyncRef.current >= UI_SYNC_INTERVAL_MS) {
             lastUiSyncRef.current = now
-            setTimelineSec(composed)
+            timelineClock.setTime(composed)
           }
         }
       }
@@ -1288,7 +1295,9 @@ export function useTimelinePlayer({
     schedulePreloadsForClip,
     seekSlotTo,
     setActiveClipImmediate,
+    setTimelineClockImmediate,
     syncNarrationForClip,
+    timelineClock,
   ])
 
   // Cleanup all media handles, timers, and fade loops on unmount
@@ -1318,7 +1327,8 @@ export function useTimelinePlayer({
     narrationRef: narrationARef,
     narrationBRef,
     isPlaying,
-    timelineSec,
+    timelineClock,
+    getTimelineSec,
     sourceDurationSec,
     keptTotalSec,
     keepClips,

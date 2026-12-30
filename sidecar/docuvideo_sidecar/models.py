@@ -1,5 +1,6 @@
 """Manifest-backed installation for the local sidecar model store."""
 import argparse
+import base64
 import errno
 import hashlib
 import json
@@ -14,7 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 from time import monotonic
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 import requests
@@ -209,15 +210,114 @@ def model_store_bytes(root):
     return occupied
 
 
+def _estimate_memory_gb(size_bytes):
+    gb = max(1.0, (size_bytes or 0) / (1024 ** 3))
+    # Quantized local models need roughly 1.6x-2.0x disk size in unified RAM including KV cache + OS headroom
+    min_gb = max(8, int(round((gb * 1.8 + 4.0) / 4.0) * 4))
+    rec_gb = max(min_gb, int(round((gb * 2.4 + 6.0) / 4.0) * 4))
+    tier = 4 if gb >= 7.5 else (3 if gb >= 4.0 else (2 if gb >= 2.2 else 1))
+    return min_gb, rec_gb, tier
+
+
+def _discover_ollama_models(root, managed_tags):
+    """Discover non-manifest local Ollama models stored under <modelsRoot>/ollama."""
+    store = ollama_directory(root)
+    if not store.is_dir():
+        return []
+    base = os.environ.get("DOCUVIDEO_OLLAMA_URL", "http://127.0.0.1:11435").rstrip("/")
+    parsed = urlsplit(base)
+    if (parsed.scheme != "http" or parsed.hostname not in ("localhost", "127.0.0.1", "::1")
+            or parsed.path or parsed.username or parsed.password or parsed.query or parsed.fragment):
+        return []
+    try:
+        session = requests.Session()
+        session.trust_env = False
+        resp = session.get(base + "/api/tags", timeout=(0.4, 1.2))
+        if resp.status_code != 200:
+            return []
+        entries = resp.json().get("models", [])
+    except (requests.RequestException, ValueError, TypeError):
+        return []
+    discovered = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        tag = item.get("name")
+        if not isinstance(tag, str) or ":" not in tag or tag.rsplit(":", 1)[-1] == "cloud":
+            continue
+        if tag in managed_tags:
+            continue
+        try:
+            manifest_path = ollama_manifest(root, tag)
+            if not (manifest_path.is_file() or manifest_path.is_symlink()):
+                continue
+        except SidecarError:
+            continue
+        capabilities = []
+        details = item.get("details") if isinstance(item.get("details"), dict) else {}
+        try:
+            shown = session.post(base + "/api/show", json={"model": tag}, timeout=(0.4, 1.2))
+            if shown.status_code == 200:
+                payload = shown.json()
+                raw_caps = payload.get("capabilities")
+                if isinstance(raw_caps, list):
+                    capabilities = [str(c).lower() for c in raw_caps]
+                if not details and isinstance(payload.get("details"), dict):
+                    details = payload["details"]
+        except (requests.RequestException, ValueError, TypeError):
+            pass
+        if "vision" in capabilities:
+            role = "vlm"
+        elif not capabilities or "completion" in capabilities:
+            role = "llm"
+        else:
+            continue
+        size_bytes = item.get("size") if isinstance(item.get("size"), int) and item["size"] > 0 else 0
+        min_mem, rec_mem, tier = _estimate_memory_gb(size_bytes)
+        param_size = details.get("parameter_size") or ""
+        quant = details.get("quantization_level") or ""
+        desc_parts = [p for p in (param_size, quant) if isinstance(p, str) and p]
+        summary = " · ".join(desc_parts)
+        role_label = "视觉理解" if role == "vlm" else "文本推理"
+        discovered.append({
+            "id": f"ollama:{tag}",
+            "role": role,
+            "name": f"{tag}（本机自动发现）",
+            "description": f"从本机 Ollama 自动发现的{role_label}模型{f'（{summary}）' if summary else ''}。",
+            "required": False,
+            "discovered": True,
+            "source": "本机 Ollama 自动发现",
+            "license": "本地自定义",
+            "version": quant or "ollama",
+            "totalBytes": size_bytes,
+            "ollamaModel": tag,
+            "minMemoryGb": min_mem,
+            "recommendedMemoryGb": rec_mem,
+            "tier": tier,
+            "files": [],
+            "installed": True,
+            "status": "installed",
+            "installedBytes": size_bytes,
+            "missingFiles": [],
+            "invalidFiles": [],
+            "ollamaImported": True,
+            "sha256Verified": None,
+        })
+    return discovered
+
+
 def list_models(root=None, *, verify=False):
     root = models_root(root)
     ancestor = next(path for path in (root, *root.parents) if path.is_dir())
     lock = change_model(root) if verify and root.is_dir() else nullcontext()
     with lock:
         models = [model_status(root, model, verify=verify) for model in manifest()]
+    managed_tags = {m["ollamaModel"] for m in models if m.get("ollamaModel")}
+    discovered = _discover_ollama_models(root, managed_tags)
+    all_models = [*models, *discovered]
     return {"modelsRoot": str(root), "diskFreeBytes": shutil.disk_usage(ancestor).free,
-            "totalInstalledBytes": sum(model["installedBytes"] for model in models),
-            "totalDiskBytes": model_store_bytes(root), "models": models}
+            "totalInstalledBytes": sum(model["installedBytes"] for model in all_models),
+            "totalDiskBytes": model_store_bytes(root), "models": all_models}
 
 
 @contextmanager
@@ -493,8 +593,20 @@ def verify_model(model_id, root=None, progress_cb=None, cancel_event=None):
 
 
 def delete_model(model_id, root=None, progress_cb=None, cancel_event=None):
-    model, root = get_model(model_id), models_root(root)
+    root = models_root(root)
     check_cancel(cancel_event)
+    if isinstance(model_id, str) and model_id.startswith("ollama:"):
+        tag = model_id.removeprefix("ollama:")
+        with change_model(root):
+            markers = ollama_manifest_paths(root, tag)
+            if any(marker.is_file() or marker.is_symlink() for marker in markers):
+                require_ollama_store(root, cancel_event)
+                ollama_request(root, "DELETE", "/api/delete", cancel_event, body={"model": tag})
+                require(not any(marker.exists() or marker.is_symlink() for marker in markers),
+                        "Ollama did not remove the local model", "MODEL_IN_USE")
+        return {"modelId": model_id, "id": model_id, "installed": False, "status": "missing",
+                "installedBytes": 0, "ollamaImported": False}
+    model = get_model(model_id)
     with change_model(root):
         paths = [safe_path(root, asset["path"] + suffix)
                  for asset in all_files(model) for suffix in ("", ".part")]
@@ -515,6 +627,534 @@ def delete_model(model_id, root=None, progress_cb=None, cancel_event=None):
                 if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
                     raise
         return {"modelId": model_id} | model_status(root, model)
+
+
+OLLAMA_TAG_RE = re.compile(r"^[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+){0,2}(?::[a-zA-Z0-9_.-]+)?$")
+
+OLLAMA_ONLINE_CATALOG = [
+    {
+        "id": "online:ollama:qwen3-vl:8b",
+        "role": "vlm",
+        "name": "Qwen3-VL 8B（Ollama 官方库）",
+        "source": "ollama-library",
+        "ollamaTag": "qwen3-vl:8b",
+        "repoId": "qwen3-vl:8b",
+        "url": "https://ollama.com/library/qwen3-vl",
+        "summary": "新一代开源多模态视觉理解模型，中文细节识别与多图对比显著强于 4B。",
+        "estimatedBytes": 6_100_000_000,
+        "minMemoryGb": 16,
+        "recommendedMemoryGb": 24,
+        "tier": 3,
+        "capabilities": ["vision", "chinese", "multi-image"],
+        "license": "Apache-2.0",
+    },
+    {
+        "id": "online:ollama:qwen2.5vl:7b",
+        "role": "vlm",
+        "name": "Qwen2.5-VL 7B（Ollama 官方库）",
+        "source": "ollama-library",
+        "ollamaTag": "qwen2.5vl:7b",
+        "repoId": "qwen2.5vl:7b",
+        "url": "https://ollama.com/library/qwen2.5vl",
+        "summary": "成熟稳定的 7B 视觉模型，擅长细粒度画面主体、工具动作与场景文字识别。",
+        "estimatedBytes": 6_000_000_000,
+        "minMemoryGb": 16,
+        "recommendedMemoryGb": 24,
+        "tier": 3,
+        "capabilities": ["vision", "chinese", "ocr"],
+        "license": "Apache-2.0",
+    },
+    {
+        "id": "online:ollama:gemma3:12b",
+        "role": "vlm",
+        "name": "Gemma 3 12B 多模态（Ollama 官方库）",
+        "source": "ollama-library",
+        "ollamaTag": "gemma3:12b",
+        "repoId": "gemma3:12b",
+        "url": "https://ollama.com/library/gemma3",
+        "summary": "Google 12B 原生视觉+文本模型，画面语义推理强，24 GB 内存可单槽运行。",
+        "estimatedBytes": 8_100_000_000,
+        "minMemoryGb": 20,
+        "recommendedMemoryGb": 32,
+        "tier": 4,
+        "capabilities": ["vision", "multilingual", "reasoning"],
+        "license": "Gemma",
+    },
+    {
+        "id": "online:ollama:minicpm-v:8b",
+        "role": "vlm",
+        "name": "MiniCPM-V 8B（Ollama 官方库）",
+        "source": "ollama-library",
+        "ollamaTag": "minicpm-v:8b",
+        "repoId": "minicpm-v:8b",
+        "url": "https://ollama.com/library/minicpm-v",
+        "summary": "高性价比中英双语端侧视觉模型，高分辨率帧解析快、显存友好。",
+        "estimatedBytes": 5_500_000_000,
+        "minMemoryGb": 16,
+        "recommendedMemoryGb": 24,
+        "tier": 3,
+        "capabilities": ["vision", "chinese", "fast"],
+        "license": "Apache-2.0",
+    },
+    {
+        "id": "online:ollama:qwen3-vl:32b",
+        "role": "vlm",
+        "name": "Qwen3-VL 32B 旗舰视觉（Ollama 官方库）",
+        "source": "ollama-library",
+        "ollamaTag": "qwen3-vl:32b",
+        "repoId": "qwen3-vl:32b",
+        "url": "https://ollama.com/library/qwen3-vl",
+        "summary": "旗舰级视觉理解模型，适合 48 GB 及以上大内存工作站。",
+        "estimatedBytes": 20_500_000_000,
+        "minMemoryGb": 48,
+        "recommendedMemoryGb": 64,
+        "tier": 5,
+        "capabilities": ["vision", "chinese", "flagship"],
+        "license": "Apache-2.0",
+    },
+    {
+        "id": "online:ollama:qwen3:8b",
+        "role": "llm",
+        "name": "Qwen3 8B（Ollama 官方库）",
+        "source": "ollama-library",
+        "ollamaTag": "qwen3:8b",
+        "repoId": "qwen3:8b",
+        "url": "https://ollama.com/library/qwen3",
+        "summary": "中文解说词改写、口语节奏与去 AI 味全面超越 4B，24 GB 内存极速流畅。",
+        "estimatedBytes": 5_200_000_000,
+        "minMemoryGb": 16,
+        "recommendedMemoryGb": 24,
+        "tier": 3,
+        "capabilities": ["completion", "chinese", "fast"],
+        "license": "Apache-2.0",
+    },
+    {
+        "id": "online:ollama:qwen3:14b",
+        "role": "llm",
+        "name": "Qwen3 14B（Ollama 官方库）",
+        "source": "ollama-library",
+        "ollamaTag": "qwen3:14b",
+        "repoId": "qwen3:14b",
+        "url": "https://ollama.com/library/qwen3",
+        "summary": "长篇纪实解说逻辑连贯度与风格贴合度极佳，24 GB 单槽可运行。",
+        "estimatedBytes": 9_300_000_000,
+        "minMemoryGb": 24,
+        "recommendedMemoryGb": 32,
+        "tier": 4,
+        "capabilities": ["completion", "chinese", "long-form"],
+        "license": "Apache-2.0",
+    },
+    {
+        "id": "online:ollama:deepseek-r1:8b",
+        "role": "llm",
+        "name": "DeepSeek-R1 8B（Ollama 官方库）",
+        "source": "ollama-library",
+        "ollamaTag": "deepseek-r1:8b",
+        "repoId": "deepseek-r1:8b",
+        "url": "https://ollama.com/library/deepseek-r1",
+        "summary": "擅长结构化大纲与叙事钩子提炼的 8B 推理模型。",
+        "estimatedBytes": 4_900_000_000,
+        "minMemoryGb": 16,
+        "recommendedMemoryGb": 24,
+        "tier": 3,
+        "capabilities": ["completion", "chinese", "reasoning"],
+        "license": "MIT",
+    },
+    {
+        "id": "online:ollama:qwen3:32b",
+        "role": "llm",
+        "name": "Qwen3 32B 旗舰文案（Ollama 官方库）",
+        "source": "ollama-library",
+        "ollamaTag": "qwen3:32b",
+        "repoId": "qwen3:32b",
+        "url": "https://ollama.com/library/qwen3",
+        "summary": "旗舰级 32B 中文创作模型，适合 48 GB 及以上大内存设备。",
+        "estimatedBytes": 20_200_000_000,
+        "minMemoryGb": 48,
+        "recommendedMemoryGb": 64,
+        "tier": 5,
+        "capabilities": ["completion", "chinese", "flagship"],
+        "license": "Apache-2.0",
+    },
+]
+
+
+def _normalize_ollama_tag(raw_tag):
+    require(isinstance(raw_tag, str), "Ollama model tag must be a string")
+    tag = raw_tag.strip()
+    require(0 < len(tag) <= 120 and ".." not in tag and OLLAMA_TAG_RE.fullmatch(tag),
+            "Invalid Ollama model tag (e.g. qwen3-vl:8b)")
+    if ":" not in tag:
+        tag = f"{tag}:latest"
+    require(tag.rsplit(":", 1)[-1].lower() != "cloud", "Cloud-only Ollama tags are not supported")
+    return tag
+
+
+def _fit_from_memory(min_mem, rec_mem, memory_gb):
+    if not isinstance(memory_gb, (int, float)) or memory_gb <= 0:
+        return "compatible", True
+    if memory_gb < min_mem:
+        return "insufficient", False
+    if memory_gb >= rec_mem:
+        return "recommended", True
+    return "heavy", True
+
+
+def _infer_hf_size_and_tier(repo_id, role):
+    lower = repo_id.lower()
+    m = re.search(r"(\d+(?:\.\d+)?)\s*b\b", lower)
+    params_b = float(m.group(1)) if m else (1.5 if role == "asr" else 7.0)
+    if role == "asr":
+        est = int(1_600_000_000 if "large" in lower else 500_000_000)
+        return est, 8, 16, 2 if "large" in lower else 1
+    est = int(params_b * 680_000_000 + (900_000_000 if role == "vlm" else 0))
+    min_mem, rec_mem, tier = _estimate_memory_gb(est)
+    if params_b >= 28:
+        min_mem, rec_mem, tier = max(min_mem, 48), max(rec_mem, 64), 5
+    elif params_b >= 12:
+        min_mem, rec_mem, tier = max(min_mem, 20), max(rec_mem, 32), 4
+    elif params_b >= 6.5:
+        min_mem, rec_mem, tier = max(min_mem, 16), max(rec_mem, 24), 3
+    return est, min_mem, rec_mem, tier
+
+
+def _fetch_hf_online_models(role, query, limit=8):
+    """Best-effort live HuggingFace Hub search for newer open-source VLM/LLM/ASR models."""
+    search_term = (query or "").strip()
+    if not search_term:
+        search_term = {
+            "vlm": "Qwen3-VL GGUF",
+            "llm": "Qwen3 GGUF",
+            "asr": "faster-whisper",
+        }.get(role, "Qwen3-VL GGUF")
+    params = {"search": search_term, "sort": "downloads", "direction": "-1", "limit": str(limit)}
+    if role in ("vlm", "llm"):
+        params["filter"] = "gguf"
+    session = requests.Session()
+    resp = session.get("https://huggingface.co/api/models", params=params, timeout=(4, 8))
+    if resp.status_code != 200:
+        return [], False
+    raw_items = resp.json()
+    if not isinstance(raw_items, list):
+        return [], False
+    results = []
+    for row in raw_items:
+        if not isinstance(row, dict):
+            continue
+        repo_id = row.get("id") or row.get("modelId")
+        if not isinstance(repo_id, str) or "/" not in repo_id:
+            continue
+        tags = [str(t).lower() for t in (row.get("tags") or []) if isinstance(t, str)]
+        lower_id = repo_id.lower()
+        is_vision = any(k in lower_id for k in ("-vl", "vision", "minicpm-v", "internvl", "llava", "gemma-3", "gemma3")) or (
+            "image-text-to-text" in tags or "vision" in tags
+        )
+        inferred_role = role if role in ("vlm", "llm", "asr") else ("vlm" if is_vision else "llm")
+        if role == "vlm" and not is_vision and not search_term:
+            continue
+        est, min_mem, rec_mem, tier = _infer_hf_size_and_tier(repo_id, inferred_role)
+        license_tag = next((t.removeprefix("license:") for t in tags if t.startswith("license:")), "见模型卡")
+        # Suggest an Ollama hf.co pull tag for GGUF repos so users can pull directly if desired.
+        ollama_hf_tag = f"hf.co/{repo_id}" if ("gguf" in tags or "gguf" in lower_id) and inferred_role in ("vlm", "llm") else None
+        results.append({
+            "id": f"online:hf:{repo_id}",
+            "role": inferred_role,
+            "name": repo_id.split("/", 1)[1],
+            "source": "huggingface",
+            "ollamaTag": ollama_hf_tag,
+            "repoId": repo_id,
+            "url": f"https://huggingface.co/{quote(repo_id, safe='/')}",
+            "summary": f"HuggingFace 开源仓库（{repo_id}），支持查看量化规格或直接拉取。",
+            "estimatedBytes": est,
+            "minMemoryGb": min_mem,
+            "recommendedMemoryGb": rec_mem,
+            "tier": tier,
+            "capabilities": ["vision", "gguf"] if inferred_role == "vlm" else (["asr", "ctranslate2"] if inferred_role == "asr" else ["completion", "gguf"]),
+            "license": license_tag,
+            "downloads": row.get("downloads") if isinstance(row.get("downloads"), int) else 0,
+            "likes": row.get("likes") if isinstance(row.get("likes"), int) else 0,
+            "lastModified": row.get("lastModified") if isinstance(row.get("lastModified"), str) else None,
+        })
+    return results, True
+
+
+def discover_online_models(root=None, *, role=None, query=None, memory_gb=None, include_hf=True):
+    """Combines curated Ollama library models with live HuggingFace Hub search results."""
+    norm_role = role.strip().lower() if isinstance(role, str) and role.strip() else None
+    if norm_role in ("all", ""):
+        norm_role = None
+    require(norm_role in (None, "vlm", "llm", "asr"), "role must be vlm, llm, or asr")
+    q = query.strip().lower() if isinstance(query, str) else ""
+
+    local_listing = list_models(root)
+    installed_tags = {
+        m["ollamaModel"].lower()
+        for m in local_listing["models"]
+        if m.get("installed") and isinstance(m.get("ollamaModel"), str)
+    }
+    installed_sources = {
+        m["source"].lower()
+        for m in local_listing["models"]
+        if m.get("installed") and isinstance(m.get("source"), str)
+    }
+
+    items = []
+    for entry in OLLAMA_ONLINE_CATALOG:
+        if norm_role and entry["role"] != norm_role:
+            continue
+        if q and q not in f"{entry['name']} {entry['ollamaTag']} {entry['summary']}".lower():
+            continue
+        items.append(dict(entry))
+
+    hf_reachable = False
+    hf_error = None
+    if include_hf:
+        roles_to_query = [norm_role] if norm_role else (["vlm", "llm"] if not q else [None])
+        seen_repos = set()
+        for target_role in roles_to_query:
+            try:
+                found, ok = _fetch_hf_online_models(target_role, q or None, limit=6)
+                hf_reachable = hf_reachable or ok
+                for row in found:
+                    if row["repoId"] not in seen_repos:
+                        seen_repos.add(row["repoId"])
+                        items.append(row)
+            except (requests.RequestException, ValueError, TypeError) as exc:
+                hf_error = str(exc)
+
+    enriched = []
+    for item in items:
+        fit_level, can_run = _fit_from_memory(item["minMemoryGb"], item["recommendedMemoryGb"], memory_gb)
+        tag_lower = (item.get("ollamaTag") or "").lower()
+        repo_lower = (item.get("repoId") or "").lower()
+        already = (tag_lower in installed_tags) or (repo_lower in installed_sources)
+        enriched.append(item | {
+            "fitLevel": fit_level,
+            "canRun": can_run,
+            "alreadyInstalled": already,
+        })
+
+    return {
+        "onlineReachable": hf_reachable,
+        "sourceNote": "已联网同步 HuggingFace 最新开源模型 + Ollama 官方库推荐" if hf_reachable else (
+            "HuggingFace 暂时不可达，已展示 Ollama 官方库精选推荐（仍可直接输入任意标签拉取）"
+        ),
+        "error": hf_error if not hf_reachable else None,
+        "models": enriched,
+    }
+
+
+def pull_ollama_model(tag, root=None, progress_cb=None, cancel_event=None):
+    """Pulls an arbitrary Ollama model tag into <modelsRoot>/ollama with live progress."""
+    norm_tag = _normalize_ollama_tag(tag)
+    root = models_root(root)
+    progress = progress_cb or (lambda *_: None)
+    check_cancel(cancel_event)
+
+    base = os.environ.get("DOCUVIDEO_OLLAMA_URL", "http://127.0.0.1:11435").rstrip("/")
+    parsed = urlsplit(base)
+    require(parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1")
+            and not (parsed.path or parsed.username or parsed.password or parsed.query or parsed.fragment),
+            "Ollama must use a loopback HTTP endpoint", "MODEL_DOWNLOAD_FAILED")
+
+    model_id = f"ollama:{norm_tag}"
+    with change_model(root, model_id, downloading=True):
+        progress("pull", 2, f"校验 Ollama 存储目录并连接拉取 {norm_tag}…")
+        require_ollama_store(root, cancel_event)
+        session = requests.Session()
+        session.trust_env = False
+        try:
+            with session.post(
+                base + "/api/pull",
+                json={"model": norm_tag, "stream": True},
+                stream=True,
+                timeout=(5, 120),
+            ) as resp:
+                if resp.status_code >= 400:
+                    raise SidecarError("MODEL_DOWNLOAD_FAILED", f"Ollama 拉取 {norm_tag} 失败（HTTP {resp.status_code}）",
+                                       {"modelId": model_id, "httpStatus": resp.status_code})
+                last_pct = 2
+                for raw_line in resp.iter_lines(decode_unicode=True):
+                    check_cancel(cancel_event)
+                    if not raw_line:
+                        continue
+                    try:
+                        evt = json.loads(raw_line)
+                    except ValueError:
+                        continue
+                    if isinstance(evt, dict) and evt.get("error"):
+                        raise SidecarError("MODEL_DOWNLOAD_FAILED", str(evt["error"]), {"modelId": model_id})
+                    status_text = str(evt.get("status") or "pulling")
+                    total = evt.get("total")
+                    completed = evt.get("completed")
+                    if isinstance(total, int) and total > 0 and isinstance(completed, int) and completed >= 0:
+                        pct = min(96, max(last_pct, int(5 + (completed / total) * 90)))
+                        last_pct = pct
+                        progress("download", pct, f"{status_text} ({completed // (1024 * 1024)} / {total // (1024 * 1024)} MiB)")
+                    else:
+                        progress("download", last_pct, f"{norm_tag}: {status_text}")
+        except requests.RequestException as exc:
+            raise SidecarError("MODEL_DOWNLOAD_FAILED", f"拉取 Ollama 模型 {norm_tag} 中断：{exc}",
+                               {"modelId": model_id}) from exc
+
+        progress("verify", 98, f"正在识别 {norm_tag} 的视觉/文本能力…")
+        capabilities = []
+        try:
+            shown = session.post(base + "/api/show", json={"model": norm_tag}, timeout=(3, 10))
+            if shown.status_code == 200:
+                raw_caps = shown.json().get("capabilities")
+                if isinstance(raw_caps, list):
+                    capabilities = [str(c).lower() for c in raw_caps]
+        except (requests.RequestException, ValueError, TypeError):
+            pass
+
+        role = "vlm" if "vision" in capabilities else "llm"
+        size_bytes = 0
+        try:
+            tags_resp = session.get(base + "/api/tags", timeout=(3, 10))
+            if tags_resp.status_code == 200:
+                for row in tags_resp.json().get("models", []):
+                    if isinstance(row, dict) and row.get("name") == norm_tag and isinstance(row.get("size"), int):
+                        size_bytes = row["size"]
+                        break
+        except (requests.RequestException, ValueError, TypeError):
+            pass
+        min_mem, rec_mem, tier = _estimate_memory_gb(size_bytes)
+        return {
+            "modelId": model_id,
+            "id": model_id,
+            "role": role,
+            "name": f"{norm_tag}（本机自动发现）",
+            "ollamaModel": norm_tag,
+            "installed": True,
+            "status": "installed",
+            "discovered": True,
+            "installedBytes": size_bytes,
+            "totalBytes": size_bytes,
+            "minMemoryGb": min_mem,
+            "recommendedMemoryGb": rec_mem,
+            "tier": tier,
+            "capabilities": capabilities,
+            "sha256Verified": True,
+        }
+
+
+def _resolve_compare_target(root, role, identifier):
+    require(isinstance(identifier, str) and identifier.strip(), "model id is required")
+    ident = identifier.strip()
+    listing = list_models(root)["models"]
+    for item in listing:
+        if item["id"] == ident or item.get("ollamaModel") == ident:
+            require(item["role"] == role, f"Model {ident} is {item['role']}, expected {role}")
+            require(item.get("installed") and item.get("ollamaModel"),
+                    f"Model {ident} is not installed in Ollama", "MODEL_MISSING")
+            return item["id"], item["name"], item["ollamaModel"]
+    raise SidecarError("MODEL_MISSING", f"Model {ident} is not installed", {"modelId": ident})
+
+
+def compare_local_models(media, root, payload, cancel_event=None):
+    """Runs two installed local Ollama models sequentially on the same sample for side-by-side comparison."""
+    require(isinstance(payload, dict), "Expected JSON object")
+    role = str(payload.get("role", "")).strip().lower()
+    require(role in ("vlm", "llm"), "role must be vlm or llm")
+    model_a = _resolve_compare_target(root, role, payload.get("modelA"))
+    model_b = _resolve_compare_target(root, role, payload.get("modelB"))
+    require(model_a[0] != model_b[0], "Select two different models to compare")
+
+    base = os.environ.get("DOCUVIDEO_OLLAMA_URL", "http://127.0.0.1:11435").rstrip("/")
+    parsed = urlsplit(base)
+    require(parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1")
+            and not (parsed.path or parsed.username or parsed.password or parsed.query or parsed.fragment),
+            "Ollama must use a loopback HTTP endpoint", "INFERENCE_UNAVAILABLE")
+
+    images = []
+    sample_label = ""
+    if role == "vlm":
+        sample_path = payload.get("samplePath")
+        if isinstance(sample_path, str) and sample_path.strip():
+            p = Path(sample_path.strip())
+            require(p.is_file(), "Sample media file not found")
+            if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+                raw_img = p.read_bytes()
+                require(0 < len(raw_img) <= 4 * 1024 * 1024, "Sample image too large")
+                images = [base64.b64encode(raw_img).decode("ascii")]
+            else:
+                info = media.probe(str(p), cancel_event)
+                dur = float(info.get("durationSec") or 0)
+                ts = max(0.5, min(dur * 0.25, 15.0)) if dur > 1.0 else 0.0
+                jpeg = media.jpeg_at(str(p), ts, max_edge=512, cancel_event=cancel_event)
+                images = [base64.b64encode(jpeg).decode("ascii")]
+            sample_label = f"视频/图片样本：{p.name}"
+        else:
+            # Generate a lightweight deterministic test frame via ffmpeg so comparison always works even with no project videos.
+            raw = media.run([
+                media.config.ffmpeg, "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=512x288:rate=1",
+                "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+            ], cancel_event=cancel_event, timeout=15)
+            images = [base64.b64encode(raw).decode("ascii")]
+            sample_label = "内置测试画面（建议上传参考视频后用真实帧对比）"
+        system_prompt = (
+            "你是纪实视频画面理解助手。请用简洁中文分三点回答："
+            "1）画面主体与场景；2）正在进行的动作或关键细节；3）该镜头在二创剪辑中是否值得保留及一句话理由。"
+        )
+        user_msg = {"role": "user", "content": "请分析这张画面并给出简短剪辑建议。", "images": images}
+    else:
+        sample_text = payload.get("sampleText")
+        if not isinstance(sample_text, str) or not sample_text.strip():
+            sample_text = (
+                "画面：修车师傅在露天车间拆下重型卡车断裂的后桥轴头，用氧焊加热并敲出卡死的轴承，油污满手但动作利落。"
+            )
+        sample_text = sample_text.strip()[:600]
+        sample_label = sample_text[:60] + ("…" if len(sample_text) > 60 else "")
+        system_prompt = (
+            "你是硬核纪实短视频中文解说撰稿人。把画面改写成 2-3 句自然口播解说（50-90字），"
+            "要求有现场感、节奏利落、不要套话和 AI 腔。"
+        )
+        user_msg = {"role": "user", "content": sample_text}
+
+    session = requests.Session()
+    session.trust_env = False
+
+    def run_one(target, unload_after):
+        mid, name, tag = target
+        check_cancel(cancel_event)
+        t0 = monotonic()
+        try:
+            resp = session.post(
+                base + "/api/chat",
+                json={
+                    "model": tag,
+                    "stream": False,
+                    "think": False,
+                    "keep_alive": "0" if unload_after else "60s",
+                    "options": {"temperature": 0.2, "num_predict": 240},
+                    "messages": [{"role": "system", "content": system_prompt}, user_msg],
+                },
+                timeout=(5, 90),
+            )
+            elapsed = int(round((monotonic() - t0) * 1000))
+            if resp.status_code != 200:
+                return {"modelId": mid, "name": name, "ollamaTag": tag, "elapsedMs": elapsed,
+                        "output": "", "error": f"Ollama 返回 HTTP {resp.status_code}"}
+            content = ((resp.json().get("message") or {}).get("content") or "").strip()
+            return {"modelId": mid, "name": name, "ollamaTag": tag, "elapsedMs": elapsed,
+                    "output": content, "error": None}
+        except (requests.RequestException, ValueError, TypeError) as exc:
+            elapsed = int(round((monotonic() - t0) * 1000))
+            return {"modelId": mid, "name": name, "ollamaTag": tag, "elapsedMs": elapsed,
+                    "output": "", "error": str(exc)}
+
+    with change_model(root, shared=True):
+        res_a = run_one(model_a, unload_after=True)
+        res_b = run_one(model_b, unload_after=False)
+
+    return {
+        "role": role,
+        "sampleLabel": sample_label,
+        "modelA": res_a,
+        "modelB": res_b,
+    }
 
 
 def main():

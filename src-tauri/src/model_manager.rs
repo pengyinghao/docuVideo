@@ -106,6 +106,14 @@ pub struct ModelItem {
     pub task_id: Option<String>,
     #[serde(default)]
     pub active: bool,
+    #[serde(default)]
+    pub min_memory_gb: Option<u32>,
+    #[serde(default)]
+    pub recommended_memory_gb: Option<u32>,
+    #[serde(default)]
+    pub tier: Option<u32>,
+    #[serde(default)]
+    pub discovered: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -449,6 +457,84 @@ pub struct ModelActionResult {
     pub task_id: String,
     pub status: String,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnlineModelCandidate {
+    pub id: String,
+    pub role: String,
+    pub name: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub ollama_tag: Option<String>,
+    #[serde(default)]
+    pub repo_id: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub estimated_bytes: u64,
+    #[serde(default)]
+    pub min_memory_gb: u32,
+    #[serde(default)]
+    pub recommended_memory_gb: u32,
+    #[serde(default)]
+    pub tier: u32,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub license: String,
+    #[serde(default)]
+    pub downloads: Option<u64>,
+    #[serde(default)]
+    pub likes: Option<u64>,
+    #[serde(default)]
+    pub last_modified: Option<String>,
+    #[serde(default)]
+    pub fit_level: String,
+    #[serde(default)]
+    pub can_run: bool,
+    #[serde(default)]
+    pub already_installed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnlineModelsResponse {
+    #[serde(default)]
+    pub online_reachable: bool,
+    #[serde(default)]
+    pub source_note: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub models: Vec<OnlineModelCandidate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCompareSide {
+    pub model_id: String,
+    pub name: String,
+    pub ollama_tag: String,
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCompareResult {
+    pub role: String,
+    #[serde(default)]
+    pub sample_label: String,
+    pub model_a: ModelCompareSide,
+    pub model_b: ModelCompareSide,
 }
 
 /// Sink for forwarding model progress events (Tauri event or in-memory test collector).
@@ -951,6 +1037,12 @@ struct ManifestModelEntry {
     files: Vec<ManifestFileEntry>,
     #[serde(default)]
     ollama_model: Option<String>,
+    #[serde(default)]
+    min_memory_gb: Option<u32>,
+    #[serde(default)]
+    recommended_memory_gb: Option<u32>,
+    #[serde(default)]
+    tier: Option<u32>,
 }
 
 /// Attempts to read an on-disk `models_manifest.json` (from `DOCUVIDEO_MODELS_MANIFEST`,
@@ -1066,6 +1158,10 @@ pub fn scan_local_models(
                 stage: active_task_ids.get(&entry.id).map(|_| "queued".to_string()),
                 task_id: active_task_ids.get(&entry.id).cloned(),
                 active: false,
+                min_memory_gb: entry.min_memory_gb,
+                recommended_memory_gb: entry.recommended_memory_gb,
+                tier: entry.tier,
+                discovered: false,
             });
         }
     } else {
@@ -1112,6 +1208,10 @@ pub fn scan_local_models(
                 stage: active_task_ids.get(spec.id).map(|_| "queued".to_string()),
                 task_id: active_task_ids.get(spec.id).cloned(),
                 active: false,
+                min_memory_gb: None,
+                recommended_memory_gb: None,
+                tier: None,
+                discovered: false,
             });
         }
     }
@@ -1166,6 +1266,10 @@ pub fn scan_local_models(
                 stage: None,
                 task_id: None,
                 active: false,
+                min_memory_gb: Some(8),
+                recommended_memory_gb: Some(16),
+                tier: Some(2),
+                discovered: true,
             });
         }
     }
@@ -1230,9 +1334,8 @@ pub fn summarize_models_with_settings(
     let resolved = resolve_active_models(models_root, settings, &resp.models);
     let required: Vec<&ModelItem> = resp.models.iter().filter(|m| m.required).collect();
     let required_total = required.len();
-    let required_installed = required.iter().filter(|m| is_model_installed(m)).count();
 
-    // A role is considered missing only if neither its selected active model nor any required/installed model for that role is installed.
+    // A role is considered missing only if neither its selected active model nor any installed model for that role is installed.
     let mut missing_required_ids = Vec::new();
     let mut missing_required_names = Vec::new();
     for m in &required {
@@ -1251,11 +1354,16 @@ pub fn summarize_models_with_settings(
                 .iter()
                 .any(|cand| cand.id == aid && is_model_installed(cand))
         });
-        if !satisfied_by_active {
+        let satisfied_by_role_alt = resp
+            .models
+            .iter()
+            .any(|cand| cand.role.eq_ignore_ascii_case(&role_lower) && is_model_installed(cand));
+        if !satisfied_by_active && !satisfied_by_role_alt {
             missing_required_ids.push(m.id.clone());
             missing_required_names.push(m.name.clone());
         }
     }
+    let required_installed = required_total.saturating_sub(missing_required_ids.len());
     let fallback_notices = resolved.fallback_notices();
     let all_required_ready = missing_required_ids.is_empty();
     let message = if all_required_ready {
@@ -1344,7 +1452,11 @@ pub fn check_required_models_for_roles_with_settings(
                 .iter()
                 .any(|cand| cand.id == aid && is_model_installed(cand))
         });
-        if !satisfied_by_active {
+        let satisfied_by_role_alt = list
+            .models
+            .iter()
+            .any(|cand| cand.role.eq_ignore_ascii_case(&role_lower) && is_model_installed(cand));
+        if !satisfied_by_active && !satisfied_by_role_alt {
             missing.push(m);
         }
     }
@@ -1889,6 +2001,161 @@ impl ModelManager {
             status: initial_evt.status,
             message: initial_evt.message,
         })
+    }
+
+    /// Queries online open-source model recommendations (`GET /models/online`) matched to device RAM.
+    pub async fn discover_online_models(
+        &self,
+        client: &SidecarClient,
+        role: Option<&str>,
+        query: Option<&str>,
+        memory_gb: Option<u32>,
+        auto_start: bool,
+        cb_info: Option<&CallbackEndpointInfo>,
+    ) -> AppResult<OnlineModelsResponse> {
+        if auto_start {
+            self.ensure_sidecar_running(client, cb_info).await?;
+        }
+        client.discover_online_models(role, query, memory_gb).await
+    }
+
+    /// Submits a `models.pull` task to pull an arbitrary Ollama model tag into `<modelsRoot>/ollama`.
+    pub async fn pull_ollama_model(
+        &self,
+        client: &SidecarClient,
+        tag: &str,
+        auto_start: bool,
+        cb_info: Option<&CallbackEndpointInfo>,
+    ) -> AppResult<ModelActionResult> {
+        let trimmed = tag.trim();
+        if trimmed.is_empty() || trimmed.len() > 120 || trimmed.contains("..") {
+            return Err(AppError::validation("请输入合法的 Ollama 模型标签（例如 qwen3-vl:8b）"));
+        }
+        let norm_tag = if trimmed.contains(':') {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}:latest")
+        };
+        let model_id = format!("ollama:{norm_tag}");
+
+        {
+            let guard = self
+                .active_tasks
+                .lock()
+                .map_err(|_| AppError::internal("ModelManager mutex poisoned"))?;
+            if let Some(existing) = guard.get(&model_id) {
+                return Ok(ModelActionResult {
+                    model_id,
+                    task_id: existing.clone(),
+                    status: "downloading".to_string(),
+                    message: format!("模型 {norm_tag} 正在拉取中"),
+                });
+            }
+        }
+
+        if auto_start {
+            self.ensure_sidecar_running(client, cb_info).await?;
+        }
+
+        let task_id = format!(
+            "mdl-pull-{}-{}",
+            sanitize_id(&norm_tag),
+            &Uuid::new_v4().simple().to_string()[..8]
+        );
+        let payload = serde_json::json!({ "tag": norm_tag });
+        let snap = client.submit_task(&task_id, "models.pull", payload).await?;
+        if let Ok(mut guard) = self.active_tasks.lock() {
+            guard.insert(model_id.clone(), snap.task_id.clone());
+        }
+
+        let initial_evt = ModelProgressEvent {
+            model_id: model_id.clone(),
+            task_id: snap.task_id.clone(),
+            stage: "pull".to_string(),
+            progress: snap.progress.clamp(0, 100),
+            status: "downloading".to_string(),
+            message: format!("已开始通过 Ollama 拉取 {norm_tag}…"),
+            error: None,
+        };
+        self.emitter.emit(&initial_evt);
+
+        let stream_client = client.clone();
+        let emitter = self.emitter.clone();
+        let active_tasks = self.active_tasks.clone();
+        let model_id_owned = model_id.clone();
+        let task_id_owned = snap.task_id.clone();
+
+        tokio::spawn(async move {
+            let res = stream_client
+                .stream_events(&task_id_owned, 0, |evt| {
+                    let mapped = map_task_event_to_model_progress(&model_id_owned, "download", evt);
+                    emitter.emit(&mapped);
+                })
+                .await;
+
+            if let Err(err) = res {
+                emitter.emit(&ModelProgressEvent {
+                    model_id: model_id_owned.clone(),
+                    task_id: task_id_owned.clone(),
+                    stage: "pull".to_string(),
+                    progress: 0,
+                    status: "failed".to_string(),
+                    message: format!("Ollama 拉取进度流中断：{}", err.message),
+                    error: Some(err.message),
+                });
+            }
+
+            if let Ok(mut guard) = active_tasks.lock() {
+                if guard.get(&model_id_owned).map(String::as_str) == Some(task_id_owned.as_str()) {
+                    guard.remove(&model_id_owned);
+                }
+            }
+        });
+
+        Ok(ModelActionResult {
+            model_id,
+            task_id: snap.task_id,
+            status: initial_evt.status,
+            message: initial_evt.message,
+        })
+    }
+
+    /// Runs a live side-by-side comparison of two installed local models on the same sample.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn compare_local_models(
+        &self,
+        client: &SidecarClient,
+        role: &str,
+        model_a: &str,
+        model_b: &str,
+        sample_path: Option<&str>,
+        sample_text: Option<&str>,
+        auto_start: bool,
+        cb_info: Option<&CallbackEndpointInfo>,
+    ) -> AppResult<ModelCompareResult> {
+        let norm_role = role.trim().to_ascii_lowercase();
+        if norm_role != "vlm" && norm_role != "llm" {
+            return Err(AppError::validation("快速对比试跑目前支持 VLM 或 LLM 角色"));
+        }
+        if model_a.trim().is_empty() || model_b.trim().is_empty() || model_a.trim() == model_b.trim() {
+            return Err(AppError::validation("请选择两个不同的已安装模型进行对比"));
+        }
+        if auto_start {
+            self.ensure_sidecar_running(client, cb_info).await?;
+        }
+        let mut body = serde_json::Map::new();
+        body.insert("role".to_string(), serde_json::json!(norm_role));
+        body.insert("modelA".to_string(), serde_json::json!(model_a.trim()));
+        body.insert("modelB".to_string(), serde_json::json!(model_b.trim()));
+        if let Some(p) = sample_path.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("samplePath".to_string(), serde_json::json!(p));
+        }
+        if let Some(t) = sample_text.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("sampleText".to_string(), serde_json::json!(t));
+        }
+        client
+            .compare_local_models(serde_json::Value::Object(body))
+            .await
     }
 
     /// Cancels an active model download/operation task.

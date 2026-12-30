@@ -942,6 +942,8 @@ export interface SimilarSearchResult {
   method: string
   usedFallback?: boolean
   filteredCreatedCount?: number
+  excludedShortCount?: number
+  minDurationSec?: number
   excludedIds?: string[]
   hideCreatedApplied?: boolean
   timingsMs?: Record<string, number> | null
@@ -1220,6 +1222,10 @@ export interface ModelItem {
   stage?: string | null
   taskId?: string | null
   active?: boolean
+  minMemoryGb?: number | null
+  recommendedMemoryGb?: number | null
+  tier?: number | null
+  discovered?: boolean
 }
 
 export interface ModelsListResponse {
@@ -1264,6 +1270,52 @@ export interface SetActiveModelResult {
   settings: RustAppSettings
   sidecarRestarted: boolean
   message: string
+}
+
+export interface OnlineModelCandidate {
+  id: string
+  role: 'vlm' | 'llm' | 'asr' | string
+  name: string
+  source: 'ollama-library' | 'huggingface' | string
+  ollamaTag?: string | null
+  repoId?: string | null
+  url?: string | null
+  summary: string
+  estimatedBytes: number
+  minMemoryGb: number
+  recommendedMemoryGb: number
+  tier: number
+  capabilities: string[]
+  license: string
+  downloads?: number | null
+  likes?: number | null
+  lastModified?: string | null
+  fitLevel: 'recommended' | 'compatible' | 'heavy' | 'insufficient' | string
+  canRun: boolean
+  alreadyInstalled: boolean
+}
+
+export interface OnlineModelsResponse {
+  onlineReachable: boolean
+  sourceNote: string
+  error?: string | null
+  models: OnlineModelCandidate[]
+}
+
+export interface ModelCompareSide {
+  modelId: string
+  name: string
+  ollamaTag: string
+  elapsedMs: number
+  output: string
+  error?: string | null
+}
+
+export interface ModelCompareResult {
+  role: 'vlm' | 'llm' | string
+  sampleLabel: string
+  modelA: ModelCompareSide
+  modelB: ModelCompareSide
 }
 
 export interface ModelProgressEvent {
@@ -1665,6 +1717,21 @@ export interface TauriCommands {
   get_models_dir: { args: Record<string, never>; result: ModelsDirInfo }
   set_models_dir: { args: { path: string }; result: ModelsDirInfo }
   list_models: { args: Record<string, never>; result: ModelsListResponse }
+  discover_online_models: {
+    args: { role?: string | null; query?: string | null; memoryGb?: number | null }
+    result: OnlineModelsResponse
+  }
+  pull_ollama_model: { args: { tag: string }; result: ModelActionResult }
+  compare_local_models: {
+    args: {
+      role: string
+      modelA: string
+      modelB: string
+      samplePath?: string | null
+      sampleText?: string | null
+    }
+    result: ModelCompareResult
+  }
   get_model_status: { args: Record<string, never>; result: ModelStatusSummary }
   download_model: { args: { modelId: string }; result: ModelActionResult }
   cancel_model_download: { args: { modelId: string }; result: ModelActionResult }

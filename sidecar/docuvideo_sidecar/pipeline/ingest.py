@@ -86,6 +86,28 @@ def chinese_filter_summary(count):
     return {"excludedChineseCount": count, "notes": [f"Excluded {count} Chinese YouTube videos."]}
 
 
+def min_duration_option(payload, default=600):
+    value = payload.get("minDurationSec", default)
+    require(type(value) is int and 0 <= value <= 10800,
+            "minDurationSec must be an integer from 0 to 10800 (0 disables minimum duration)")
+    return value
+
+
+def min_duration_summary(count, min_duration):
+    notes = []
+    if count:
+        label = f"{min_duration}s" if min_duration < 120 else f"{min_duration // 60}min"
+        notes.append(f"Excluded {count} YouTube videos shorter than {label} or with unknown duration.")
+    return {"excludedShortCount": count, "notes": notes}
+
+
+def short_candidate(entry, min_duration):
+    if not min_duration:
+        return False
+    duration = entry.get("duration")
+    return (type(duration) not in (int, float) or duration < min_duration)
+
+
 def search_exclusions(payload):
     ids, urls = payload.get("excludeIds", []), payload.get("excludeUrls", [])
     require(isinstance(ids, list) and all(isinstance(item, str)
@@ -234,21 +256,25 @@ class Ingest:
 
 
     def search(self, query, limit=10, *, project_id=None, cancel_event=None,
-               excluded=frozenset(), timeout=30, exclude_chinese=True, report_ids=False):
+               excluded=frozenset(), timeout=30, exclude_chinese=True, report_ids=False,
+               min_duration_sec=600):
         require(isinstance(query, str) and 0 < len(query.strip()) <= 200
                 and all(char.isprintable() for char in query.strip()), "Invalid search query")
         require(type(limit) is int and 1 <= limit <= 20, "limit must be an integer from 1 to 20")
+        require(type(min_duration_sec) is int and 0 <= min_duration_sec <= 10800,
+                "minDurationSec must be an integer from 0 to 10800")
         require(not exclude_chinese or not chinese_text(query),
                 "Use a non-Chinese search query or set excludeChinese to false")
         if project_id is not None:
             validate_id(project_id, "projectId")
         try:
-            recall_limit = (max(25, limit * 2) if exclude_chinese else limit) + min(20, len(excluded))
+            recall_limit = min(50, (max(25, limit * 2) if (exclude_chinese or min_duration_sec) else limit)
+                               + min(20, len(excluded)))
             raw = self._run(f"ytsearch{recall_limit}:{query.strip()}", [
                 "--yes-playlist", "--simulate", "--flat-playlist",
                 "--print", "%(.{id,title,duration,thumbnail,channel,uploader,description,tags})j",
             ], cancel_event, timeout=timeout)
-            candidates, seen, filtered, chinese_ids = [], set(), [], []
+            candidates, seen, filtered, chinese_ids, short_ids = [], set(), [], [], []
             for line in raw.splitlines():
                 entry = json.loads(line)
                 if not isinstance(entry, dict):
@@ -264,6 +290,9 @@ class Ingest:
                     continue
                 if exclude_chinese and chinese_metadata(entry):
                     chinese_ids.append(identifier)
+                    continue
+                if short_candidate(entry, min_duration_sec):
+                    short_ids.append(identifier)
                     continue
                 if len(candidates) == limit:
                     continue
@@ -281,7 +310,7 @@ class Ingest:
                     "webpageUrl": f"https://www.youtube.com/watch?v={identifier}",
                     "rightsStatus": "unknown",
                 })
-                if len(candidates) == limit and not excluded and not exclude_chinese:
+                if len(candidates) == limit and not excluded and not exclude_chinese and not min_duration_sec:
                     break
         except ValueError as exc:
             raise classify("") from exc
@@ -292,9 +321,13 @@ class Ingest:
         result = {"candidates": candidates}
         if excluded:
             result.update(excludedCount=len(filtered), excludedIds=filtered)
-        result.update(chinese_filter_summary(len(chinese_ids)))
+        chinese_summary = chinese_filter_summary(len(chinese_ids))
+        if min_duration_sec:
+            chinese_summary["notes"].extend(min_duration_summary(len(short_ids), min_duration_sec)["notes"])
+        result.update(chinese_summary, excludedShortCount=len(short_ids) if min_duration_sec else 0)
         if report_ids:
             result["excludedChineseIds"] = chinese_ids
+            result["excludedShortIds"] = short_ids
         return result
 
     def download(self, url, dest, progress_cb=None, cancel_event=None, *, rights,

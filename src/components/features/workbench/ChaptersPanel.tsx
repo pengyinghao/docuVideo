@@ -45,7 +45,7 @@ export const ChaptersPanel = React.memo(function ChaptersPanel({
         <button
           type="button"
           onClick={onAddChapter}
-          className="inline-flex h-[36px] cursor-pointer items-center gap-1.5 rounded-lg bg-[#edf8f4] px-3 text-[13px] font-medium text-[#0b6b5c] transition-colors hover:bg-[#d9f1e8]"
+          className="inline-flex h-[28px] cursor-pointer items-center gap-1 rounded-[7px] bg-[#edf8f4] px-2.5 text-[12px] font-medium text-[#0b6b5c] transition-colors hover:bg-[#d9f1e8]"
           title="在播放头位置分割或新增分段"
         >
           <Plus className="h-3 w-3" />
@@ -64,21 +64,21 @@ export const ChaptersPanel = React.memo(function ChaptersPanel({
         </div>
         <div className="mt-2 flex items-center gap-1.5">
           <Button
-            size="sm"
+            size="xs"
             variant="secondary"
-            className="h-[38px] flex-1 text-[13px]"
+            className="h-[30px] flex-1 text-[12px]"
             onClick={onApplyAllCuts}
           >
-            <CheckCheck className="h-3 w-3" />
+            <CheckCheck className="h-3.5 w-3.5" />
             全部采纳
           </Button>
           <Button
-            size="sm"
+            size="xs"
             variant="outline"
-            className="h-[38px] flex-1 text-[13px]"
+            className="h-[30px] flex-1 text-[12px]"
             onClick={onRestoreAll}
           >
-            <RotateCcw className="h-3 w-3" />
+            <RotateCcw className="h-3.5 w-3.5" />
             全部恢复
           </Button>
         </div>
@@ -156,7 +156,7 @@ export const ChaptersPanel = React.memo(function ChaptersPanel({
                       ? 'AI 建议删减段'
                       : '已手动删除'}
                 </span>
-                <div className="flex items-center gap-1">
+                <div className="flex flex-wrap items-center gap-1">
                   {onChangeChapterSpeed && (selected || Math.abs(clipSpeed - 1) > 0.01) && (
                     <div
                       className="inline-flex items-center rounded-full bg-white p-0.5 ring-1 ring-[#dce9e3]"
@@ -169,7 +169,7 @@ export const ChaptersPanel = React.memo(function ChaptersPanel({
                             key={preset}
                             type="button"
                             onClick={() => onChangeChapterSpeed(ch.id, preset)}
-                            className={`inline-flex h-[34px] cursor-pointer items-center rounded-full px-2.5 text-[11px] font-semibold tabular-nums transition-colors ${
+                            className={`inline-flex h-[26px] cursor-pointer items-center rounded-full px-1.5 text-[11px] font-semibold tabular-nums transition-colors ${
                               active
                                 ? 'bg-[#0e9f8a] text-white'
                                 : 'text-[#5a7280] hover:bg-[#eff7f3]'
@@ -188,7 +188,7 @@ export const ChaptersPanel = React.memo(function ChaptersPanel({
                       e.stopPropagation()
                       onToggleChapter(ch.id)
                     }}
-                    className={`inline-flex min-h-[36px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-semibold transition-colors ${
+                    className={`inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] font-semibold transition-colors ${
                       keep
                         ? 'bg-[#fdecec] text-[#cc3d3d] hover:bg-[#fad8d8]'
                         : 'bg-[#ddf3ec] text-[#0b6b5c] hover:bg-[#cbece1]'
@@ -197,12 +197,12 @@ export const ChaptersPanel = React.memo(function ChaptersPanel({
                     {keep ? (
                       <>
                         <Trash2 className="h-3 w-3" />
-                        删除（可恢复）
+                        删除
                       </>
                     ) : (
                       <>
                         <CheckCircle2 className="h-3 w-3" />
-                        恢复保留
+                        恢复
                       </>
                     )}
                   </button>

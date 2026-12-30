@@ -42,7 +42,7 @@ export const WorkbenchMaterialBar = React.memo(function WorkbenchMaterialBar({
           <button
             type="button"
             onClick={() => setExpanded((v) => !v)}
-            className="inline-flex h-[38px] cursor-pointer items-center gap-1.5 rounded-lg px-3 text-[13px] font-bold text-[#173342] transition-colors hover:bg-[#eff7f3]"
+            className="inline-flex h-[32px] cursor-pointer items-center gap-1.5 rounded-[8px] px-2.5 text-[13px] font-bold text-[#173342] transition-colors hover:bg-[#eff7f3]"
             aria-expanded={expanded}
             aria-label={expanded ? '收起工作台视频列表' : '展开工作台视频列表'}
           >
@@ -193,7 +193,7 @@ export const WorkbenchMaterialBar = React.memo(function WorkbenchMaterialBar({
                   }}
                   aria-label={`删除 ${entry.title}`}
                   title="删除此视频"
-                  className="absolute right-1 top-1 flex h-[36px] w-[36px] cursor-pointer items-center justify-center rounded-lg text-[#8aa3ad] opacity-80 transition-opacity hover:bg-[#ffeaea] hover:text-[#b33838] group-hover:opacity-100"
+                  className="absolute right-1 top-1 flex h-[28px] w-[28px] cursor-pointer items-center justify-center rounded-[7px] text-[#8aa3ad] opacity-80 transition-opacity hover:bg-[#ffeaea] hover:text-[#b33838] group-hover:opacity-100"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>

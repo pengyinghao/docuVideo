@@ -66,13 +66,13 @@ export function YoutubeCrawlCard({
             </p>
           </div>
         </div>
-        <Badge variant="neutral" className="text-[10px]">
+        <Badge variant="neutral" className="shrink-0 whitespace-nowrap text-[10px]">
           仅视频画面流
         </Badge>
       </div>
 
-      <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-3">
-        <div className="space-y-1.5">
+      <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-3">
+        <div className="min-w-0 space-y-1.5">
           <div className="text-xs font-medium text-[#5a7280]">清晰度偏好</div>
           <Select
             value={qualitySelectValue}
@@ -89,9 +89,9 @@ export function YoutubeCrawlCard({
           </Select>
         </div>
 
-        <div className="space-y-1.5">
+        <div className="min-w-0 space-y-1.5">
           <div className="text-xs font-medium text-[#5a7280]">并发槽位</div>
-          <div className="flex h-8 items-center rounded-lg border border-[#e3f0ea] bg-[#f5fbf8] px-3 text-xs font-semibold text-[#173342]">
+          <div className="flex min-h-8 items-center whitespace-nowrap rounded-lg border border-[#e3f0ea] bg-[#f5fbf8] px-3 py-1 text-xs font-semibold text-[#173342]">
             {realConcurrency} 路（本地单槽约束）
           </div>
           <div className="text-[10px] text-[#7a929e]">
@@ -99,15 +99,15 @@ export function YoutubeCrawlCard({
           </div>
         </div>
 
-        <div className="space-y-1.5">
+        <div className="min-w-0 space-y-1.5">
           <div className="text-xs font-medium text-[#5a7280]">兜底方案</div>
-          <div className="flex h-8 items-center gap-2.5">
+          <div className="flex min-h-8 items-center gap-2.5">
             <Switch
               checked={settings.ytManualFallback}
               onCheckedChange={(checked) => onUpdate({ ytManualFallback: Boolean(checked) })}
               aria-label="开启手动上传兜底"
             />
-            <span className="text-sm font-medium text-[#173342]">手动上传</span>
+            <span className="whitespace-nowrap text-sm font-medium text-[#173342]">手动上传</span>
           </div>
         </div>
       </div>
@@ -146,7 +146,7 @@ export function ExportSpecCard({
             onUpdate({ exportResolution: next, exportVertical: vertical })
           }}
         >
-          <SelectTrigger className="w-full max-w-[260px]">
+          <SelectTrigger className="w-full max-w-[340px]">
             <SelectValue>{settings.exportResolution}</SelectValue>
           </SelectTrigger>
           <SelectContent>
@@ -413,7 +413,7 @@ export function RightsAndStorageCards({
               <Button
                 variant="ghost"
                 size="sm"
-                className="h-[38px] w-[38px] p-0"
+                className="h-[32px] w-[32px] p-0"
                 disabled={loadingStorage}
                 onClick={() => void refreshStorage()}
                 aria-label="刷新存储统计"
@@ -526,7 +526,7 @@ export function RightsAndStorageCards({
                     }
                   }}
                 >
-                  <SelectTrigger className="h-10 w-44 bg-white text-[13px]">
+                  <SelectTrigger size="small" className="w-44 bg-white text-[12.5px]">
                     <SelectValue>{retentionLabel}</SelectValue>
                   </SelectTrigger>
                   <SelectContent>
@@ -540,7 +540,7 @@ export function RightsAndStorageCards({
                 <Button
                   variant="outline"
                   size="sm"
-                  className="h-[38px] gap-1.5 px-3.5 text-[13px]"
+                  className="gap-1.5"
                   disabled={cleaningHistory}
                   onClick={() => void handleCleanupHistory()}
                 >
@@ -574,14 +574,14 @@ export function RightsAndStorageCards({
               value={backupNote}
               onChange={(e) => setBackupNote(e.target.value)}
               placeholder="可选备注（如：导出前快照）"
-              className="h-[40px] w-52 text-[13px]"
+              className="h-[32px] w-52 text-[12.5px]"
               disabled={!isTauri || backupBusyId !== null}
             />
             <Button
               size="sm"
               onClick={() => void handleCreateBackup()}
               disabled={backupBusyId !== null}
-              className="h-[40px] gap-1.5"
+              className="gap-1.5"
             >
               <Database className="h-3.5 w-3.5" />
               {backupBusyId === 'create' ? '备份中...' : '立即备份'}
@@ -592,7 +592,7 @@ export function RightsAndStorageCards({
               onClick={() => void refreshBackups()}
               disabled={!isTauri || backupsLoading}
               aria-label="刷新备份列表"
-              className="h-[38px] w-[38px] p-0"
+              className="h-[32px] w-[32px] p-0"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${backupsLoading ? 'animate-spin' : ''}`} />
             </Button>
@@ -611,7 +611,7 @@ export function RightsAndStorageCards({
               <Button
                 variant="ghost"
                 size="sm"
-                className="h-[38px] shrink-0 px-3"
+                className="h-[32px] w-[32px] shrink-0 p-0"
                 aria-label="复制数据目录路径"
                 onClick={() => void handleCopyPath(appInfo.dataDir, '数据目录路径')}
               >
@@ -662,7 +662,7 @@ export function RightsAndStorageCards({
                     size="sm"
                     disabled={backupBusyId !== null}
                     onClick={() => void handleRestoreBackup(bkp.id)}
-                    className="h-[38px] gap-1.5 px-3.5 text-[13px]"
+                    className="gap-1.5"
                   >
                     <RotateCcw className="h-3 w-3" />
                     {backupBusyId === bkp.id ? '恢复中...' : '恢复'}
@@ -673,7 +673,7 @@ export function RightsAndStorageCards({
                     disabled={backupBusyId !== null}
                     onClick={() => void handleDeleteBackup(bkp.id)}
                     aria-label={`删除备份 ${bkp.id}`}
-                    className="h-[38px] w-[38px] p-0"
+                    className="h-[32px] w-[32px] p-0"
                   >
                     <Trash2 className="h-3.5 w-3.5 text-[#7a929e]" />
                   </Button>

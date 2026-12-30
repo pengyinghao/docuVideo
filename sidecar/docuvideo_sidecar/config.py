@@ -1,4 +1,5 @@
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -47,6 +48,10 @@ class Config:
         }
         if "DOCUVIDEO_PORT" not in os.environ and "DOCUVIDEO_SERVICE_PORT" in os.environ:
             values["port"] = int(os.environ["DOCUVIDEO_SERVICE_PORT"])
+        if "DOCUVIDEO_YT_DLP" not in os.environ:
+            venv_yt_dlp = Path(sys.executable).parent / "yt-dlp"
+            if venv_yt_dlp.is_file() and os.access(venv_yt_dlp, os.X_OK):
+                values["yt_dlp"] = str(venv_yt_dlp)
         root = models_root(values["models_dir"])
         values["models_dir"] = root
         values["piper_model"] = os.environ.get("DOCUVIDEO_PIPER_MODEL") or str(

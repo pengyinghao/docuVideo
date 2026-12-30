@@ -187,7 +187,7 @@ export function SidebarQuotaPanel({
             disabled={loading}
             aria-label="刷新 Codex 和 Gemini 剩余额度"
             title="立即刷新剩余额度"
-            className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-[#5a7280] transition-colors hover:bg-[#e3f3ed] hover:text-[#0b6b5c] disabled:opacity-50"
+            className="inline-flex h-[28px] w-[28px] cursor-pointer items-center justify-center rounded-[7px] text-[#5a7280] transition-colors hover:bg-[#e3f3ed] hover:text-[#0b6b5c] disabled:opacity-50"
           >
             <RefreshCw className={cn('h-3 w-3', loading && 'animate-spin')} />
           </button>

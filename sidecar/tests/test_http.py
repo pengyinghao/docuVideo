@@ -370,7 +370,7 @@ def test_search_and_style_tasks_use_ndjson_and_bind_paths(media, source, tmp_pat
     def runner(args, **kwargs):
         if args[0] == media.config.yt_dlp:
             assert args[-1] == "ytsearch25:keyword"
-            return b'{"id":"ABCDEFGHIJK","title":"candidate"}\n'
+            return b'{"id":"ABCDEFGHIJK","title":"candidate","duration":720}\n'
         return run(args, **kwargs)
 
     media.run = runner

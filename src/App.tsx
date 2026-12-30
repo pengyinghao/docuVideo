@@ -104,7 +104,6 @@ export function App() {
               <div className="flex shrink-0 items-center gap-2">
                 <Button
                   size="sm"
-                  className="h-[38px] px-3.5 text-[13px]"
                   onClick={() => store.setActivePage('settings')}
                 >
                   <Download className="h-3 w-3" />
@@ -113,7 +112,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => store.setModelBannerDismissed(true)}
-                  className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg text-[#8f6015] hover:bg-[#f7e7c5]"
+                  className="inline-flex h-[30px] w-[30px] cursor-pointer items-center justify-center rounded-[7px] text-[#8f6015] hover:bg-[#f7e7c5]"
                   aria-label="暂时关闭模型提醒"
                 >
                   <X className="h-4 w-4" />
@@ -442,8 +441,20 @@ export function App() {
             modelsMessage={store.modelsMessage}
             modelsLoading={store.modelsLoading}
             downloadingAll={store.downloadingAll}
+            upgradingRecommended={store.upgradingRecommended}
             isTauri={store.isTauri}
             appInfo={store.appInfo}
+            deviceInfo={store.deviceInfo}
+            referenceVideos={store.crawlTasks
+              .filter((t) => Boolean(t.filePath && t.filePath.trim()))
+              .sort((a, b) => (a.role === 'reference' ? -1 : b.role === 'reference' ? 1 : 0))
+              .map((t) => ({ id: t.id, title: t.title, filePath: t.filePath! }))}
+            recentlyInstalledModelIds={store.recentlyInstalledModelIds}
+            onlineModels={store.onlineModels}
+            onlineLoading={store.onlineLoading}
+            pullingTag={store.pullingTag}
+            comparingModels={store.comparingModels}
+            compareResult={store.compareResult}
             sidecarStatus={store.sidecarStatus}
             sidecarHealth={store.sidecarHealth}
             sidecarLogs={store.sidecarLogs}
@@ -454,12 +465,22 @@ export function App() {
             onRefreshModels={() => void store.refreshModels()}
             onDownloadModel={(id) => void store.downloadModel(id)}
             onDownloadAllMissing={() => void store.downloadAllMissingModels()}
+            onUpgradeRecommended={(ids) => void store.upgradeRecommendedModels(ids)}
             onCancelModelDownload={(id) => void store.cancelModelDownload(id)}
             onVerifyModel={(id) => void store.verifyModel(id)}
             onDeleteModel={(id) => void store.deleteModel(id)}
+            onDeleteModelsBatch={(ids) => void store.deleteModelsBatch(ids)}
             onSelectActiveModel={(role, id) => void store.selectActiveModel(role, id)}
+            onSwitchAndUninstallOld={(targets, oldIds) =>
+              void store.switchModelAndUninstallOld(targets, oldIds)
+            }
+            onDismissRecentlyInstalledModels={store.dismissRecentlyInstalledModels}
+            onFetchOnlineModels={(params) => void store.fetchOnlineModels(params)}
+            onPullOllamaModel={(tag) => void store.pullOllamaModel(tag)}
+            onCompareModels={(params) => void store.compareLocalModels(params)}
             onOpenModelsDir={() => void store.openModelsDir()}
             onChangeModelsDir={store.changeModelsDir}
+            onOpenExternalUrl={(url) => void store.openExternalUrl(url)}
             onClearCache={store.clearCache}
             onClearModelCache={store.clearModelCache}
             onStartSidecar={store.startSidecar}

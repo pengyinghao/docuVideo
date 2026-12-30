@@ -522,32 +522,32 @@ export function StyleTrainingPage({
         onValueChange={(v) => setTab((v as StyleHubTab) || 'videos')}
         className="space-y-4"
       >
-        <TabsList className="w-fit flex-wrap gap-1.5">
-          <TabsTrigger value="videos" className="h-[44px] px-5 text-[14px]">
-            <FileVideo className="h-4 w-4" />
+        <TabsList className="w-fit flex-wrap">
+          <TabsTrigger value="videos">
+            <FileVideo className="h-[15px] w-[15px]" />
             训练参考视频
-            <Badge variant="default" className="ml-1 px-2 py-0.5 text-xs tabular-nums">
+            <Badge variant="default" className="ml-0.5 px-1.5 py-0 text-[11px] tabular-nums">
               {usableSeeds.length}
             </Badge>
           </TabsTrigger>
-          <TabsTrigger value="discover" className="h-[44px] px-5 text-[14px]">
-            <Sparkles className="h-4 w-4" />
+          <TabsTrigger value="discover">
+            <Sparkles className="h-[15px] w-[15px]" />
             相似 YouTube 推荐
-            <Badge variant="neutral" className="ml-1 px-2 py-0.5 text-xs tabular-nums">
+            <Badge variant="neutral" className="ml-0.5 px-1.5 py-0 text-[11px] tabular-nums">
               {similarCandidates.length}
             </Badge>
           </TabsTrigger>
-          <TabsTrigger value="pool" className="h-[44px] px-5 text-[14px]">
-            <FolderOpen className="h-4 w-4" />
+          <TabsTrigger value="pool">
+            <FolderOpen className="h-[15px] w-[15px]" />
             素材池
-            <Badge variant="neutral" className="ml-1 px-2 py-0.5 text-xs tabular-nums">
+            <Badge variant="neutral" className="ml-0.5 px-1.5 py-0 text-[11px] tabular-nums">
               {poolTasks.length}
             </Badge>
           </TabsTrigger>
-          <TabsTrigger value="manual" className="h-[44px] px-5 text-[14px]">
-            <Search className="h-4 w-4" />
+          <TabsTrigger value="manual">
+            <Search className="h-[15px] w-[15px]" />
             手动搜索/链接
-            <Badge variant="neutral" className="ml-1 px-2 py-0.5 text-xs tabular-nums">
+            <Badge variant="neutral" className="ml-0.5 px-1.5 py-0 text-[11px] tabular-nums">
               {candidates.length}
             </Badge>
           </TabsTrigger>
@@ -667,7 +667,7 @@ export function StyleTrainingPage({
                           type="button"
                           onClick={() => toggleStylePath(seed.filePath)}
                           aria-label={isChecked ? `取消勾选 ${seed.label}` : `勾选 ${seed.label}`}
-                          className="inline-flex h-[36px] w-[36px] shrink-0 cursor-pointer items-center justify-center rounded-lg text-[#0a7c6b]"
+                          className="inline-flex h-[30px] w-[30px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-[#0a7c6b] hover:bg-[#e5f5ef]"
                         >
                           {isChecked ? (
                             <CheckSquare className="h-4 w-4" />
@@ -722,7 +722,7 @@ export function StyleTrainingPage({
                           aria-label={`播放 ${seed.label}`}
                           title="预览播放"
                           onClick={() => handlePreviewSeed(seed)}
-                          className="inline-flex h-[36px] w-[36px] shrink-0 cursor-pointer items-center justify-center rounded-lg text-[#617981] hover:bg-[#e5f5ef] hover:text-[#0a7c6b]"
+                          className="inline-flex h-[30px] w-[30px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-[#617981] hover:bg-[#e5f5ef] hover:text-[#0a7c6b]"
                         >
                           <Play className="h-3.5 w-3.5 fill-current" />
                         </button>
@@ -733,7 +733,7 @@ export function StyleTrainingPage({
                             title="删除此项目视频"
                             onClick={() => handleDeleteFromSeed(seed)}
                             disabled={isTraining}
-                            className="inline-flex h-[36px] w-[36px] shrink-0 cursor-pointer items-center justify-center rounded-lg text-[#99aeb4] hover:bg-[#feeeee] hover:text-[#b33838]"
+                            className="inline-flex h-[30px] w-[30px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-[#99aeb4] hover:bg-[#feeeee] hover:text-[#b33838]"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
@@ -750,7 +750,7 @@ export function StyleTrainingPage({
                               )
                             }}
                             disabled={isTraining}
-                            className="inline-flex h-[36px] w-[36px] shrink-0 cursor-pointer items-center justify-center rounded-lg text-[#99aeb4] hover:bg-[#feeeee] hover:text-[#b33838]"
+                            className="inline-flex h-[30px] w-[30px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-[#99aeb4] hover:bg-[#feeeee] hover:text-[#b33838]"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
@@ -821,21 +821,21 @@ export function StyleTrainingPage({
                 </span>
                 <div className="flex items-center gap-2">
                   <Button
-                    size="lg"
+                    size="default"
                     onClick={() => void onStartTraining(sampleText, selectedStylePaths)}
                     disabled={!canStartTraining}
-                    className="min-w-[144px]"
+                    className="min-w-[132px]"
                   >
                     {isTraining ? (
                       <Loader2 className="h-4 w-4 animate-spin" />
                     ) : (
-                      <Play className="h-4 w-4 fill-current" />
+                      <Play className="h-3.5 w-3.5 fill-current" />
                     )}
                     {isTraining ? '分析中...' : '开始风格分析'}
                   </Button>
                   <Button
                     variant="secondary"
-                    size="lg"
+                    size="default"
                     onClick={onViewLatestResult}
                     disabled={!activeStyleProfile}
                   >
@@ -924,7 +924,7 @@ export function StyleTrainingPage({
                   <button
                     type="button"
                     onClick={() => setShowStyleHistory((v) => !v)}
-                    className="flex min-h-[40px] w-full cursor-pointer items-center justify-between text-[13px] font-semibold text-[#46616e] hover:text-[#173342]"
+                    className="flex min-h-[32px] w-full cursor-pointer items-center justify-between text-[12.5px] font-semibold text-[#46616e] hover:text-[#173342]"
                   >
                     <span className="inline-flex items-center gap-1.5">
                       <History className="h-3.5 w-3.5 text-[#0a7c6b]" />

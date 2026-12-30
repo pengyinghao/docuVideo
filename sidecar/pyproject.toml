@@ -2,7 +2,7 @@
 name = "docuvideo-sidecar"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["requests>=2.34.2,<3", "urllib3>=2.2,<3", "pypinyin==0.56.0"]
+dependencies = ["requests>=2.34.2,<3", "urllib3>=2.2,<3", "pypinyin==0.56.0", "yt-dlp[default]>=2026.12.12"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10"]

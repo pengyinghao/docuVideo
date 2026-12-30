@@ -175,10 +175,10 @@ export const VideoPreviewStage = React.memo(function VideoPreviewStage({
               <button
                 type="button"
                 onClick={onTogglePlay}
-                className="absolute left-1/2 top-1/2 z-10 flex h-12 w-12 -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full bg-black/45 text-white ring-2 ring-white/75 backdrop-blur-xs transition-transform hover:scale-105 hover:bg-[#0e9f8a]/85"
+                className="absolute left-1/2 top-1/2 z-10 flex h-[40px] w-[40px] -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full bg-black/50 text-white ring-2 ring-white/75 backdrop-blur-xs transition-transform hover:scale-105 hover:bg-[#0e9f8a]/85"
                 aria-label="播放视频"
               >
-                <Play className="h-5 w-5 fill-current pl-0.5" />
+                <Play className="h-4 w-4 fill-current pl-0.5" />
               </button>
             )}
 
@@ -223,13 +223,13 @@ export const VideoPreviewStage = React.memo(function VideoPreviewStage({
             <button
               type="button"
               onClick={onTogglePlay}
-              className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full bg-[#173342] text-white transition-colors hover:bg-[#0e9f8a]"
+              className="flex h-[34px] w-[34px] cursor-pointer items-center justify-center rounded-full bg-[#173342] text-white transition-colors hover:bg-[#0e9f8a]"
               aria-label={isPlaying ? '暂停' : '播放'}
             >
               {isPlaying ? (
-                <Pause className="h-4 w-4" />
+                <Pause className="h-3.5 w-3.5" />
               ) : (
-                <Play className="h-4 w-4 fill-current pl-0.5" />
+                <Play className="h-3.5 w-3.5 fill-current pl-0.5" />
               )}
             </button>
             <span className="text-xs font-semibold text-[#173342] tabular-nums">
@@ -244,7 +244,7 @@ export const VideoPreviewStage = React.memo(function VideoPreviewStage({
             <button
               type="button"
               onClick={onToggleSubtitles}
-              className={`inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] font-semibold transition-colors ${
+              className={`inline-flex h-[32px] cursor-pointer items-center gap-1.5 rounded-full px-3 text-[12px] font-semibold transition-colors ${
                 showSubtitles
                   ? 'bg-[#ddf3ec] text-[#0b6b5c]'
                   : 'bg-white text-[#7a929e] ring-1 ring-[#d7e6df]'
@@ -267,7 +267,7 @@ export const VideoPreviewStage = React.memo(function VideoPreviewStage({
             <button
               type="button"
               onClick={handleFullscreen}
-              className="inline-flex h-[36px] w-[36px] cursor-pointer items-center justify-center rounded-lg text-[#5a7280] hover:bg-white hover:text-[#173342]"
+              className="inline-flex h-[30px] w-[30px] cursor-pointer items-center justify-center rounded-[7px] text-[#5a7280] hover:bg-white hover:text-[#173342]"
               aria-label="全屏预览"
             >
               <Maximize2 className="h-3.5 w-3.5" />
@@ -296,7 +296,7 @@ export const VideoPreviewStage = React.memo(function VideoPreviewStage({
             <button
               type="button"
               onClick={onToggleOriginalMuted}
-              className="inline-flex h-[36px] w-[36px] shrink-0 cursor-pointer items-center justify-center rounded-lg text-[#5a7280] hover:bg-white/60 hover:text-[#0e9f8a]"
+              className="inline-flex h-[28px] w-[28px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-[#5a7280] hover:bg-white/60 hover:text-[#0e9f8a]"
               aria-label={originalMuted ? '开启原声' : '静音原声'}
             >
               {originalMuted ? (

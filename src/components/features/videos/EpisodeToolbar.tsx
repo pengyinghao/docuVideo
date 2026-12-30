@@ -63,7 +63,7 @@ export function EpisodeToolbar({
         </Button>
 
         <DropdownMenu>
-          <DropdownMenuTrigger className="inline-flex h-[42px] cursor-pointer items-center gap-2 rounded-[8px] border border-[#d7e6df] bg-white px-4 text-sm font-medium text-[#173342] outline-none transition-[border-color,background-color,color,box-shadow] duration-200 hover:border-[#26b8a0] hover:text-[#0b6b5c] focus-visible:border-[#0e9f8a] focus-visible:shadow-[0_0_0_2px_rgba(14,159,138,0.12)] data-[popup-open]:border-[#0e9f8a] data-[popup-open]:shadow-[0_0_0_2px_rgba(14,159,138,0.12)]">
+          <DropdownMenuTrigger className="inline-flex h-[36px] cursor-pointer items-center gap-2 rounded-[8px] border border-[#d5e5de] bg-white px-3.5 text-[13.5px] font-medium text-[#173342] outline-none transition-[border-color,background-color,color,box-shadow] duration-200 hover:border-[#26b8a0] hover:text-[#0b6b5c] focus-visible:border-[#0e9f8a] focus-visible:shadow-[0_0_0_2px_rgba(14,159,138,0.12)] data-[popup-open]:border-[#0e9f8a] data-[popup-open]:shadow-[0_0_0_2px_rgba(14,159,138,0.12)]">
             <ArrowLeftRight className="h-3.5 w-3.5 text-[#0e9f8a]" />
             <span>跨分类移动</span>
             <ChevronDown className="h-3.5 w-3.5 text-[#7a929e]" />

@@ -491,3 +491,227 @@ def test_model_disk_preflight_does_not_contact_server(tmp_path, weights, monkeyp
         models.download_model("tiny", tmp_path)
     assert error.value.code == "DISK_FULL"
     assert not control["ranges"]
+
+
+def test_manifest_contains_hardware_tiers_and_8b_14b_upgrades():
+    by_id = {m["id"]: m for m in models.manifest()}
+    assert {"qwen3-vl-8b", "qwen3-8b", "qwen3-14b"} <= set(by_id)
+    assert by_id["qwen3-vl-8b"]["role"] == "vlm" and by_id["qwen3-vl-8b"]["tier"] > by_id["qwen3-vl-4b"]["tier"]
+    assert by_id["qwen3-8b"]["role"] == "llm" and by_id["qwen3-8b"]["tier"] > by_id["qwen3-4b"]["tier"]
+    assert by_id["qwen3-14b"]["role"] == "llm" and by_id["qwen3-14b"]["tier"] > by_id["qwen3-8b"]["tier"]
+    for entry in by_id.values():
+        assert isinstance(entry.get("minMemoryGb"), int) and entry["minMemoryGb"] >= 4
+        assert isinstance(entry.get("recommendedMemoryGb"), int) and entry["recommendedMemoryGb"] >= entry["minMemoryGb"]
+        assert isinstance(entry.get("tier"), int) and entry["tier"] >= 1
+
+
+def test_discover_local_ollama_models_classifies_vision_and_completion(tmp_path, monkeypatch):
+    root = tmp_path / "models"
+    store = root / "ollama"
+    for tag in ("qwen2.5vl:7b", "deepseek-r1:8b", "docuvideo-qwen3-vl:2b", "cloud-only:cloud"):
+        name, version = tag.split(":")
+        marker = store / "manifests/registry.ollama.ai/library" / name / version
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("{}", encoding="utf-8")
+
+    class FakeOllama(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            assert self.path == "/api/tags"
+            body = json.dumps({"models": [
+                {"name": "qwen2.5vl:7b", "size": 5_500_000_000, "details": {"parameter_size": "7B", "quantization_level": "Q4_K_M"}},
+                {"name": "deepseek-r1:8b", "size": 4_900_000_000, "details": {"parameter_size": "8B", "quantization_level": "Q4_K_M"}},
+                {"name": "docuvideo-qwen3-vl:2b", "size": 1_900_000_000},
+                {"name": "cloud-only:cloud", "size": 100},
+            ]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            assert self.path == "/api/show"
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            caps = ["completion", "vision"] if req["model"] == "qwen2.5vl:7b" else ["completion"]
+            body = json.dumps({"capabilities": caps}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with serving(ThreadingHTTPServer(("127.0.0.1", 0), FakeOllama)) as url:
+        monkeypatch.setenv("DOCUVIDEO_OLLAMA_URL", url)
+        listing = models.list_models(root)
+    discovered = {m["id"]: m for m in listing["models"] if m.get("discovered")}
+    assert set(discovered) == {"ollama:qwen2.5vl:7b", "ollama:deepseek-r1:8b"}
+    assert discovered["ollama:qwen2.5vl:7b"]["role"] == "vlm"
+    assert discovered["ollama:qwen2.5vl:7b"]["ollamaModel"] == "qwen2.5vl:7b"
+    assert discovered["ollama:qwen2.5vl:7b"]["installed"] is True
+    assert discovered["ollama:deepseek-r1:8b"]["role"] == "llm"
+    assert discovered["ollama:deepseek-r1:8b"]["minMemoryGb"] >= 8
+
+
+def test_discover_online_models_merges_ollama_and_hf_with_memory_fit(tmp_path, monkeypatch):
+    def fake_hf(role, query, limit=8):
+        return ([{
+            "id": "online:hf:Qwen/Qwen4-VL-7B-GGUF",
+            "role": "vlm",
+            "name": "Qwen4-VL-7B-GGUF",
+            "source": "huggingface",
+            "ollamaTag": "hf.co/Qwen/Qwen4-VL-7B-GGUF",
+            "repoId": "Qwen/Qwen4-VL-7B-GGUF",
+            "url": "https://huggingface.co/Qwen/Qwen4-VL-7B-GGUF",
+            "summary": "Live HF test",
+            "estimatedBytes": 5_500_000_000,
+            "minMemoryGb": 16,
+            "recommendedMemoryGb": 24,
+            "tier": 3,
+            "capabilities": ["vision", "gguf"],
+            "license": "apache-2.0",
+            "downloads": 12345,
+            "likes": 99,
+            "lastModified": "2026-12-30T00:00:00Z",
+        }], True)
+
+    monkeypatch.setattr(models, "_fetch_hf_online_models", fake_hf)
+    res = models.discover_online_models(tmp_path / "models", role="vlm", memory_gb=24)
+    assert res["onlineReachable"] is True
+    by_id = {m["id"]: m for m in res["models"]}
+    assert "online:ollama:qwen3-vl:8b" in by_id
+    assert by_id["online:ollama:qwen3-vl:8b"]["fitLevel"] == "recommended"
+    assert by_id["online:ollama:qwen3-vl:8b"]["canRun"] is True
+    assert by_id["online:ollama:qwen3-vl:32b"]["fitLevel"] == "insufficient"
+    assert by_id["online:ollama:qwen3-vl:32b"]["canRun"] is False
+    assert "online:hf:Qwen/Qwen4-VL-7B-GGUF" in by_id
+    assert by_id["online:hf:Qwen/Qwen4-VL-7B-GGUF"]["fitLevel"] == "recommended"
+
+
+def test_pull_ollama_model_streams_progress_and_classifies_vision(tmp_path, monkeypatch):
+    root = tmp_path / "models"
+    store = root / "ollama"
+    store.mkdir(parents=True)
+
+    class FakeOllamaPull(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_HEAD(self):
+            # Verify nonce blob exists in store
+            if self.path.startswith("/api/blobs/sha256:"):
+                digest = self.path.rsplit(":", 1)[1]
+                exists = (store / "blobs" / f"sha256-{digest}").is_file()
+                self.send_response(200 if exists else 404)
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_GET(self):
+            if self.path == "/api/tags":
+                body = json.dumps({"models": [{"name": "gemma3:12b", "size": 8_100_000_000}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/api/pull":
+                assert req["model"] == "gemma3:12b"
+                lines = [
+                    json.dumps({"status": "pulling manifest"}),
+                    json.dumps({"status": "downloading", "completed": 500_000_000, "total": 1_000_000_000}),
+                    json.dumps({"status": "success"}),
+                ]
+                body = ("\n".join(lines) + "\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/api/show":
+                body = json.dumps({"capabilities": ["completion", "vision"]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    events_seen = []
+    with serving(ThreadingHTTPServer(("127.0.0.1", 0), FakeOllamaPull)) as url:
+        monkeypatch.setenv("DOCUVIDEO_OLLAMA_URL", url)
+        result = models.pull_ollama_model("gemma3:12b", root, progress_cb=lambda *e: events_seen.append(e))
+    assert result["modelId"] == "ollama:gemma3:12b"
+    assert result["role"] == "vlm"
+    assert result["installed"] is True
+    assert result["totalBytes"] == 8_100_000_000
+    assert any(pct >= 50 for _, pct, _ in events_seen)
+
+
+def test_compare_local_models_runs_both_models_sequentially(tmp_path, media, monkeypatch):
+    root = tmp_path / "models"
+    store = root / "ollama"
+    for tag in ("qwen3:4b", "qwen3:8b"):
+        name, ver = tag.split(":")
+        marker = store / "manifests/registry.ollama.ai/library" / name / ver
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("{}", encoding="utf-8")
+
+    chat_calls = []
+
+    class FakeOllamaCompare(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({"models": [
+                {"name": "qwen3:4b", "size": 2_500_000_000},
+                {"name": "qwen3:8b", "size": 5_000_000_000},
+            ]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/api/show":
+                body = json.dumps({"capabilities": ["completion"]}).encode()
+            elif self.path == "/api/chat":
+                chat_calls.append((req["model"], req.get("keep_alive")))
+                body = json.dumps({"message": {"content": f"解说输出来自 {req['model']}"}}).encode()
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with serving(ThreadingHTTPServer(("127.0.0.1", 0), FakeOllamaCompare)) as url:
+        monkeypatch.setenv("DOCUVIDEO_OLLAMA_URL", url)
+        res = models.compare_local_models(media, root, {
+            "role": "llm",
+            "modelA": "ollama:qwen3:4b",
+            "modelB": "ollama:qwen3:8b",
+            "sampleText": "重卡维修现场实拍",
+        })
+    assert chat_calls == [("qwen3:4b", "0"), ("qwen3:8b", "60s")]
+    assert res["modelA"]["output"] == "解说输出来自 qwen3:4b"
+    assert res["modelB"]["output"] == "解说输出来自 qwen3:8b"
+    assert res["modelA"]["error"] is None and res["modelB"]["error"] is None

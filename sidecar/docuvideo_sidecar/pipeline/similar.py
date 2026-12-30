@@ -11,7 +11,8 @@ from ..contracts import MAX_REFERENCE_PATHS, validate_reference_suffix
 from ..errors import SidecarError, require
 from ..lifecycle import task_scratch
 from ..runner import check_cancel
-from .ingest import HAN, chinese_filter_summary, exclude_chinese_option, search_exclusions
+from .ingest import (HAN, chinese_filter_summary, exclude_chinese_option,
+                     min_duration_option, min_duration_summary, search_exclusions)
 from .parallel import concurrency, ordered_analysis, representatives
 from .providers import infer_with_cancel
 
@@ -344,8 +345,9 @@ def speech_queries(media, asr, seeds, work, notes, sample_elapsed, progress, can
     return queries
 
 
-def recall(ingest, queries, excluded, notes, progress, cancel, *, reserve=25, exclude_chinese=True, limit=10):
-    results, failures, matches, filtered, chinese_ids = [], [], {}, set(), set()
+def recall(ingest, queries, excluded, notes, progress, cancel, *, reserve=25, exclude_chinese=True,
+           limit=10, min_duration=0):
+    results, failures, matches, filtered, chinese_ids, short_ids = [], [], {}, set(), set(), set()
     for index, query in enumerate(queries):
         check_cancel(cancel)
         remaining = cancel.end - monotonic() - reserve
@@ -355,8 +357,9 @@ def recall(ingest, queries, excluded, notes, progress, cancel, *, reserve=25, ex
         try:
             response = ingest.search(query, max(10, limit), cancel_event=cancel, excluded=excluded,
                                      timeout=min(12, remaining), exclude_chinese=exclude_chinese,
-                                     report_ids=True)
+                                     report_ids=True, min_duration_sec=min_duration)
             chinese_ids.update(response.get("excludedChineseIds", []))
+            short_ids.update(response.get("excludedShortIds", []))
             batch = response["candidates"]
             filtered.update(response.get("excludedIds", []))
             results.append(batch)
@@ -377,10 +380,20 @@ def recall(ingest, queries, excluded, notes, progress, cancel, *, reserve=25, ex
     candidates = {}
     for row in zip_longest(*results):
         for candidate in row:
-            if candidate is not None and len(candidates) < 30:
-                candidates.setdefault(candidate["id"], candidate)
+            if candidate is None:
+                continue
+            cid = candidate["id"]
+            if min_duration:
+                dur = candidate.get("durationSec")
+                if type(dur) not in (int, float) or dur < min_duration:
+                    short_ids.add(cid)
+                    continue
+            if cid in chinese_ids:
+                continue
+            if len(candidates) < 30:
+                candidates.setdefault(cid, candidate)
     return ([candidate | {"matchedQueries": matches[key]} for key, candidate in candidates.items()
-             if key not in chinese_ids], sorted(filtered), len(chinese_ids))
+             if key not in chinese_ids], sorted(filtered), len(chinese_ids), len(short_ids))
 
 
 def thumbnail(media, candidate_id, path, cancel):
@@ -560,6 +573,7 @@ def _find_similar(media, ingest, payload, vlm, asr, progress, cancel):
     require(isinstance(supplied, list) and len(supplied) <= 8 and all(valid_query(q) for q in supplied),
             "queries must contain at most eight valid search queries")
     exclude_chinese = exclude_chinese_option(payload)
+    min_duration = min_duration_option(payload)
     for key in ("useModel", "allowFallback"):
         require(key not in payload or type(payload[key]) is bool, f"{key} must be boolean")
     use_model, allow_fallback = payload.get("useModel", True), payload.get("allowFallback", True)
@@ -618,10 +632,13 @@ def _find_similar(media, ingest, payload, vlm, asr, progress, cancel):
         timings["analyze"] = round((monotonic() - start) * 1000)
         start = monotonic()
         progress("search", 30, "Searching YouTube metadata")
-        candidates, filtered, chinese_count = recall(
+        candidates, filtered, chinese_count, short_count = recall(
             ingest, queries, excluded, notes, progress, cancel,
-            reserve=RANK_RESERVE + THUMB_RESERVE if model else 25, exclude_chinese=exclude_chinese, limit=limit)
+            reserve=RANK_RESERVE + THUMB_RESERVE if model else 25, exclude_chinese=exclude_chinese,
+            limit=limit, min_duration=min_duration)
         notes.extend(chinese_filter_summary(chinese_count)["notes"])
+        if min_duration:
+            notes.extend(min_duration_summary(short_count, min_duration)["notes"])
         timings["search"] = round((monotonic() - start) * 1000)
         start = monotonic()
         progress("rerank", 60, "Comparing candidate evidence")
@@ -640,7 +657,8 @@ def _find_similar(media, ingest, payload, vlm, asr, progress, cancel):
     reference.update({key: analysis[key] for key in ("topics", "visualStyleNotes") if key in analysis})
     result = {"reference": reference, "seeds": summaries, "references": summaries, "skippedSeeds": skipped,
               "queries": queries, "candidates": ranked, "method": method,
-              "usedFallback": not analysis or method != "vlm", "excludedChineseCount": chinese_count, "notes": notes, "timingsMs": timings}
+              "usedFallback": not analysis or method != "vlm", "excludedChineseCount": chinese_count, "excludedShortCount": short_count if min_duration else 0,
+              "minDurationSec": min_duration, "notes": notes, "timingsMs": timings}
     if excluded:
         result.update(excludedCount=len(filtered), excludedIds=filtered)
     return result

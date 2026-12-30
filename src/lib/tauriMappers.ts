@@ -741,6 +741,10 @@ export function mapModelItemFromRust(m: ModelItem): LocalModelItem {
     errorMessage: m.errorMessage ?? undefined,
     taskId: m.taskId ?? null,
     active: Boolean(m.active),
+    minMemoryGb: m.minMemoryGb ?? null,
+    recommendedMemoryGb: m.recommendedMemoryGb ?? null,
+    tier: m.tier ?? null,
+    discovered: Boolean(m.discovered),
   }
 }
 

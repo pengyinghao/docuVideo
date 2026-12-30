@@ -1369,7 +1369,7 @@ describe('major revamp: 6-item nav, auto seeds, delete helpers, export checklist
     assert.ok(!navMatch[0].includes("label: '素材中心'"), 'Standalone 素材中心 nav item must be removed')
   })
 
-  it('removes manual review UI and enforces >=36px button and >=42px tab trigger heights', () => {
+  it('removes manual review UI and enforces calibrated desktop button, tab, and input heights', () => {
     const manualCardExists = fs.existsSync(
       new URL('../components/features/style/StyleManualReviewCard.tsx', import.meta.url)
     )
@@ -1386,17 +1386,44 @@ describe('major revamp: 6-item nav, auto seeds, delete helpers, export checklist
       new URL('../components/ui/button.tsx', import.meta.url),
       'utf8'
     )
-    assert.ok(buttonSrc.includes("xs: 'h-[36px]"), 'Button xs must be 36px (explicit px; root font-size is 14px)')
-    assert.ok(buttonSrc.includes("sm: 'h-[40px]"), 'Button sm must be 40px')
-    assert.ok(buttonSrc.includes("default: 'h-[44px]"), 'Button default must be 44px')
-    assert.ok(buttonSrc.includes("lg: 'h-[48px]"), 'Button lg must be 48px')
-    assert.ok(buttonSrc.includes("icon: 'h-[38px] w-[38px]"), 'Button icon must be 38x38')
+    assert.ok(buttonSrc.includes("xs: 'h-[28px]"), 'Button xs must be 28px (explicit px; root font-size is 14px)')
+    assert.ok(buttonSrc.includes("sm: 'h-[32px]"), 'Button sm must be 32px')
+    assert.ok(buttonSrc.includes("default: 'h-[36px]"), 'Button default must be 36px')
+    assert.ok(buttonSrc.includes("lg: 'h-[40px]"), 'Button lg must be 40px')
+    assert.ok(buttonSrc.includes("icon: 'h-[32px] w-[32px]"), 'Button icon must be 32x32')
+    assert.ok(!buttonSrc.includes('h-[44px]') && !buttonSrc.includes('h-[48px]'), 'No oversized 44/48px buttons')
 
     const tabsSrc = fs.readFileSync(
       new URL('../components/ui/tabs.tsx', import.meta.url),
       'utf8'
     )
-    assert.ok(tabsSrc.includes('h-[42px]'), 'TabsTrigger must be >= 42px tall')
+    assert.ok(tabsSrc.includes('h-[36px]'), 'TabsTrigger must be 36px tall')
+
+    const inputSrc = fs.readFileSync(
+      new URL('../components/ui/input.tsx', import.meta.url),
+      'utf8'
+    )
+    assert.ok(inputSrc.includes("small: 'h-[32px]"), 'Input small must be 32px')
+    assert.ok(inputSrc.includes("middle: 'h-[36px]"), 'Input middle must be 36px')
+    assert.ok(inputSrc.includes("large: 'h-[40px]"), 'Input large must be 40px')
+
+    const selectSrc = fs.readFileSync(
+      new URL('../components/ui/select.tsx', import.meta.url),
+      'utf8'
+    )
+    assert.ok(selectSrc.includes("small: 'h-[32px]"), 'Select small must be 32px')
+    assert.ok(selectSrc.includes("middle: 'h-[36px]"), 'Select middle must be 36px')
+    assert.ok(selectSrc.includes("large: 'h-[40px]"), 'Select large must be 40px')
+    assert.ok(selectSrc.includes('min-h-[32px]'), 'SelectItem min-h must be 32px')
+
+    const sidebarSrc = fs.readFileSync(
+      new URL('../components/layout/SidebarNav.tsx', import.meta.url),
+      'utf8'
+    )
+    assert.ok(sidebarSrc.includes('DocuVideoLogo'), 'SidebarNav must use redesigned DocuVideoLogo')
+    assert.ok(sidebarSrc.includes('DocuVideo'), 'SidebarNav brand title must be DocuVideo')
+    assert.ok(!sidebarSrc.includes('AI视频二次创作系统'), 'Old brand title must be removed')
+    assert.ok(!sidebarSrc.includes('让好内容更有价值'), 'Brand subtitle must be removed')
   })
 
   it('collects all real project videos across statuses up to 50 and validates task deletion helpers', () => {

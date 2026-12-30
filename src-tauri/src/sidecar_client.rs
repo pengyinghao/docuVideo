@@ -3,7 +3,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult, ErrorCode};
-use crate::model_manager::ModelsListResponse;
+use crate::model_manager::{ModelCompareResult, ModelsListResponse, OnlineModelsResponse};
 use crate::models::CandidatePreviewResult;
 use crate::repo::validate_loopback_http_url;
 use crate::sidecar::{SidecarHealth, SidecarManager};
@@ -176,6 +176,73 @@ impl SidecarClient {
         resp.json::<ModelsListResponse>()
             .await
             .map_err(|e| AppError::sidecar_unavailable(format!("Invalid /models JSON: {e}")))
+    }
+
+    pub async fn discover_online_models(
+        &self,
+        role: Option<&str>,
+        query: Option<&str>,
+        memory_gb: Option<u32>,
+    ) -> AppResult<OnlineModelsResponse> {
+        let mut params: Vec<String> = Vec::new();
+        if let Some(r) = role.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(format!("role={}", url_encode_segment(r)));
+        }
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(format!("q={}", url_encode_segment(q)));
+        }
+        if let Some(mem) = memory_gb {
+            params.push(format!("memoryGb={mem}"));
+        }
+        let url = if params.is_empty() {
+            format!("{}/models/online", self.base_url)
+        } else {
+            format!("{}/models/online?{}", self.base_url, params.join("&"))
+        };
+        let resp = self
+            .preview_http
+            .get(&url)
+            .header(SIDECAR_TOKEN_HEADER, &self.token)
+            .send()
+            .await
+            .map_err(|e| {
+                AppError::sidecar_unavailable(format!("联网模型发现接口 /models/online 不可达：{e}"))
+            })?;
+        if !resp.status().is_success() {
+            return Err(parse_http_error(resp).await);
+        }
+        resp.json::<OnlineModelsResponse>()
+            .await
+            .map_err(|e| AppError::sidecar_unavailable(format!("无效的 /models/online 响应：{e}")))
+    }
+
+    pub async fn compare_local_models(
+        &self,
+        payload: serde_json::Value,
+    ) -> AppResult<ModelCompareResult> {
+        let url = format!("{}/models/compare", self.base_url);
+        let resp = self
+            .stream_http
+            .post(&url)
+            .header(SIDECAR_TOKEN_HEADER, &self.token)
+            .header("Content-Type", "application/json")
+            .timeout(Duration::from_secs(180))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    AppError::new(ErrorCode::ProcessTimeout, format!("双模型对比试跑超时：{e}"))
+                } else {
+                    AppError::sidecar_unavailable(format!("无法连接对比接口 /models/compare：{e}"))
+                }
+            })?;
+        if !resp.status().is_success() {
+            return Err(parse_http_error(resp).await);
+        }
+        resp.json::<ModelCompareResult>()
+            .await
+            .map_err(|e| AppError::sidecar_unavailable(format!("无效的 /models/compare 响应：{e}")))
     }
 
     pub async fn resolve_preview(

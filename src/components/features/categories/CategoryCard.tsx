@@ -36,7 +36,7 @@ export function CategoryCard({ category, onEnter, onEdit, onDelete }: CategoryCa
                 }}
                 aria-label={`编辑分类 ${category.name}`}
                 title="编辑分类"
-                className="flex h-[36px] w-[36px] cursor-pointer items-center justify-center rounded-lg bg-[#173342]/75 text-white backdrop-blur-xs transition-colors hover:bg-[var(--primary)]"
+                className="flex h-[30px] w-[30px] cursor-pointer items-center justify-center rounded-[7px] bg-[#173342]/75 text-white backdrop-blur-xs transition-colors hover:bg-[var(--primary)]"
               >
                 <Pencil className="h-3.5 w-3.5" />
               </button>
@@ -50,7 +50,7 @@ export function CategoryCard({ category, onEnter, onEdit, onDelete }: CategoryCa
                 }}
                 aria-label={`删除分类 ${category.name}`}
                 title="删除分类"
-                className="flex h-[36px] w-[36px] cursor-pointer items-center justify-center rounded-lg bg-[#173342]/75 text-white backdrop-blur-xs transition-colors hover:bg-[var(--destructive)]"
+                className="flex h-[30px] w-[30px] cursor-pointer items-center justify-center rounded-[7px] bg-[#173342]/75 text-white backdrop-blur-xs transition-colors hover:bg-[var(--destructive)]"
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
@@ -86,9 +86,9 @@ export function CategoryCard({ category, onEnter, onEdit, onDelete }: CategoryCa
 
         <Button
           variant="pill"
-          size="lg"
+          size="default"
           onClick={() => onEnter(category.id)}
-          className="mt-6 w-full"
+          className="mt-5 w-full"
         >
           进入分类
         </Button>

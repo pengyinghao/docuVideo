@@ -327,3 +327,127 @@ def test_preview_can_resolve_progressive_mp4_with_android_vr(server, monkeypatch
         assert get_json(base, "/preview", {"videoId": VIDEO})["streamUrl"] == STREAM
     assert len(calls) == 3
     assert "youtube:player_client=android" in calls[1]
+
+
+def test_preview_proxy_chunks_large_wkwebview_requests_and_options(server, monkeypatch):
+    from docuvideo_sidecar.pipeline import preview
+
+    monkeypatch.setattr(server.media, "run", lambda *_args, **_kwargs: output())
+    monkeypatch.setattr(preview, "CHUNK_SIZE", 1024)
+    payload = bytes(i % 251 for i in range(2500))
+    upstream_ranges = []
+
+    class ChunkedUpstream(io.BytesIO):
+        def __init__(self, data, start, end, total, status=206):
+            super().__init__(data)
+            self.status = status
+            self.headers = {
+                "Content-Type": "video/mp4",
+                "Content-Length": str(len(data)),
+                "Content-Range": f"bytes {start}-{end}/{total}",
+                "Accept-Ranges": "bytes",
+                "ETag": '"chunked-etag"',
+            }
+
+    def open_stream(url, headers, method):
+        rng = headers.get("Range")
+        upstream_ranges.append((method, rng))
+        # Simulate googlevideo 403 on missing Range or Range > CHUNK_SIZE
+        if not rng:
+            raise HTTPError(url, 403, "forbidden", {}, io.BytesIO(b""))
+        m = re.fullmatch(r"bytes=(\d+)-(\d+)", rng)
+        assert m, f"expected bounded upstream range, got {rng}"
+        start, end = int(m.group(1)), int(m.group(2))
+        if end - start + 1 > 1024:
+            raise HTTPError(url, 403, "range too large", {}, io.BytesIO(b""))
+        if start >= len(payload):
+            raise HTTPError(url, 416, "out of range", {}, io.BytesIO(b""))
+        clamped_end = min(end, len(payload) - 1)
+        data = b"" if method == "HEAD" else payload[start:clamped_end + 1]
+        return ChunkedUpstream(data, start, clamped_end, len(payload))
+
+    monkeypatch.setattr(preview, "open_stream", open_stream)
+    with serving(server) as base:
+        proxy = get_json(base, "/preview", {"videoId": VIDEO})["proxyUrl"]
+
+        # CORS preflight OPTIONS
+        with urlopen(Request(proxy, method="OPTIONS"), timeout=5) as resp:
+            assert resp.status == 204
+            assert resp.headers["Access-Control-Allow-Origin"] == "*"
+            assert "Range" in resp.headers["Access-Control-Allow-Headers"]
+
+        # WKWebView whole-file Range: bytes=0-2499 -> 3 chunks of <=1024 bytes
+        upstream_ranges.clear()
+        with urlopen(Request(proxy, headers={"Range": "bytes=0-2499"}), timeout=5) as resp:
+            assert resp.status == 206
+            assert resp.headers["Content-Range"] == "bytes 0-2499/2500"
+            assert resp.headers["Content-Length"] == "2500"
+            assert resp.headers["Accept-Ranges"] == "bytes"
+            assert resp.headers["ETag"] == '"chunked-etag"'
+            assert resp.headers["Cross-Origin-Resource-Policy"] == "cross-origin"
+            assert resp.read() == payload
+        assert upstream_ranges == [
+            ("GET", "bytes=0-1023"),
+            ("GET", "bytes=1024-2047"),
+            ("GET", "bytes=2048-2499"),
+        ]
+
+        # Open-ended Range: bytes=1100-
+        upstream_ranges.clear()
+        with urlopen(Request(proxy, headers={"Range": "bytes=1100-"}), timeout=5) as resp:
+            assert resp.status == 206
+            assert resp.headers["Content-Range"] == "bytes 1100-2499/2500"
+            assert resp.read() == payload[1100:]
+        assert upstream_ranges == [("GET", "bytes=1100-2123"), ("GET", "bytes=2124-2499")]
+
+        # Full GET without Range -> 200 OK via chunked upstream Range requests
+        upstream_ranges.clear()
+        with urlopen(Request(proxy), timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers["Content-Length"] == "2500"
+            assert resp.read() == payload
+        assert len(upstream_ranges) == 3
+
+        # Suffix Range: bytes=-400
+        with urlopen(Request(proxy, headers={"Range": "bytes=-400"}), timeout=5) as resp:
+            assert resp.status == 206
+            assert resp.headers["Content-Range"] == "bytes 2100-2499/2500"
+            assert resp.read() == payload[-400:]
+
+        # HEAD without Range
+        with urlopen(Request(proxy, method="HEAD"), timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers["Content-Length"] == "2500"
+            assert resp.read() == b""
+
+        # Out-of-range -> 416
+        with pytest.raises(HTTPError) as err:
+            urlopen(Request(proxy, headers={"Range": "bytes=9999-"}), timeout=5)
+        assert err.value.code == 416
+
+
+def test_preview_proxy_follows_safe_redirect_and_blocks_unsafe(server, monkeypatch):
+    from docuvideo_sidecar.pipeline import preview
+
+    monkeypatch.setattr(server.media, "run", lambda *_args, **_kwargs: output())
+    redirect_target = ["https://rr2---sn-alt.googlevideo.com/videoplayback?itag=18"]
+
+    class OkStream(io.BytesIO):
+        status = 206
+        headers = {"Content-Type": "video/mp4", "Content-Length": "4",
+                   "Content-Range": "bytes 0-3/100", "Accept-Ranges": "bytes"}
+
+    def open_stream(url, headers, method):
+        if url == STREAM:
+            raise HTTPError(url, 302, "found", {"Location": redirect_target[0]}, io.BytesIO(b""))
+        return OkStream(b"abcd")
+
+    monkeypatch.setattr(preview, "open_stream", open_stream)
+    with serving(server) as base:
+        proxy = get_json(base, "/preview", {"videoId": VIDEO})["proxyUrl"]
+        with urlopen(Request(proxy, headers={"Range": "bytes=0-3"}), timeout=5) as resp:
+            assert resp.status == 206 and resp.read() == b"abcd"
+        redirect_target[0] = "https://evil.example.org/video.mp4"
+        with pytest.raises(HTTPError) as err:
+            urlopen(Request(proxy, headers={"Range": "bytes=0-3"}), timeout=5)
+        assert err.value.code == 502

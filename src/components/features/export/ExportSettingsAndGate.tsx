@@ -286,7 +286,7 @@ export function ExportSettingsCard({
               className="hidden"
               onChange={handlePickCoverFile}
             />
-            <Button type="button" variant="outline" size="sm" onClick={handlePickCoverClick}>
+            <Button type="button" variant="outline" size="default" onClick={handlePickCoverClick}>
               选择封面
             </Button>
           </div>
@@ -310,12 +310,12 @@ export function ExportSettingsCard({
               标签
             </span>
             {tags.map((tag) => (
-              <Badge key={tag} variant="default" className="gap-1 px-2.5 py-0.5 text-[11px]">
+              <Badge key={tag} variant="default" className="h-[28px] gap-1 pl-2.5 pr-1 text-[12px]">
                 {tag}
                 <button
                   type="button"
                   onClick={() => onRemoveTag(tag)}
-                  className="inline-flex h-[34px] w-[34px] cursor-pointer items-center justify-center rounded-full opacity-80 hover:bg-black/10 hover:opacity-100"
+                  className="inline-flex h-[18px] w-[18px] cursor-pointer items-center justify-center rounded-full opacity-75 hover:bg-black/10 hover:opacity-100"
                   aria-label={`移除标签 ${tag}`}
                 >
                   <X className="h-3 w-3" />
@@ -331,7 +331,7 @@ export function ExportSettingsCard({
                   onBlur={() => setAddingTag(false)}
                   placeholder="新标签"
                   aria-label="输入新标签"
-                  className="h-9 w-28 text-[13px]"
+                  className="h-[28px] w-28 text-[12px]"
                   autoFocus
                 />
               </form>
@@ -339,7 +339,7 @@ export function ExportSettingsCard({
               <button
                 type="button"
                 onClick={() => setAddingTag(true)}
-                className="inline-flex h-[38px] cursor-pointer items-center gap-1.5 rounded-full border border-[#cde2d8] bg-[#f7fcfa] px-4 text-[14px] font-medium text-[#0a7c6b] hover:bg-[#e1f5ee]"
+                className="inline-flex h-[28px] cursor-pointer items-center gap-1 rounded-full border border-[#cde2d8] bg-[#f7fcfa] px-3 text-[12px] font-medium text-[#0a7c6b] hover:bg-[#e1f5ee]"
                 aria-label="添加标签"
               >
                 <Plus className="h-3.5 w-3.5" />
@@ -520,7 +520,7 @@ export function ExportSettingsCard({
                   onChangeEncoder(v === 'h264_videotoolbox' ? 'h264_videotoolbox' : 'libx264')
                 }
               >
-                <SelectTrigger id="export-encoder-select" className="h-9 w-full text-xs">
+                <SelectTrigger id="export-encoder-select" size="small" className="w-full text-xs">
                   <SelectValue>
                     {encoder === 'h264_videotoolbox'
                       ? 'h264_videotoolbox（硬件加速）'
@@ -545,7 +545,7 @@ export function ExportSettingsCard({
                 value={qualityPreset}
                 onValueChange={(v) => onChangeQualityPreset(normalizeExportQualityPreset(v))}
               >
-                <SelectTrigger id="export-quality-preset-select" className="h-9 w-full text-xs">
+                <SelectTrigger id="export-quality-preset-select" size="small" className="w-full text-xs">
                   <SelectValue>{EXPORT_QUALITY_PRESET_MAP[qualityPreset].label}</SelectValue>
                 </SelectTrigger>
                 <SelectContent>
@@ -570,8 +570,8 @@ export function ExportSettingsCard({
                     <Button
                       type="button"
                       variant="ghost"
-                      size="sm"
-                      className="h-[38px] px-3 text-[13px] text-[#b33838]"
+                      size="xs"
+                      className="text-[#b33838]"
                       onClick={() => {
                         onChangeBgmPath('')
                         onChangeBgmApproved(false)
@@ -584,8 +584,7 @@ export function ExportSettingsCard({
                   <Button
                     type="button"
                     variant="outline"
-                    size="sm"
-                    className="h-[36px] px-3.5 text-[13px]"
+                    size="xs"
                     onClick={handlePickBgmClick}
                     disabled={!isTauri && !onPickBgm}
                   >
@@ -636,7 +635,7 @@ export function ExportSettingsCard({
                           const val = Number(e.target.value)
                           onChangeBgmFadeSec(Number.isFinite(val) && val >= 0 ? val : 0)
                         }}
-                        className="h-9 w-28 text-right font-mono text-[13px]"
+                        className="h-[32px] w-28 text-right font-mono text-[12.5px]"
                       />
                     </div>
                   </div>

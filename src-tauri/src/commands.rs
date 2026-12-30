@@ -1519,6 +1519,71 @@ pub async fn list_models(state: State<'_, AppState>) -> AppResult<ModelsListResp
 }
 
 #[tauri::command]
+pub async fn discover_online_models(
+    state: State<'_, AppState>,
+    role: Option<String>,
+    query: Option<String>,
+    memory_gb: Option<u32>,
+) -> AppResult<crate::model_manager::OnlineModelsResponse> {
+    let client = state.executor.sidecar_client()?;
+    let cb_info = state.get_callback_info();
+    let effective_mem = memory_gb.or_else(|| {
+        let info = crate::device::detect_device_info(None);
+        u32::try_from(info.total_memory_gb.round() as i64).ok()
+    });
+    state
+        .model_manager
+        .discover_online_models(
+            &client,
+            role.as_deref(),
+            query.as_deref(),
+            effective_mem,
+            true,
+            cb_info.as_ref(),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn pull_ollama_model(
+    state: State<'_, AppState>,
+    tag: String,
+) -> AppResult<ModelActionResult> {
+    let client = state.executor.sidecar_client()?;
+    let cb_info = state.get_callback_info();
+    state
+        .model_manager
+        .pull_ollama_model(&client, &tag, true, cb_info.as_ref())
+        .await
+}
+
+#[tauri::command]
+pub async fn compare_local_models(
+    state: State<'_, AppState>,
+    role: String,
+    model_a: String,
+    model_b: String,
+    sample_path: Option<String>,
+    sample_text: Option<String>,
+) -> AppResult<crate::model_manager::ModelCompareResult> {
+    let client = state.executor.sidecar_client()?;
+    let cb_info = state.get_callback_info();
+    state
+        .model_manager
+        .compare_local_models(
+            &client,
+            &role,
+            &model_a,
+            &model_b,
+            sample_path.as_deref(),
+            sample_text.as_deref(),
+            true,
+            cb_info.as_ref(),
+        )
+        .await
+}
+
+#[tauri::command]
 pub async fn get_model_status(state: State<'_, AppState>) -> AppResult<ModelStatusSummary> {
     let client = state.executor.sidecar_client()?;
     state.model_manager.get_model_status(&client).await

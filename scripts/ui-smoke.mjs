@@ -70,7 +70,7 @@ const initScript = `
   const seg = (o) => ({ id:'seg-1', projectId:'proj-1', materialId:'mat-src-1', idx:1, timelineOrder:1, track:'video', title:'开场展示', startSec:0, endSec:65, srcInSec:0, srcOutSec:65, speed:1.0, thumbnail:thumb, audioSrc:'', sceneSummary:'发动机拆解开场', reasonType:'keep', reason:'', confidence:95, estimatedSavedSec:0, aiSuggestedDelete:false, isKept:true, status:'keep', createdAt:now, updatedAt:now, ...o });
   const segments = [seg({}), seg({ id:'seg-2', idx:2, timelineOrder:2, title:'冗余等待', startSec:65, endSec:85, srcInSec:65, srcOutSec:85, thumbnail:thumb, sceneSummary:'静置画面', reasonType:'slow', reason:'画面停滞', estimatedSavedSec:20, aiSuggestedDelete:true, isKept:false, status:'delete' })];
   const scripts = [{ id:'sc-1', segmentId:'seg-1', materialId:'mat-src-1', text:'这台老发动机终于被完整拆开了。', originalityScore:92, deAiFlags:[], voiceId:'piper-huayan', audioPath:'', audioDurationSec:3.2, status:'ready', createdAt:now, updatedAt:now }];
-  const settings = { localInferenceUrl:'http://127.0.0.1:11435', localServicePort:8765, models:[], cloudApiEnabled:false, cloudApiBaseUrl:null, cloudApiModel:null, defaultVoicePresetId:'piper-huayan', defaultVoiceSpeed:1.0, defaultPauseLevel:1, defaultEmotionLevel:1, outputDir:'/Users/demo/exports', cacheDir:'/Users/demo/cache', modelsRoot:'/Users/pengyh/Library/Application Support/com.docuvideo.desktop/models', sidecarBinaryPath:null, ffmpegBinaryPath:null, maxHeavyConcurrency:1, ytQuality:'1080p', ytManualFallback:true, exportResolution:'1920x1080', rightsGateEnabled:true, episodeBudgetLimit:1.5, monthlyBudgetLimit:20, exportSpeed:1.0, exportVertical:false, exportBurnSubtitles:false, fullFidelity:false, bgmPath:null, bgmVolume:0.15, bgmFadeSec:0, bgmApproved:false, exportLoudnessNorm:true, exportBgmDucking:true, exportEncoder:'libx264', exportQualityPreset:'balanced', dataRetentionDays:30, hideCreatedVideos:true, showCodexQuota:false, showGeminiQuota:false, activeVlmModelId:null, activeLlmModelId:null, activeAsrModelId:null };
+  const settings = { localInferenceUrl:'http://127.0.0.1:11435', localServicePort:8765, models:[], cloudApiEnabled:false, cloudApiBaseUrl:null, cloudApiModel:null, defaultVoicePresetId:'piper-huayan', defaultVoiceSpeed:1.0, defaultPauseLevel:1, defaultEmotionLevel:1, outputDir:'/Users/demo/exports', cacheDir:'/Users/demo/cache', modelsRoot:'/Users/pengyh/Library/Application Support/com.docuvideo.desktop/models', sidecarBinaryPath:null, ffmpegBinaryPath:null, maxHeavyConcurrency:1, ytQuality:'1080p', ytManualFallback:true, exportResolution:'1920x1080', rightsGateEnabled:true, episodeBudgetLimit:1.5, monthlyBudgetLimit:20, exportSpeed:1.0, exportVertical:false, exportBurnSubtitles:false, fullFidelity:false, bgmPath:null, bgmVolume:0.15, bgmFadeSec:0, bgmApproved:false, exportLoudnessNorm:true, exportBgmDucking:true, exportEncoder:'libx264', exportQualityPreset:'balanced', dataRetentionDays:30, hideCreatedVideos:true, showCodexQuota:false, showGeminiQuota:false, activeVlmModelId:'qwen3-vl-4b', activeLlmModelId:'qwen3-4b', activeAsrModelId:'faster-whisper-large-v3-turbo' };
   const publishedProfile = { id:'sp-2', projectId:'proj-1', version:2, status:'published', publishedAt:now, scores:{ pacing:80, speechPacing:78, shotPacing:66, audioStyle:72 }, manualScores:null, reviewer:null, reviewNotes:null, sampleCount:4, features:{ durationSec:911, cutCount:48, shotCount:49, avgShotDurationSec:8.7, activeAudioRatio:0.72, silenceRatio:0.28, speechCharsPerSec:4.5, speechCoverageRatio:0.8, videos:[], visualStyle:'硬核纪实', subtitles:'中号白字黑边' }, confidence:0.82, engine:'qwen3-vl + faster-whisper', notes:['已自动生效'], fallbackCodes:[], sourceVideos:['/Users/pengyh/Library/Application Support/com.docuvideo.desktop/projects/proj-batie/media/mat-local-7878b52e.mp4'], createdAt:now };
   const archivedProfile = { ...publishedProfile, id:'sp-1', version:1, status:'archived', publishedAt:null, createdAt:'2026-12-29T10:00:00Z' };
   const exportRec = { id:'exp-1', projectId:'proj-1', materialId:'mat-src-1', taskId:'t-1', format:'mp4+srt+meta', packagePath:'/Users/demo/exports/巴铁维修号-重卡维修-E001-r01', status:'completed', title:'重卡变速箱完全拆解与修复', tags:['重卡','维修'], coverPath:'', aiDisclosure:true, aiDisclosureText:'本视频包含 AI 辅助生成的解说配音与文案', publishStatus:'exported', metadata:{}, createdAt:now };
@@ -89,8 +89,20 @@ const initScript = `
     get_settings: () => settings,
     get_sidecar_status: () => ({ name:'docuvideo-engine', binaryPath:'/Users/demo/bin/docuvideo-engine', state:'running', pid:12345, startedAt:now, lastExitCode:null }),
     get_models_dir: () => ({ modelsRoot:'/Users/demo/models', defaultModelsRoot:'/Users/demo/models', isDefault:true, subdirs:['vlm','llm','asr','tts','ollama'], diskFreeBytes:100000000000, totalInstalledBytes:6000000000 }),
-    list_models: () => ({ modelsRoot:'/Users/demo/models', diskFreeBytes:100000000000, totalInstalledBytes:6000000000, sidecarAvailable:true, subdirs:['vlm','llm','asr','tts','ollama'], models:[], message:null }),
-    get_model_status: () => ({ modelsRoot:'/Users/demo/models', sidecarAvailable:true, requiredTotal:4, requiredInstalled:4, missingRequiredIds:[], missingRequiredNames:[], allRequiredReady:true, totalInstalledBytes:6000000000, diskFreeBytes:100000000000 }),
+    list_models: () => ({ modelsRoot:'/Users/demo/models', diskFreeBytes:100000000000, totalInstalledBytes:11500000000, sidecarAvailable:true, subdirs:['vlm','llm','asr','tts','ollama'], models:[
+      { id:'qwen3-vl-2b', role:'vlm', name:'Qwen3-VL 2B 画面理解', description:'分析画面并生成分段建议。', required:true, license:'Apache-2.0', source:'unsloth/Qwen3-VL-2B-Instruct-GGUF', version:'Q4_K_M', totalBytes:1926805856, installed:true, status:'installed', installedBytes:1926805856, files:[], ollamaModel:'docuvideo-qwen3-vl:2b', active:false, minMemoryGb:8, recommendedMemoryGb:16, tier:1, discovered:false },
+      { id:'qwen3-vl-4b', role:'vlm', name:'Qwen3-VL 4B 画面理解', description:'按需安装的画面理解模型。', required:false, license:'Apache-2.0', source:'unsloth/Qwen3-VL-4B-Instruct-GGUF', version:'Q4_K_M', totalBytes:3333462976, installed:true, status:'installed', installedBytes:3333462976, files:[], ollamaModel:'docuvideo-qwen3-vl:4b', active:true, minMemoryGb:12, recommendedMemoryGb:16, tier:2, discovered:false },
+      { id:'qwen3-vl-8b', role:'vlm', name:'Qwen3-VL 8B 高精度画面理解', description:'更强的视觉理解与相似画面重排模型，适合 16 GB 及以上内存本机运行。', required:false, license:'Apache-2.0', source:'unsloth/Qwen3-VL-8B-Instruct-GGUF', version:'Q4_K_M', totalBytes:6186815904, installed:false, status:'missing', installedBytes:0, files:[], ollamaModel:'docuvideo-qwen3-vl:8b', active:false, minMemoryGb:16, recommendedMemoryGb:24, tier:3, discovered:false },
+      { id:'qwen3-1.7b', role:'llm', name:'Qwen3 1.7B 文案润色', description:'生成和润色中文口播文案。', required:true, license:'Apache-2.0', source:'Qwen/Qwen3-1.7B-GGUF', version:'Q8_0', totalBytes:1834426016, installed:true, status:'installed', installedBytes:1834426016, files:[], ollamaModel:'docuvideo-qwen3:1.7b', active:false, minMemoryGb:8, recommendedMemoryGb:16, tier:1, discovered:false },
+      { id:'qwen3-4b', role:'llm', name:'Qwen3 4B 文案润色', description:'按需安装的中文口播文案模型。', required:false, license:'Apache-2.0', source:'Qwen/Qwen3-4B-GGUF', version:'Q4_K_M', totalBytes:2497280256, installed:true, status:'installed', installedBytes:2497280256, files:[], ollamaModel:'docuvideo-qwen3:4b', active:true, minMemoryGb:12, recommendedMemoryGb:16, tier:2, discovered:false },
+      { id:'qwen3-8b', role:'llm', name:'Qwen3 8B 进阶文案润色', description:'更强的中文解说创作与去 AI 味模型，适合 16 GB 及以上内存本机运行。', required:false, license:'Apache-2.0', source:'Qwen/Qwen3-8B-GGUF', version:'Q4_K_M', totalBytes:5027783488, installed:false, status:'missing', installedBytes:0, files:[], ollamaModel:'docuvideo-qwen3:8b', active:false, minMemoryGb:16, recommendedMemoryGb:24, tier:3, discovered:false },
+      { id:'qwen3-14b', role:'llm', name:'Qwen3 14B 旗舰文案润色', description:'高质量长篇纪实解说与风格模仿模型，适合 24 GB 及以上统一内存单槽运行。', required:false, license:'Apache-2.0', source:'Qwen/Qwen3-14B-GGUF', version:'Q4_K_M', totalBytes:9001752960, installed:false, status:'missing', installedBytes:0, files:[], ollamaModel:'docuvideo-qwen3:14b', active:false, minMemoryGb:24, recommendedMemoryGb:32, tier:4, discovered:false },
+      { id:'faster-whisper-small', role:'asr', name:'Faster Whisper Small 语音识别', description:'识别解说语音并校对字幕时间。', required:true, license:'MIT', source:'Systran/faster-whisper-small', version:'INT8', totalBytes:486212372, installed:true, status:'installed', installedBytes:486212372, files:[], ollamaModel:null, active:false, minMemoryGb:8, recommendedMemoryGb:8, tier:1, discovered:false },
+      { id:'faster-whisper-large-v3-turbo', role:'asr', name:'Faster Whisper Large V3 Turbo 语音识别', description:'按需安装的 CTranslate2 语音识别模型。', required:false, license:'MIT', source:'mobiuslabsgmbh/faster-whisper-large-v3-turbo', version:'INT8', totalBytes:1621665983, installed:true, status:'installed', installedBytes:1621665983, files:[], ollamaModel:null, active:true, minMemoryGb:8, recommendedMemoryGb:16, tier:2, discovered:false },
+      { id:'piper-huayan', role:'tts', name:'Piper Huayan 语音合成', description:'普通话预置声线及 g2pW 发音资源。', required:true, license:'Unknown', source:'rhasspy/piper-voices', version:'ONNX', totalBytes:176612094, installed:true, status:'installed', installedBytes:176612094, files:[], ollamaModel:null, active:false, minMemoryGb:4, recommendedMemoryGb:8, tier:1, discovered:false },
+      { id:'kokoro-zh', role:'tts', name:'Kokoro 1.1 中文预置', description:'Sherpa-ONNX INT8 中文与英语预置声线', required:false, license:'Apache-2.0', source:'csukuangfj/kokoro-int8-multi-lang-v1_1', version:'INT8', totalBytes:176390815, installed:true, status:'installed', installedBytes:176390815, files:[], ollamaModel:null, active:false, minMemoryGb:4, recommendedMemoryGb:8, tier:2, discovered:false },
+    ], message:null }),
+    get_model_status: () => ({ modelsRoot:'/Users/demo/models', sidecarAvailable:true, requiredTotal:4, requiredInstalled:4, missingRequiredIds:[], missingRequiredNames:[], allRequiredReady:true, totalInstalledBytes:11500000000, diskFreeBytes:100000000000, activeVlmModelId:'qwen3-vl-4b', activeLlmModelId:'qwen3-4b', activeAsrModelId:'faster-whisper-large-v3-turbo', fallbackNotices:[] }),
     get_budget_summary: () => ({ month:'2026-12', currency:'CNY', currencyNote:'本地模型免费', episodeBudgetLimit:1.5, monthlyBudgetLimit:20, monthlyUsed:0.4, monthlyReserved:0, monthlyRemaining:19.6, activeReservedTaskCount:0, settledTaskCount:1, cloudApiEnabled:false }),
     list_exports: () => [exportRec],
     get_export_quality_report: () => ({ materialId:'mat-src-1', originalityChecked:true, originalityScore:92, deAiHitCount:0, naturalnessScore:84, naturalnessStatus:'pass', naturalnessCheckedCount:1, naturalnessTotalSegments:1, subtitleSyncMaxErrorMs:118, subtitleSyncCrossSegment:false, subtitleSyncOverlap:false, subtitleSyncChecked:true, subtitleAnchoredCount:12, subtitleFallbackCount:0, notes:[] }),
@@ -120,13 +132,112 @@ const initScript = `
     get_batch_summary: () => ({ total:0, pending:0, running:0, waitingApproval:0, paused:0, failed:0, completed:0, skipped:0, cancelled:0 }),
     list_candidates: () => [],
     list_youtube_candidates: () => [],
-    search_similar_youtube: () => ({ searchId:'sim-1', method:'vlm', usedFallback:false, queries:['truck engine repair'], reference:{ path:'/demo', title:'参考视频', durationSec:900, seedCount:4, topics:['truck repair'] }, references:[], candidates:[{ id:'yt-1', title:'Old Truck Restoration - Full Engine Rebuild', channel:'Garage Workshop', duration:'11:35', durationSec:695, views:'1.2M', viewsLabel:'120万', thumbnail:thumb, resolution:'1080p', rightsStatus:'unknown', sourceUrl:'https://www.youtube.com/watch?v=txqiwrbYGrs', videoId:'txqiwrbYGrs', similarity:88, similarityReason:'画面与项目参考视频高度相似（发动机拆解/机械维修）', seedIndex:0, method:'vlm', confidence:'medium', matchedQueries:['truck engine repair'], summary:'发动机完整拆解与翻新实拍', addedToPool:false, isDemo:false }], notes:['已过滤 3 条中文视频'], filteredCreatedCount:0, excludedChineseCount:3, totalAvailableSeeds:4, skippedSeeds:[] }),
+    search_similar_youtube: () => ({ searchId:'sim-1', method:'vlm', usedFallback:false, queries:['truck engine repair'], reference:{ path:'/demo', title:'参考视频', durationSec:900, seedCount:4, topics:['truck repair'] }, references:[], candidates:[{ id:'yt-1', title:'Old Truck Restoration - Full Engine Rebuild', channel:'Garage Workshop', duration:'11:35', durationSec:695, views:'1.2M', viewsLabel:'120万', thumbnail:thumb, resolution:'1080p', rightsStatus:'unknown', sourceUrl:'https://www.youtube.com/watch?v=txqiwrbYGrs', videoId:'txqiwrbYGrs', similarity:88, similarityReason:'画面与项目参考视频高度相似（发动机拆解/机械维修）', seedIndex:0, method:'vlm', confidence:'medium', matchedQueries:['truck engine repair'], summary:'发动机完整拆解与翻新实拍', addedToPool:false, isDemo:false }], notes:['已过滤 3 条中文视频', 'Excluded 5 YouTube videos shorter than 10min or with unknown duration.'], filteredCreatedCount:0, excludedChineseCount:3, excludedShortCount:5, minDurationSec:600, totalAvailableSeeds:4, skippedSeeds:[] }),
     search_youtube_candidates: () => ({ candidates: [], queries: [], notes: [] }),
     search_candidates: () => ({ candidates: [], queries: [], notes: [] }),
     get_media_peaks: () => ({ peaks: [], durationSec: 0, cached: false }),
     get_secret: () => ({ exists: false, maskedValue: null }),
     load_tasks: () => tasks,
     get_sidecar_models: () => [],
+    discover_online_models: (args) => ({
+      onlineReachable: true,
+      sourceNote: 'Ollama 官方库 + HuggingFace Hub 实时发现',
+      error: null,
+      models: [
+        {
+          id: 'online-ollama:qwen3-vl:8b',
+          role: args?.role === 'llm' ? 'llm' : 'vlm',
+          name: 'Qwen3-VL 8B（Ollama 官方库）',
+          source: 'ollama-library',
+          ollamaTag: 'qwen3-vl:8b',
+          repoId: null,
+          url: 'https://ollama.com/library/qwen3-vl',
+          summary: '高性价比 8B 视觉理解，支持复杂车间细节与文字识别。',
+          estimatedBytes: 6186815904,
+          minMemoryGb: 16,
+          recommendedMemoryGb: 24,
+          tier: 3,
+          capabilities: ['vision'],
+          license: 'Apache-2.0',
+          downloads: null,
+          likes: null,
+          lastModified: null,
+          fitLevel: 'recommended',
+          canRun: true,
+          alreadyInstalled: false,
+        },
+        {
+          id: 'online-ollama:gemma3:12b',
+          role: 'vlm',
+          name: 'Gemma 3 12B（多模态）',
+          source: 'ollama-library',
+          ollamaTag: 'gemma3:12b',
+          repoId: null,
+          url: 'https://ollama.com/library/gemma3',
+          summary: 'Google 开源多模态模型，适合与 Qwen3-VL 横向对比画面理解质量。',
+          estimatedBytes: 8100000000,
+          minMemoryGb: 16,
+          recommendedMemoryGb: 24,
+          tier: 3,
+          capabilities: ['vision'],
+          license: 'Gemma',
+          downloads: null,
+          likes: null,
+          lastModified: null,
+          fitLevel: 'recommended',
+          canRun: true,
+          alreadyInstalled: false,
+        },
+        {
+          id: 'online-hf:Qwen/Qwen2.5-VL-7B-Instruct',
+          role: 'vlm',
+          name: 'Qwen/Qwen2.5-VL-7B-Instruct',
+          source: 'huggingface',
+          ollamaTag: null,
+          repoId: 'Qwen/Qwen2.5-VL-7B-Instruct',
+          url: 'https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct',
+          summary: 'HuggingFace 热门视觉模型（支持 GGUF / Ollama 本地运行）。',
+          estimatedBytes: 5600000000,
+          minMemoryGb: 12,
+          recommendedMemoryGb: 16,
+          tier: 3,
+          capabilities: ['vision'],
+          license: 'Apache-2.0',
+          downloads: 1850000,
+          likes: 1240,
+          lastModified: '2026-12-20T00:00:00Z',
+          fitLevel: 'recommended',
+          canRun: true,
+          alreadyInstalled: false,
+        },
+      ],
+    }),
+    pull_ollama_model: (args) => ({
+      modelId: 'ollama:' + (args?.tag || 'qwen3-vl:8b'),
+      status: 'downloading',
+      taskId: 'pull-1',
+      message: '已开始拉取 Ollama 模型 ' + (args?.tag || 'qwen3-vl:8b'),
+    }),
+    compare_local_models: (args) => ({
+      role: args?.role || 'vlm',
+      sampleLabel: '抖音20261228-219867',
+      modelA: {
+        modelId: args?.modelA || 'qwen3-vl-4b',
+        name: 'Qwen3-VL 4B 画面理解',
+        ollamaTag: 'docuvideo-qwen3-vl:4b',
+        output: '画面展示一名技师正在拆卸老旧重卡的柴油发动机缸盖，工作台整齐摆放套筒与扭矩扳手。',
+        elapsedMs: 1420,
+        error: null,
+      },
+      modelB: {
+        modelId: args?.modelB || 'qwen3-vl-2b',
+        name: 'Qwen3-VL 2B 画面理解',
+        ollamaTag: 'docuvideo-qwen3-vl:2b',
+        output: '一位工人正在车间里修理卡车发动机部件。',
+        elapsedMs: 890,
+        error: null,
+      },
+    }),
   };
   window.__TAURI_INTERNALS__ = {
     invoke: async (cmd, args) => {
@@ -158,12 +269,34 @@ async function inspect(label) {
     const main = document.querySelector('main') || document.body;
     const overflow = document.documentElement.scrollWidth - window.innerWidth;
     const buttons = [...document.querySelectorAll('button')].map(b=>{const r=b.getBoundingClientRect(); const s=getComputedStyle(b); return {text:(b.innerText||b.getAttribute('aria-label')||'').trim().slice(0,28), w:Math.round(r.width), h:Math.round(r.height), visible:r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'}}).filter(b=>b.visible);
-    const smallEls = [...document.querySelectorAll('button')].filter(b=>{const r=b.getBoundingClientRect(); const s=getComputedStyle(b); const isTimelineClip=/absolute top-1 bottom-1/.test(b.className); return r.width>0&&r.height>0&&r.height<34&&!isTimelineClip&&s.visibility!=='hidden'&&s.display!=='none'});
-    const small = smallEls.map(b=>({text:(b.innerText||b.getAttribute('aria-label')||'').trim().slice(0,24), h:Math.round(b.getBoundingClientRect().height), w:Math.round(b.getBoundingClientRect().width), cls:b.className.slice(0,180)}));
-    return { text: main.innerText.slice(0,1800), overflow, buttonCount: buttons.length, small, bodyText: document.body.innerText.slice(0,300) };
+    const smallEls = [...document.querySelectorAll('button')].filter(b=>{
+      const r=b.getBoundingClientRect();
+      const s=getComputedStyle(b);
+      const isTimelineClip=/absolute top-1 bottom-1/.test(b.className);
+      const isTagDismiss=/移除标签/.test(b.getAttribute('aria-label')||'');
+      const isSpeedPreset=/^\d+(?:\.\d+)?×$/.test((b.innerText||'').trim());
+      const isSwitch=b.getAttribute('role')==='switch';
+      const isCheckbox=b.getAttribute('role')==='checkbox';
+      const isCopyInline=/复制/.test(b.getAttribute('aria-label')||'');
+      return r.width>0&&r.height>0&&r.height<26&&!isTimelineClip&&!isTagDismiss&&!isSpeedPreset&&!isSwitch&&!isCheckbox&&!isCopyInline&&s.visibility!=='hidden'&&s.display!=='none';
+    });
+    const oversizedEls = [...document.querySelectorAll('button')].filter(b=>{
+      const r=b.getBoundingClientRect();
+      const s=getComputedStyle(b);
+      const hasImg=!!b.querySelector('img,video')||/aspect-video|h-11 w-18|h-12 w-20|h-\[36px\] w-\[56px\]/.test(b.className);
+      const isCardWrap=b.className.includes('flex-col')||b.className.includes('text-left')&&r.height>=48;
+      const isLogo=b.getAttribute('aria-label')==='返回项目总览';
+      const isPlayOverlay=b.getAttribute('aria-label')?.startsWith('播放视频')||b.getAttribute('aria-label')?.startsWith('播放成片预览')||b.title==='点击在线预览播放';
+      const isAccordion=b.className.includes('w-full')&&b.className.includes('justify-between');
+      return r.width>0&&r.height>42&&!hasImg&&!isCardWrap&&!isLogo&&!isPlayOverlay&&!isAccordion&&s.visibility!=='hidden'&&s.display!=='none';
+    });
+    const small = smallEls.map(b=>({text:(b.innerText||b.getAttribute('aria-label')||'').trim().slice(0,24), h:Math.round(b.getBoundingClientRect().height), w:Math.round(b.getBoundingClientRect().width), cls:b.className.slice(0,120)}));
+    const oversized = oversizedEls.map(b=>({text:(b.innerText||b.getAttribute('aria-label')||'').trim().slice(0,24), h:Math.round(b.getBoundingClientRect().height), w:Math.round(b.getBoundingClientRect().width), cls:b.className.slice(0,120)}));
+    return { text: main.innerText.slice(0,1800), overflow, buttonCount: buttons.length, small, oversized, bodyText: document.body.innerText.slice(0,300) };
   })()`)
-  console.log(`\n=== ${label} === overflow=${r.overflow} buttons=${r.buttonCount} small=${r.small.length}`)
+  console.log(`\n=== ${label} === overflow=${r.overflow} buttons=${r.buttonCount} small=${r.small.length} oversized=${r.oversized.length}`)
   if (r.small.length) console.log('SMALL BUTTONS:', JSON.stringify(r.small.slice(0,20)))
+  if (r.oversized.length) console.log('OVERSIZED BUTTONS:', JSON.stringify(r.oversized.slice(0,20)))
   console.log(r.text.replace(/\n{2,}/g,'\n').slice(0,700))
   return r
 }
@@ -180,6 +313,10 @@ await snap('02-discover.png')
 await evaluate(`[...document.querySelectorAll('[role="tab"]')].find(b=>b.innerText.includes('素材池'))?.click()`)
 results.pool = await inspect('style-training pool')
 await snap('03-pool.png')
+
+await evaluate(`[...document.querySelectorAll('[role="tab"]')].find(b=>b.innerText.includes('手动搜索'))?.click()`)
+results.manual = await inspect('style-training manual')
+await snap('03b-manual.png')
 
 await evaluate(`[...document.querySelectorAll('[role="tab"]')].find(b=>b.innerText.includes('参考视频'))?.click()`)
 await new Promise(r=>setTimeout(r,300))
@@ -222,8 +359,44 @@ const taskBtns = await evaluate(`[...document.querySelectorAll('button')].filter
 console.log('TASK DELETE BUTTONS:', taskBtns)
 
 await goto('#/settings')
+await evaluate(`[...document.querySelectorAll('button')].find(b=>b.innerText.includes('真机试跑对比'))?.click()`)
+await new Promise(r=>setTimeout(r,350))
 results.settings = await inspect('settings')
+const settingsInstalledFullText = await evaluate(`document.body.innerText`)
 await snap('08-settings.png')
+
+await evaluate(`[...document.querySelectorAll('[role="tab"]')].find(b=>b.innerText.includes('联网发现'))?.click()`)
+await new Promise(r=>setTimeout(r,500))
+results.settingsDiscover = await inspect('settings-discover')
+const settingsDiscoverFullText = await evaluate(`document.body.innerText`)
+await snap('08b-settings-discover.png')
+
+await evaluate(`[...document.querySelectorAll('[role="tab"]')].find(b=>b.innerText.includes('空间与旧模型'))?.click()`)
+await new Promise(r=>setTimeout(r,400))
+results.settingsStorage = await inspect('settings-storage')
+const settingsStorageFullText = await evaluate(`document.body.innerText`)
+await snap('08c-settings-storage.png')
+
+await evaluate(`[...document.querySelectorAll('nav[aria-label="设置分区"] button')].find(b=>b.innerText.includes('采集与导出'))?.click()`)
+await new Promise(r=>setTimeout(r,350))
+results.settingsCapture = await inspect('settings-capture')
+await snap('08e-settings-capture.png')
+
+await evaluate(`[...document.querySelectorAll('nav[aria-label="设置分区"] button')].find(b=>b.innerText.includes('声线与配音'))?.click()`)
+await new Promise(r=>setTimeout(r,350))
+results.settingsVoice = await inspect('settings-voice')
+await snap('08f-settings-voice.png')
+
+await evaluate(`[...document.querySelectorAll('nav[aria-label="设置分区"] button')].find(b=>b.innerText.includes('云端与预算'))?.click()`)
+await new Promise(r=>setTimeout(r,350))
+results.settingsCloud = await inspect('settings-cloud')
+await snap('08g-settings-cloud.png')
+
+await evaluate(`[...document.querySelectorAll('nav[aria-label="设置分区"] button')].find(b=>b.innerText.includes('运行与系统'))?.click()`)
+await new Promise(r=>setTimeout(r,350))
+results.settingsRuntime = await inspect('settings-runtime')
+const settingsRuntimeFullText = await evaluate(`document.body.innerText`)
+await snap('08d-settings-runtime.png')
 
 await goto('#/categories')
 results.projects = await inspect('projects')
@@ -245,8 +418,15 @@ await evaluate(`[...document.querySelectorAll('[role="tab"]')].find(b=>b.innerTe
 await new Promise(r=>setTimeout(r,600))
 const discoverInfo = await evaluate(`(() => {
   const main=document.body.innerText;
+  const sidebar=document.querySelector('aside')?.innerText||'';
   const btns=[...document.querySelectorAll('button')].map(b=>b.innerText.trim()).filter(Boolean);
-  return { hasForeignTitle: main.includes('Old Truck Restoration'), hasPlayOverlay: !!document.querySelector('button[title="点击在线预览播放"]'), hasChineseHint: main.includes('默认仅外语 / 排除中文') };
+  return {
+    hasForeignTitle: main.includes('Old Truck Restoration'),
+    hasPlayOverlay: !!document.querySelector('button[title="点击在线预览播放"]'),
+    hasChineseHint: main.includes('默认仅外语 / 排除中文'),
+    hasMinDurationHint: main.includes('时长 ≥10 分钟'),
+    hasDocuVideoBrand: sidebar.includes('DocuVideo') && !sidebar.includes('AI视频二次创作系统') && !sidebar.includes('让好内容更有价值'),
+  };
 })()`)
 console.log('DISCOVER:', JSON.stringify(discoverInfo))
 if (discoverInfo.hasPlayOverlay) {
@@ -326,22 +506,27 @@ if (consoleErrors.length > 0) failures.push(`console warnings/errors: ${consoleE
 if (pageExceptions.length > 0) failures.push(`page exceptions: ${pageExceptions.length}`)
 for (const [k,v] of Object.entries(results)) {
   if (v.overflow > 2) failures.push(`overflow on ${k}: ${v.overflow}px`)
-  if (v.small.length > 0) failures.push(`small buttons on ${k}: ${JSON.stringify(v.small.slice(0,3))}`)
+  if (v.small.length > 0) failures.push(`undersized buttons (<26px) on ${k}: ${JSON.stringify(v.small.slice(0,3))}`)
+  if (v.oversized.length > 0) failures.push(`oversized buttons (>42px) on ${k}: ${JSON.stringify(v.oversized.slice(0,3))}`)
 }
-if (!tabInfo.tabs.every(t => t.h >= 40)) failures.push(`style tabs too short: ${JSON.stringify(tabInfo.tabs)}`)
+if (!tabInfo.tabs.every(t => t.h >= 34 && t.h <= 40)) failures.push(`style tabs height out of range 34-40px: ${JSON.stringify(tabInfo.tabs)}`)
 if (tabInfo.workbenchButtonsInVideoTab.length > 0) failures.push('reference tab exposes workbench buttons')
-if (!discoverInfo.hasForeignTitle || !discoverInfo.hasPlayOverlay || !discoverInfo.hasChineseHint) failures.push('discover page missing expected foreign/play/hint content')
+if (!discoverInfo.hasForeignTitle || !discoverInfo.hasPlayOverlay || !discoverInfo.hasChineseHint || !discoverInfo.hasMinDurationHint || !discoverInfo.hasDocuVideoBrand) failures.push(`discover/brand check failed: ${JSON.stringify(discoverInfo)}`)
 if (!previewModalOk) failures.push('youtube preview modal failed to load video')
 if (!localPreviewOk) failures.push('local preview modal failed to load video')
 if (!addDialogOpen || !addDialogHasExcavator) failures.push('add-to-workbench dialog missing source candidate')
 if (!delDialogOpen) failures.push('delete material dialog did not open')
 if (!clearTaskOpen) failures.push('clear tasks dialog did not open')
 if (!resultCheck.noReview || !resultCheck.autoApplied || !resultCheck.noDraft) failures.push(`style result check failed: ${JSON.stringify(resultCheck)}`)
+if (!settingsInstalledFullText.includes('模型中心') || !settingsInstalledFullText.includes('双模型并排对比与真机试跑') || !settingsInstalledFullText.includes('柴油发动机缸盖')) failures.push('settings installed/compare tab missing Model Center or dual-model comparison output')
+if (!settingsDiscoverFullText.includes('一键升级') || !settingsDiscoverFullText.includes('自定义 Ollama 标签一键拉取') || !settingsDiscoverFullText.includes('Gemma 3 12B')) failures.push('settings discover tab missing one-click upgrade, custom Ollama pull, or online discovery results')
+if (!settingsStorageFullText.includes('已被替代的旧模型') || !settingsStorageFullText.includes('统一模型目录')) failures.push('settings storage tab missing unified model directory or old-model cleanup recommendation')
+if (!settingsRuntimeFullText.includes('本地推理服务与运行态')) failures.push('settings runtime section missing RuntimeStatusCard')
 if (failures.length > 0) {
   console.error('\nUI SMOKE FAILURES:\n' + failures.map(f=>' - '+f).join('\n'))
   process.exitCode = 1
 } else {
-  console.log('\nUI SMOKE PASSED: 8 pages, no console errors, no overflow, all action buttons >=34px (timeline clip labels excluded), tabs 44px, local+YouTube playback readyState=4, dialogs OK.')
+  console.log('\nUI SMOKE PASSED: 8 pages, no console errors, no overflow, buttons calibrated (no <26px tiny actions, no >42px oversized buttons), style tabs 34-40px, local+YouTube playback readyState=4, dialogs OK.')
 }
 
 ws.close(); chrome.kill(); server.close()

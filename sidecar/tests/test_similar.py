@@ -43,7 +43,7 @@ def discovery(media, source, monkeypatch):
             calls["search"].append(args[-1])
             check_cancel(kwargs["cancel_event"])
             return b"\n".join(json.dumps({
-                "id": identifier, "title": title, "duration": 4,
+                "id": identifier, "title": title, "duration": 720,
                 "description": "discard this", "replay_count": 99,
             }).encode() for identifier, title in [
                 (EXCLUDED, "Made before"), (FIRST, "River scenery"),
@@ -285,7 +285,7 @@ def test_candidate_and_visual_batch_caps(discovery, monkeypatch, count):
     def search(self, query, limit, **kwargs):
         assert limit == 20
         first = len(seeded)
-        candidates = [{"id": f"video{i:06}", "title": query, "durationSec": 4}
+        candidates = [{"id": f"video{i:06}", "title": query, "durationSec": 720}
                       for i in range(first, first + limit)]
         seeded.extend(candidates)
         return {"candidates": candidates}
@@ -558,3 +558,64 @@ def test_english_query_failure_still_runs_visual_rank(discovery, monkeypatch):
     assert result["method"] == "vlm" and result["usedFallback"]
     assert [row["similarity"] for row in result["candidates"]] == [20, 20]
     assert any("INFERENCE_RESULT_INVALID" in note for note in result["notes"])
+
+
+def test_min_duration_filters_short_and_unknown_without_filtering_seeds(media, source, monkeypatch):
+    from docuvideo_sidecar.pipeline.subtitle import FasterWhisperProvider
+
+    monkeypatch.setattr(FasterWhisperProvider, "ready", lambda self: False)
+    actual = media.run
+    jpeg = media.jpeg_at(source, 0)
+    entries = [
+        {"id": "SHORT000001", "title": "Short clip 1m", "duration": 59},
+        {"id": "SHORT000002", "title": "Almost 10m", "duration": 599},
+        {"id": "UNKNOWN0001", "title": "Unknown duration", "duration": None},
+        {"id": "EXACT10M001", "title": "Exact 10m truck repair", "duration": 600},
+        {"id": "LONG20M0001", "title": "Full 20m truck rebuild", "duration": 1200},
+    ]
+
+    def runner(args, **kwargs):
+        if args[0] == media.config.yt_dlp:
+            return b"\n".join(json.dumps(row).encode() for row in entries)
+        if args[0] == "curl":
+            return jpeg
+        return actual(args, **kwargs)
+
+    monkeypatch.setattr(media, "run", runner)
+    config = Config(port=0, token="test-token", allowed_roots=str(source.parent))
+    with serving(SidecarServer(config, media=media)) as base:
+        # 1) ingest.search defaults to minDurationSec=600
+        search_task = get_json(base, "/tasks", {"kind": "ingest.search", "payload": {
+            "query": "truck repair", "limit": 10,
+        }})
+        search_res = events(base, search_task)[-1]["result"]
+        assert [c["id"] for c in search_res["candidates"]] == ["EXACT10M001", "LONG20M0001"]
+        assert search_res["excludedShortCount"] == 3
+        assert any("shorter than 10min" in note for note in search_res["notes"])
+
+        # 2) ingest.search with minDurationSec=0 disables duration filter
+        unfiltered_task = get_json(base, "/tasks", {"kind": "ingest.search", "payload": {
+            "query": "truck repair", "limit": 10, "minDurationSec": 0,
+        }})
+        unfiltered_res = events(base, unfiltered_task)[-1]["result"]
+        assert len(unfiltered_res["candidates"]) == 5
+        assert unfiltered_res["excludedShortCount"] == 0
+
+        # 3) ingest.findSimilar keeps short local reference seed (4s) while filtering short YouTube candidates
+        similar_task = get_json(base, "/tasks", {"kind": "ingest.findSimilar", "payload": {
+            "referencePath": str(source), "queries": ["truck repair"], "useModel": False, "limit": 10,
+        }})
+        similar_res = events(base, similar_task)[-1]["result"]
+        assert similar_res["reference"]["durationSec"] == 4
+        assert similar_res["minDurationSec"] == 600
+        assert similar_res["excludedShortCount"] == 3
+        assert {c["id"] for c in similar_res["candidates"]} == {"EXACT10M001", "LONG20M0001"}
+        assert any("shorter than 10min" in note for note in similar_res["notes"])
+
+        # 4) invalid minDurationSec rejected
+        for bad in (-1, True, "600", 10801):
+            bad_task = get_json(base, "/tasks", {"kind": "ingest.search", "payload": {
+                "query": "truck repair", "minDurationSec": bad,
+            }})
+            terminal = events(base, bad_task)[-1]
+            assert terminal["status"] == "failed" and terminal["error"]["code"] == "BAD_REQUEST"

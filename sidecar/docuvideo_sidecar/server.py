@@ -20,10 +20,13 @@ from .errors import SidecarError, require
 from .lifecycle import clean_task_scratch, service_lifetime
 from .media.edl import from_request, output_to_source, source_to_output
 from .media.ffmpeg import Media
-from .models import change_model, delete_model, download_model, list_models, verify_model
+from .models import (
+    change_model, compare_local_models, delete_model, discover_online_models,
+    download_model, list_models, pull_ollama_model, verify_model,
+)
 from .pipeline.cache import ByteCache, DiskCache
 from .pipeline.export import export_package
-from .pipeline.ingest import Ingest, exclude_chinese_option, search_exclusions
+from .pipeline.ingest import Ingest, exclude_chinese_option, min_duration_option, search_exclusions
 from .pipeline.preview import STREAM_ID, PreviewResolver, proxy_stream
 from .pipeline.providers import CloudProvider, LocalHTTPProvider, RoutedProvider
 from .pipeline.script import generate_script_candidates
@@ -85,7 +88,8 @@ def operations(media, cloud=None):
         progress("search", 5, "Searching YouTube metadata")
         return ingest.search(payload.get("query"), payload.get("limit", 10),
                              project_id=payload.get("projectId"), cancel_event=cancel,
-                             excluded=search_exclusions(payload), exclude_chinese=exclude_chinese_option(payload))
+                             excluded=search_exclusions(payload), exclude_chinese=exclude_chinese_option(payload),
+                             min_duration_sec=min_duration_option(payload))
 
     def model_provider(local, payload):
         for key in ("useCloud", "allowCloudFallback"):
@@ -190,6 +194,9 @@ def operations(media, cloud=None):
         "models.download": model_operation(download_model),
         "models.verify": model_operation(verify_model),
         "models.delete": model_operation(delete_model),
+        "models.pull": lambda p, progress, c: pull_ollama_model(
+            p.get("tag") or p.get("modelId"), media.config.models_dir, progress_cb=progress, cancel_event=c,
+        ),
         "media.probe": lambda p, _, c: media.probe(p["path"], c),
         "media.thumbnails": lambda p, progress, c: media.thumbnails(
             p["path"], p["times"], p["outputDir"], width=p.get("width", 320),
@@ -275,7 +282,8 @@ class SidecarServer(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
-    timeout = 10
+    protocol_version = "HTTP/1.1"
+    timeout = 30
 
     def log_request(self, code="-", size="-"):
         if "/preview/stream/" in self.requestline:
@@ -349,6 +357,21 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path)
         parts = path.path.strip("/").split("/")
         require(self.headers.get("Host", "").split(":")[0] in ("127.0.0.1", "localhost"), "Native loopback requests only", "UNAUTHORIZED")
+        if self.command == "OPTIONS" and parts[:2] == ["preview", "stream"]:
+            self.send_response(204)
+            for k, v in (
+                ("Access-Control-Allow-Origin", "*"),
+                ("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS"),
+                ("Access-Control-Allow-Headers", "Range"),
+                ("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges"),
+                ("Access-Control-Max-Age", "600"),
+                ("Content-Length", "0"),
+                ("Connection", "close"),
+            ):
+                self.send_header(k, v)
+            self.close_connection = True
+            self.end_headers()
+            return
         if self.command in ("GET", "HEAD") and parts[:2] == ["preview", "stream"]:
             identifier = parts[2] if len(parts) == 3 else ""
             stream = (self.server.preview.stream(identifier) if STREAM_ID.fullmatch(identifier)
@@ -374,6 +397,30 @@ class Handler(BaseHTTPRequestHandler):
         elif self.command == "GET" and parts == ["models"]:
             verify = parse_qs(path.query).get("verify") == ["1"]
             self._json(200, list_models(self.server.config.models_dir, verify=verify))
+        elif self.command == "GET" and parts == ["models", "online"]:
+            qs = parse_qs(path.query)
+            role = qs.get("role", [None])[0]
+            q = qs.get("q", [None])[0]
+            mem_raw = qs.get("memoryGb", [None])[0]
+            memory_gb = int(mem_raw) if isinstance(mem_raw, str) and mem_raw.isdigit() else None
+            self._json(200, discover_online_models(
+                self.server.config.models_dir, role=role, query=q, memory_gb=memory_gb,
+            ))
+        elif self.command == "POST" and parts == ["models", "compare"]:
+            body = self._body()
+            if isinstance(body.get("samplePath"), str) and body["samplePath"].strip():
+                body = body | {"samplePath": self.server.bind_payload({"path": body["samplePath"]})["path"]}
+            with self._watch_disconnect() as cancel:
+                try:
+                    result = compare_local_models(
+                        self.server.media, self.server.config.models_dir, body, cancel_event=cancel,
+                    )
+                except SidecarError:
+                    if not cancel.is_set():
+                        raise
+                    self.close_connection = True
+                else:
+                    self._json(200, result)
         elif self.command == "POST" and parts == ["preview"]:
             body = self._body()
             with self._watch_disconnect() as cancel:
@@ -419,7 +466,7 @@ class Handler(BaseHTTPRequestHandler):
         except (KeyError, TypeError, ValueError, OverflowError):
             self._json(400, SidecarError("BAD_REQUEST", "Invalid JSON request").as_dict())
 
-    do_GET = do_POST = do_HEAD = _handle
+    do_GET = do_POST = do_HEAD = do_OPTIONS = _handle
 
 
 def main():

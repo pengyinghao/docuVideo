@@ -23,7 +23,10 @@
       }
     ],
     "totalBytes": 1926805856,
-    "ollamaModel": "docuvideo-qwen3-vl:2b"
+    "ollamaModel": "docuvideo-qwen3-vl:2b",
+    "minMemoryGb": 8,
+    "recommendedMemoryGb": 16,
+    "tier": 1
   },
   {
     "id": "qwen3-1.7b",
@@ -43,7 +46,10 @@
       }
     ],
     "totalBytes": 1834426016,
-    "ollamaModel": "docuvideo-qwen3:1.7b"
+    "ollamaModel": "docuvideo-qwen3:1.7b",
+    "minMemoryGb": 8,
+    "recommendedMemoryGb": 16,
+    "tier": 1
   },
   {
     "id": "faster-whisper-small",
@@ -80,7 +86,10 @@
         "sha256": "34ce3fe1c5041027b3f8d42912270993f986dbc4bb34cf27f951e34a1e453913"
       }
     ],
-    "totalBytes": 486212372
+    "totalBytes": 486212372,
+    "minMemoryGb": 8,
+    "recommendedMemoryGb": 8,
+    "tier": 1
   },
   {
     "id": "piper-huayan",
@@ -193,7 +202,10 @@
         "sha256": "45bbac6b341c319adc98a532532882e91a9cefc0329aa57bac9ae761c27b291c"
       }
     ],
-    "totalBytes": 176612094
+    "totalBytes": 176612094,
+    "minMemoryGb": 4,
+    "recommendedMemoryGb": 8,
+    "tier": 1
   },
   {
     "id": "kokoro-zh",
@@ -261,6 +273,9 @@
       }
     ],
     "totalBytes": 176390815,
+    "minMemoryGb": 4,
+    "recommendedMemoryGb": 8,
+    "tier": 2,
     "voices": [
       {
         "id": "voice-warm-female",
@@ -312,7 +327,39 @@
       }
     ],
     "totalBytes": 3333462976,
-    "ollamaModel": "docuvideo-qwen3-vl:4b"
+    "ollamaModel": "docuvideo-qwen3-vl:4b",
+    "minMemoryGb": 12,
+    "recommendedMemoryGb": 16,
+    "tier": 2
+  },
+  {
+    "id": "qwen3-vl-8b",
+    "role": "vlm",
+    "name": "Qwen3-VL 8B 高精度画面理解",
+    "description": "更强的视觉理解与相似画面重排模型，适合 16 GB 及以上内存本机运行。",
+    "required": false,
+    "source": "unsloth/Qwen3-VL-8B-Instruct-GGUF",
+    "license": "Apache-2.0",
+    "version": "b93a7ee713758252c555be4210c00540df954dc2",
+    "files": [
+      {
+        "path": "vlm/qwen3-vl-8b/Qwen3-VL-8B-Instruct-Q4_K_M.gguf",
+        "url": "https://huggingface.co/unsloth/Qwen3-VL-8B-Instruct-GGUF/resolve/b93a7ee713758252c555be4210c00540df954dc2/Qwen3-VL-8B-Instruct-Q4_K_M.gguf",
+        "sizeBytes": 5027785568,
+        "sha256": "108e7ff92b78eefd3db4741885104acba514255c11b617d3c7b197a5f46efe89"
+      },
+      {
+        "path": "vlm/qwen3-vl-8b/mmproj-F16.gguf",
+        "url": "https://huggingface.co/unsloth/Qwen3-VL-8B-Instruct-GGUF/resolve/b93a7ee713758252c555be4210c00540df954dc2/mmproj-F16.gguf",
+        "sizeBytes": 1159030336,
+        "sha256": "d406d03ebabefdef86a2c86bf0c1b65f9e046f7a81c218f25de4931b46a07fc4"
+      }
+    ],
+    "totalBytes": 6186815904,
+    "ollamaModel": "docuvideo-qwen3-vl:8b",
+    "minMemoryGb": 16,
+    "recommendedMemoryGb": 24,
+    "tier": 3
   },
   {
     "id": "qwen3-4b",
@@ -332,7 +379,56 @@
       }
     ],
     "totalBytes": 2497280256,
-    "ollamaModel": "docuvideo-qwen3:4b"
+    "ollamaModel": "docuvideo-qwen3:4b",
+    "minMemoryGb": 12,
+    "recommendedMemoryGb": 16,
+    "tier": 2
+  },
+  {
+    "id": "qwen3-8b",
+    "role": "llm",
+    "name": "Qwen3 8B 进阶文案润色",
+    "description": "更强的中文解说创作与去 AI 味模型，适合 16 GB 及以上内存本机运行。",
+    "required": false,
+    "source": "Qwen/Qwen3-8B-GGUF",
+    "license": "Apache-2.0",
+    "version": "7c41481f57cb95916b40956ab2f0b139b296d974",
+    "files": [
+      {
+        "path": "llm/qwen3-8b/Qwen3-8B-Q4_K_M.gguf",
+        "url": "https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/7c41481f57cb95916b40956ab2f0b139b296d974/Qwen3-8B-Q4_K_M.gguf",
+        "sizeBytes": 5027783488,
+        "sha256": "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785"
+      }
+    ],
+    "totalBytes": 5027783488,
+    "ollamaModel": "docuvideo-qwen3:8b",
+    "minMemoryGb": 16,
+    "recommendedMemoryGb": 24,
+    "tier": 3
+  },
+  {
+    "id": "qwen3-14b",
+    "role": "llm",
+    "name": "Qwen3 14B 旗舰文案润色",
+    "description": "高质量长篇纪实解说与风格模仿模型，适合 24 GB 及以上统一内存单槽运行。",
+    "required": false,
+    "source": "Qwen/Qwen3-14B-GGUF",
+    "license": "Apache-2.0",
+    "version": "530227a7d994db8eca5ab5ced2fb692b614357fd",
+    "files": [
+      {
+        "path": "llm/qwen3-14b/Qwen3-14B-Q4_K_M.gguf",
+        "url": "https://huggingface.co/Qwen/Qwen3-14B-GGUF/resolve/530227a7d994db8eca5ab5ced2fb692b614357fd/Qwen3-14B-Q4_K_M.gguf",
+        "sizeBytes": 9001752960,
+        "sha256": "500a8806e85ee9c83f3ae08420295592451379b4f8cf2d0f41c15dffeb6b81f0"
+      }
+    ],
+    "totalBytes": 9001752960,
+    "ollamaModel": "docuvideo-qwen3:14b",
+    "minMemoryGb": 24,
+    "recommendedMemoryGb": 32,
+    "tier": 4
   },
   {
     "id": "faster-whisper-large-v3-turbo",
@@ -375,6 +471,9 @@
         "sha256": "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711"
       }
     ],
-    "totalBytes": 1621665983
+    "totalBytes": 1621665983,
+    "minMemoryGb": 8,
+    "recommendedMemoryGb": 16,
+    "tier": 2
   }
 ]

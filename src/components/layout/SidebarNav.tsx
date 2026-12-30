@@ -4,10 +4,10 @@ import {
   Download,
   Home,
   ListChecks,
-  Play,
   Settings,
   Wand2,
 } from 'lucide-react'
+import { DocuVideoLogo } from '@/components/shared/DocuVideoLogo'
 import { SidebarQuotaPanel } from './SidebarQuotaPanel'
 import type { CliQuotasResponse } from '@/lib/tauriBindings'
 import { isMacTauriWindow } from '@/lib/platform'
@@ -92,18 +92,11 @@ export function SidebarNav({
             type="button"
             onClick={() => onNavigate('categories')}
             aria-label="返回项目总览"
-            className="flex cursor-pointer items-center gap-3 rounded-xl text-left outline-none focus-visible:shadow-[var(--control-focus-shadow)]"
+            className="flex cursor-pointer items-center gap-2.5 rounded-xl text-left outline-none transition-opacity hover:opacity-92 focus-visible:shadow-[var(--control-focus-shadow)]"
           >
-            <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-[#0e9f8a] to-[#085e51] text-white shadow-[0_6px_16px_rgba(10,124,107,0.28)]">
-              <Play className="h-5 w-5 fill-current pl-0.5" />
-            </span>
-            <span className="flex flex-col">
-              <span className="text-[16px] font-bold leading-tight tracking-tight text-[#173342]">
-                AI视频二次创作系统
-              </span>
-              <span className="mt-0.5 text-[11px] font-medium text-[var(--ink-subtle)]">
-                让好内容更有价值
-              </span>
+            <DocuVideoLogo className="h-[38px] w-[38px] shrink-0 drop-shadow-[0_4px_10px_rgba(10,110,98,0.22)]" />
+            <span className="text-[18px] font-bold leading-none tracking-[-0.025em] text-[#173342]">
+              DocuVideo
             </span>
           </button>
         </div>
@@ -119,15 +112,15 @@ export function SidebarNav({
                 aria-current={isActive ? 'page' : undefined}
                 onClick={() => onNavigate(item.id)}
                 className={cn(
-                  'group flex h-11 w-full cursor-pointer items-center gap-2.5 rounded-xl px-3 text-[13.5px] font-medium outline-none transition-[background-color,color,box-shadow] duration-150 focus-visible:shadow-[var(--control-focus-shadow)] xl:gap-3 xl:px-3.5 xl:text-[14px]',
+                  'group flex h-[38px] w-full cursor-pointer items-center gap-2.5 rounded-[9px] px-3 text-[13.5px] font-medium outline-none transition-[background-color,color,box-shadow] duration-150 focus-visible:shadow-[var(--control-focus-shadow)] xl:gap-3 xl:px-3.5 xl:text-[14px]',
                   isActive
-                    ? 'bg-[var(--secondary)] font-semibold text-[var(--secondary-foreground)] shadow-[inset_0_0_0_1px_rgba(14,159,138,0.14)]'
+                    ? 'bg-[var(--secondary)] font-semibold text-[var(--secondary-foreground)] shadow-[inset_0_0_0_1px_rgba(14,159,138,0.12)]'
                     : 'text-[var(--ink-secondary)] hover:bg-[#f2faf7] hover:text-[var(--foreground)]'
                 )}
               >
                 <Icon
                   className={cn(
-                    'h-[18px] w-[18px] transition-colors',
+                    'h-[16px] w-[16px] transition-colors',
                     isActive ? 'text-[#0e9f8a]' : 'text-[#718b96] group-hover:text-[#0e9f8a]'
                   )}
                 />

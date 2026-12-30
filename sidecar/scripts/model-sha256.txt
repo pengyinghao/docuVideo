@@ -33,7 +33,11 @@ eb8aa079ae3cb81d8f4404992f39d61a0cb990947512b5b8d1e54d1f6980e718  tts/kokoro-zh/
 cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30  tts/kokoro-zh/LICENSE
 d4dcd426bfba75752a312b266b80fec8136fbaca13c62d93b7ac41fa67f0492b  vlm/qwen3-vl-4b/Qwen3-VL-4B-Instruct-Q4_K_M.gguf
 1b9f4e92f0fbda14d7d7b58baed86039b8a980fe503d9d6a9393f25c0028f1fc  vlm/qwen3-vl-4b/mmproj-F16.gguf
+108e7ff92b78eefd3db4741885104acba514255c11b617d3c7b197a5f46efe89  vlm/qwen3-vl-8b/Qwen3-VL-8B-Instruct-Q4_K_M.gguf
+d406d03ebabefdef86a2c86bf0c1b65f9e046f7a81c218f25de4931b46a07fc4  vlm/qwen3-vl-8b/mmproj-F16.gguf
 7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5  llm/qwen3-4b/Qwen3-4B-Q4_K_M.gguf
+d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785  llm/qwen3-8b/Qwen3-8B-Q4_K_M.gguf
+500a8806e85ee9c83f3ae08420295592451379b4f8cf2d0f41c15dffeb6b81f0  llm/qwen3-14b/Qwen3-14B-Q4_K_M.gguf
 e76620f83d5f5b69efd3d87e3dc180c1bd21df9fbebacfd4335e5e1efcc018da  asr/faster-whisper-large-v3-turbo/model.bin
 b0253ea6c0d3bea6b1e19e91a02acfd3b53f4467362efcb5a3e6b16c9b3a9b7e  asr/faster-whisper-large-v3-turbo/config.json
 297b13372ac43916285644fb9687add3cc62ee2a1adb60da3dc25cc94c1871fd  asr/faster-whisper-large-v3-turbo/tokenizer.json

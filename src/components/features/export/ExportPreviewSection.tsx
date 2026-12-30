@@ -84,13 +84,13 @@ export function ExportPreviewCard({
         <button
           type="button"
           onClick={() => setPlaying((p) => !p)}
-          className="absolute left-1/2 top-1/2 flex h-12 w-12 -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full bg-black/55 text-white ring-2 ring-white/80 backdrop-blur-xs transition-transform hover:scale-105"
+          className="absolute left-1/2 top-1/2 flex h-[40px] w-[40px] -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full bg-black/55 text-white ring-2 ring-white/80 backdrop-blur-xs transition-transform hover:scale-105"
           aria-label="播放成片预览"
         >
           {playing ? (
-            <Pause className="h-5 w-5" />
+            <Pause className="h-4 w-4" />
           ) : (
-            <Play className="h-5 w-5 fill-current pl-0.5" />
+            <Play className="h-4 w-4 fill-current pl-0.5" />
           )}
         </button>
 
@@ -221,8 +221,8 @@ export function ExportChecklistCard({
                 <Button
                   type="button"
                   variant="ghost"
-                  size="sm"
-                  className="h-[38px] px-3 text-[13px] text-[#0a7c6b] hover:bg-[#e8f6f0]"
+                  size="xs"
+                  className="text-[#0a7c6b] hover:bg-[#e8f6f0]"
                   disabled={item.fixAction === 'subtitle-check' && checkingQuality}
                   onClick={() => onFixAction(item.fixAction!)}
                 >

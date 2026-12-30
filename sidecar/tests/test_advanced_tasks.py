@@ -28,7 +28,7 @@ def test_search_projects_flat_metadata_with_default_and_limit(media):
         return "\n".join(json.dumps(entry) for entry in entries).encode()
 
     media.run = runner
-    result = Ingest(media).search("  自然 纪录片  ", project_id="project-1", exclude_chinese=False)
+    result = Ingest(media).search("  自然 纪录片  ", project_id="project-1", exclude_chinese=False, min_duration_sec=0)
     first, second = result["candidates"]
     assert first == {
         "id": "abcdefghijk", "title": "标题", "durationSec": 25, "uploader": "频道",
@@ -39,7 +39,7 @@ def test_search_projects_flat_metadata_with_default_and_limit(media):
     media.run = lambda *_args, **_kw: b""
     assert Ingest(media).search("no results", 20)["candidates"] == []
     media.run = lambda *_args, **_kw: b"\n".join(json.dumps(e).encode() for e in entries)
-    assert len(Ingest(media).search("limit", 1)["candidates"]) == 1
+    assert len(Ingest(media).search("limit", 1, min_duration_sec=0)["candidates"]) == 1
 
 
 @pytest.mark.parametrize(("query", "limit"), [
@@ -327,7 +327,7 @@ def test_search_defaults_to_excluding_chinese_and_refills_limit(media):
     def run(url, args, cancel, *, timeout):
         calls.append(url)
         recall_limit = int(url.removeprefix("ytsearch").split(":")[0])
-        return "\n".join(json.dumps({"id": f"{i:011}", **row})
+        return "\n".join(json.dumps({"id": f"{i:011}", "duration": 720, **row})
                          for i, row in enumerate(entries[:recall_limit])).encode()
 
     ingest = Ingest(media)

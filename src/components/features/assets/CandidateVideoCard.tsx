@@ -142,19 +142,22 @@ export function CandidateVideoCard({
           <Badge variant="info" className="text-[11px]">
             仅外语 / 排除中文
           </Badge>
+          <Badge variant="neutral" className="text-[11px] tabular-nums">
+            时长 ≥10 分钟
+          </Badge>
           {methodMeta && (
             <Badge variant={methodMeta.tone} className="text-[11px]">
               {methodMeta.label}
             </Badge>
           )}
         </div>
-        <div className="flex items-center gap-3 text-xs text-[#617981]">
+        <div className="flex items-center gap-1 text-xs text-[#617981]">
           {isSimilarMode && onRetry && similarResult && (
             <button
               type="button"
               onClick={onRetry}
               disabled={loading}
-              className="inline-flex h-[38px] cursor-pointer items-center gap-1.5 rounded-lg px-3 text-[13px] font-medium text-[#46616e] hover:bg-[#eff7f3] hover:text-[#0e9f8a] disabled:opacity-50"
+              className="inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-[7px] px-2.5 text-[12px] font-medium text-[#46616e] hover:bg-[#eff7f3] hover:text-[#0e9f8a] disabled:opacity-50"
             >
               <RotateCcw className="h-3.5 w-3.5" />
               再次推荐
@@ -165,7 +168,7 @@ export function CandidateVideoCard({
               type="button"
               onClick={onResetSimilar}
               disabled={loading}
-              className="inline-flex h-[38px] cursor-pointer items-center gap-1.5 rounded-lg px-3 text-[13px] font-medium text-[#46616e] hover:bg-[#eff7f3] hover:text-[#0e9f8a] disabled:opacity-50"
+              className="inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-[7px] px-2.5 text-[12px] font-medium text-[#46616e] hover:bg-[#eff7f3] hover:text-[#0e9f8a] disabled:opacity-50"
             >
               重新选择
             </button>
@@ -174,7 +177,7 @@ export function CandidateVideoCard({
             type="button"
             onClick={onRefresh}
             disabled={loading}
-            className="inline-flex h-[38px] cursor-pointer items-center gap-1.5 rounded-lg px-3 text-[13px] font-medium text-[#46616e] hover:bg-[#eff7f3] hover:text-[#0e9f8a] disabled:opacity-50"
+            className="inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-[7px] px-2.5 text-[12px] font-medium text-[#46616e] hover:bg-[#eff7f3] hover:text-[#0e9f8a] disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             刷新去重状态
@@ -210,13 +213,20 @@ export function CandidateVideoCard({
                   生成 <strong>{similarResult.queries.length}</strong> 个检索词
                 </span>
               )}
+              {typeof similarResult.excludedShortCount === 'number' &&
+                similarResult.excludedShortCount > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-[#eef6f2] px-2 py-0.5 text-[11px] text-[#46616e] tabular-nums">
+                    <Clock className="h-3 w-3 text-[#0e9f8a]" />
+                    已过滤 <strong>{similarResult.excludedShortCount}</strong> 条 &lt;10 分钟短视频
+                  </span>
+                )}
             </div>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               {(seedReferences.length > 0 || similarResult.queries.length > 0) && (
                 <button
                   type="button"
                   onClick={() => setShowSeedDetails((v) => !v)}
-                  className="inline-flex h-[34px] cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-[12px] font-medium text-[#0a7c6b] hover:bg-[#e6f7f1]"
+                  className="inline-flex h-[28px] cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[12px] font-medium text-[#0a7c6b] hover:bg-[#e6f7f1]"
                 >
                   {showSeedDetails ? (
                     <ChevronUp className="h-3 w-3" />
@@ -230,7 +240,7 @@ export function CandidateVideoCard({
                 <button
                   type="button"
                   onClick={() => setShowTechDetails((v) => !v)}
-                  className="inline-flex h-[34px] cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-[12px] font-medium text-[#5a7280] hover:bg-[#ebf3ef]"
+                  className="inline-flex h-[28px] cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[12px] font-medium text-[#5a7280] hover:bg-[#ebf3ef]"
                 >
                   <Info className="h-3 w-3" />
                   {showTechDetails ? '收起技术详情' : '技术详情'}
@@ -367,9 +377,9 @@ export function CandidateVideoCard({
           <p className="max-w-md text-xs text-[#617981]">
             {isSimilarMode
               ? similarResult
-                ? '当前默认仅返回外语视频（已自动排除中文频道/标题）。可尝试调整参考视频、补充英文附加关键词或增加返回数量后重试。'
-                : '基于上传的训练参考视频自动推荐外语 YouTube 候选（默认排除中文频道/标题）。'
-              : '输入关键词搜索 YouTube（默认排除中文频道/标题）或粘贴视频 URL 解析，发现结果将显示在此处。'}
+                ? '当前默认仅返回外语且时长 ≥10 分钟的长视频（已自动排除中文频道/标题与不足 10 分钟的短视频）。可尝试调整参考视频、补充英文附加关键词或增加返回数量后重试。'
+                : '基于上传的训练参考视频自动推荐外语 YouTube 候选长视频（默认排除中文频道/标题与不足 10 分钟短视频）。'
+              : '输入英文关键词搜索 YouTube（默认排除中文频道/标题，仅保留 ≥10 分钟长视频）或粘贴视频 URL 解析，发现结果将显示在此处。'}
           </p>
         </div>
       ) : (
@@ -532,15 +542,16 @@ export function CandidateVideoCard({
                   ) : item.createdHistory ? (
                     <Button
                       variant="outline"
+                      size="sm"
                       onClick={() => onAddToPool(item.id)}
-                      className="min-w-[136px] border-[#e2c288] text-[#7c4d03] hover:bg-[#fff6e5]"
+                      className="min-w-[128px] border-[#e2c288] text-[#7c4d03] hover:bg-[#fff6e5]"
                     >
-                      <Plus className="h-4 w-4" />
+                      <Plus className="h-3.5 w-3.5" />
                       再次加入（已做过）
                     </Button>
                   ) : (
-                    <Button onClick={() => onAddToPool(item.id)} className="min-w-[136px]">
-                      <Plus className="h-4 w-4" />
+                    <Button size="sm" onClick={() => onAddToPool(item.id)} className="min-w-[116px]">
+                      <Plus className="h-3.5 w-3.5" />
                       加入素材池
                     </Button>
                   )}

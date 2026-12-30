@@ -11,7 +11,7 @@ const TabsList = React.forwardRef<
   <BaseTabs.List
     ref={ref}
     className={cn(
-      'inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-[10px] bg-[#eef7f3] p-1.5 text-[#5a7280]',
+      'inline-flex max-w-full flex-wrap items-center gap-[4px] rounded-[10px] bg-[#edf6f2] p-[4px] text-[#5a7280]',
       className
     )}
     {...props}
@@ -26,7 +26,7 @@ const TabsTrigger = React.forwardRef<
   <BaseTabs.Tab
     ref={ref}
     className={cn(
-      'inline-flex h-[42px] cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-[8px] px-4 text-sm font-semibold text-[#5a7280] outline-none transition-[background-color,color,box-shadow] duration-150 hover:text-[#173342] focus-visible:shadow-[0_0_0_2px_rgba(14,159,138,0.14)] aria-[selected=true]:bg-white aria-[selected=true]:text-[#0b6b5c] aria-[selected=true]:shadow-[0_2px_6px_rgba(23,51,66,0.09)] [&_svg]:size-4 [&_svg]:shrink-0',
+      'inline-flex h-[36px] cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[7px] px-3.5 text-[13px] font-semibold text-[#5a7280] outline-none transition-[background-color,color,box-shadow] duration-150 hover:text-[#173342] focus-visible:shadow-[0_0_0_2px_rgba(14,159,138,0.16)] aria-[selected=true]:bg-white aria-[selected=true]:text-[#0b6b5c] aria-[selected=true]:shadow-[0_1px_3px_rgba(23,51,66,0.08)] [&_svg]:size-[15px] [&_svg]:shrink-0',
       className
     )}
     {...props}

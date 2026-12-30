@@ -58,58 +58,58 @@ function TaskStatusCell({ task }: { task: BatchTaskItem }) {
     case 'vision':
     case 'scripting':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#2670d8]">
-          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+        <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-semibold text-[#2670d8]">
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
           {task.statusText}
         </span>
       )
     case 'cutting':
     case 'scoring':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#d48b17]">
-          <Clock className="h-3.5 w-3.5" />
+        <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-semibold text-[#d48b17]">
+          <Clock className="h-3.5 w-3.5 shrink-0" />
           {task.statusText}
         </span>
       )
     case 'analyzing':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#6e56cf]">
-          <BarChart2 className="h-3.5 w-3.5" />
+        <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-semibold text-[#6e56cf]">
+          <BarChart2 className="h-3.5 w-3.5 shrink-0" />
           {task.statusText}
         </span>
       )
     case 'queued':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#617981]">
-          <Clock className="h-3.5 w-3.5" />
+        <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-medium text-[#617981]">
+          <Clock className="h-3.5 w-3.5 shrink-0" />
           排队中
         </span>
       )
     case 'voiced':
     case 'exported':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0e9f8a]">
-          <CheckCircle2 className="h-3.5 w-3.5" />
+        <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-semibold text-[#0e9f8a]">
+          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
           {task.statusText}
         </span>
       )
     case 'paused':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#7a929e]">
-          <Pause className="h-3.5 w-3.5" />
+        <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-medium text-[#7a929e]">
+          <Pause className="h-3.5 w-3.5 shrink-0" />
           已暂停
         </span>
       )
     case 'cancelled':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#7a929e]">
+        <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-medium text-[#7a929e]">
           已取消
         </span>
       )
     case 'failed':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#dc4c4c]">
-          <AlertCircle className="h-3.5 w-3.5" />
+        <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-semibold text-[#dc4c4c]">
+          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
           {task.statusText}
         </span>
       )
@@ -193,7 +193,7 @@ export function BatchQueueTable({
                 key={opt.value}
                 type="button"
                 onClick={() => setStageFilter(opt.value)}
-                className={`inline-flex h-[36px] cursor-pointer items-center rounded-full px-4 text-[13px] font-medium transition-colors ${
+                className={`inline-flex h-[30px] cursor-pointer items-center rounded-full px-3 text-[12px] font-medium transition-colors ${
                   active
                     ? 'bg-[#0e9f8a] text-white'
                     : 'bg-[#f2f8f5] text-[#526c78] hover:bg-[#e1f2eb]'
@@ -215,7 +215,7 @@ export function BatchQueueTable({
               <th className="w-28 px-3 py-3 whitespace-nowrap">状态</th>
               <th className="w-36 px-3 py-3 whitespace-nowrap">进度</th>
               <th className="w-20 px-3 py-3 whitespace-nowrap">开销</th>
-              <th className="w-36 py-3 pl-3 pr-5 text-right whitespace-nowrap">操作</th>
+              <th className="min-w-[148px] py-3 pl-3 pr-5 text-right whitespace-nowrap">操作</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-[#edf5f1]">
@@ -281,7 +281,7 @@ export function BatchQueueTable({
                       </span>
                     </div>
                   </td>
-                  <td className="px-3 py-3.5 text-xs font-semibold text-[#0b6b5c] tabular-nums">
+                  <td className="px-3 py-3.5 text-xs font-semibold text-[#0b6b5c] tabular-nums whitespace-nowrap">
                     {task.cost > 0 ? `$${task.cost.toFixed(2)}` : '本地 ¥0'}
                   </td>
                   <td className="py-3.5 pl-3 pr-5">
@@ -349,7 +349,7 @@ export function BatchQueueTable({
                           <Button
                             variant="ghost"
                             size="icon"
-                            className="h-[38px] w-[38px] text-[#7a929e] hover:bg-[#fff0f0] hover:text-[#b33838]"
+                            className="text-[#7a929e] hover:bg-[#fff0f0] hover:text-[#b33838]"
                             onClick={() => setDeleteTarget(task)}
                             aria-label={`删除任务 ${task.episodeLabel}`}
                             title="删除此任务记录"
@@ -360,7 +360,7 @@ export function BatchQueueTable({
                           <Button
                             variant="ghost"
                             size="icon"
-                            className="h-[38px] w-[38px] text-[#b4c4cb]"
+                            className="text-[#b4c4cb]"
                             disabled
                             aria-label={`运行中不可删除 ${task.episodeLabel}`}
                             title="运行中或排队中任务不可直接删除，请先取消后再删除"

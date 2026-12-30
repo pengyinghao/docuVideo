@@ -46,10 +46,12 @@ import {
   type MaterialStatus,
   type MediaPeaksResult,
   type ModelActionResult,
+  type ModelCompareResult,
   type ModelProgressEvent,
   type ModelsDirInfo,
   type ModelsListResponse,
   type ModelStatusSummary,
+  type OnlineModelsResponse,
   type Project,
   type PublishMetadataInput,
   type QueueEpisodesInput,
@@ -515,6 +517,32 @@ export const tauriApi = {
   getModelsDir: (): Promise<ModelsDirInfo> => tauriInvoke('get_models_dir'),
   setModelsDir: (path: string): Promise<ModelsDirInfo> => tauriInvoke('set_models_dir', { path }),
   listModels: (): Promise<ModelsListResponse> => tauriInvoke('list_models'),
+  discoverOnlineModels: (params?: {
+    role?: string
+    query?: string
+    memoryGb?: number
+  }): Promise<OnlineModelsResponse> =>
+    tauriInvoke('discover_online_models', {
+      role: params?.role ?? null,
+      query: params?.query ?? null,
+      memoryGb: params?.memoryGb ?? null,
+    }),
+  pullOllamaModel: (tag: string): Promise<ModelActionResult> =>
+    tauriInvoke('pull_ollama_model', { tag }),
+  compareLocalModels: (params: {
+    role: 'vlm' | 'llm'
+    modelA: string
+    modelB: string
+    samplePath?: string | null
+    sampleText?: string | null
+  }): Promise<ModelCompareResult> =>
+    tauriInvoke('compare_local_models', {
+      role: params.role,
+      modelA: params.modelA,
+      modelB: params.modelB,
+      samplePath: params.samplePath ?? null,
+      sampleText: params.sampleText ?? null,
+    }),
   getModelStatus: (): Promise<ModelStatusSummary> => tauriInvoke('get_model_status'),
   downloadModel: (modelId: string): Promise<ModelActionResult> =>
     tauriInvoke('download_model', { modelId }),

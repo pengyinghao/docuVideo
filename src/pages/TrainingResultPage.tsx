@@ -287,7 +287,7 @@ export function TrainingResultPage({
               <button
                 type="button"
                 onClick={() => setShowHistory((v) => !v)}
-                className="flex min-h-[40px] w-full cursor-pointer items-center justify-between text-[13px] font-semibold text-[#46616e] hover:text-[#173342]"
+                className="flex min-h-[32px] w-full cursor-pointer items-center justify-between text-[12.5px] font-semibold text-[#46616e] hover:text-[#173342]"
               >
                 <span className="inline-flex items-center gap-1.5">
                   <History className="h-3.5 w-3.5 text-[#0e9f8a]" />
@@ -330,17 +330,17 @@ export function TrainingResultPage({
         </Card>
       </div>
 
-      <div className="flex flex-wrap items-center justify-center gap-4 pt-2">
+      <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
         <Button
           variant="pill"
-          size="lg"
+          size="default"
           onClick={onApplyToProject}
-          className="min-w-[180px]"
+          className="min-w-[160px]"
         >
           <CheckCircle2 className="h-4 w-4" />
           返回分类总览
         </Button>
-        <Button variant="pillOutline" size="lg" onClick={onBackToTraining} className="min-w-[160px]">
+        <Button variant="pillOutline" size="default" onClick={onBackToTraining} className="min-w-[144px]">
           <ArrowLeft className="h-4 w-4" />
           返回重新训练
         </Button>

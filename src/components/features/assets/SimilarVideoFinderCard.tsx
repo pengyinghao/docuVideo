@@ -167,6 +167,9 @@ export function SimilarVideoFinderCard({
             <Badge variant="info" className="text-[11px]">
               默认仅外语 / 排除中文
             </Badge>
+            <Badge variant="neutral" className="text-[11px] tabular-nums">
+              时长 ≥10 分钟
+            </Badge>
             {excludedKeys.length > 0 && (
               <Badge variant="neutral" className="text-[11px] tabular-nums">
                 已排除 {excludedKeys.length} 条
@@ -175,7 +178,7 @@ export function SimilarVideoFinderCard({
           </div>
           {usableSeeds.length > 0 && (
             <p className="text-xs text-[#5a7280]">
-              仅基于上传的训练参考视频分析并推荐外语 YouTube 相似视频（自动排除中文频道/标题，仅获取元数据，不自动下载）。
+              仅基于上传的训练参考视频分析并推荐外语 YouTube 相似长视频（自动排除中文频道/标题与不足 10 分钟的短视频，便于二次裁剪；仅获取元数据，不自动下载）。
             </p>
           )}
         </div>
@@ -199,7 +202,7 @@ export function SimilarVideoFinderCard({
                 size="sm"
                 onClick={handleSubmit}
                 disabled={isSearching || activeSeeds.length === 0 || isUploadingSeed}
-                className="min-w-[132px]"
+                className="min-w-[104px]"
               >
                 {isSearching ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -215,8 +218,8 @@ export function SimilarVideoFinderCard({
 
       {/* Compact playable thumbnail strip (default collapsed grid avoids duplication) */}
       {usableSeeds.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#e0efe8] bg-[#f8fcfa] px-3 py-2">
-          <div className="flex min-w-0 items-center gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-[#e0efe8] bg-[#f8fcfa] px-2.5 py-1.5">
+          <div className="flex min-w-0 items-center gap-2.5">
             <div className="flex items-center -space-x-2">
               {usableSeeds.slice(0, 4).map((seed) => (
                 <button
@@ -224,7 +227,7 @@ export function SimilarVideoFinderCard({
                   type="button"
                   onClick={() => onPreviewSeed?.(seed)}
                   title={`播放：${seed.label}`}
-                  className="group relative h-[42px] w-[64px] shrink-0 cursor-pointer overflow-hidden rounded-lg border-2 border-white bg-[#162730] shadow-xs transition-transform hover:z-10 hover:scale-105"
+                  className="group relative h-[36px] w-[56px] shrink-0 cursor-pointer overflow-hidden rounded-[7px] border-2 border-white bg-[#162730] shadow-xs transition-transform hover:z-10 hover:scale-105"
                 >
                   <MediaThumb
                     src={seed.thumbnail}
@@ -239,17 +242,17 @@ export function SimilarVideoFinderCard({
                 </button>
               ))}
               {usableSeeds.length > 4 && (
-                <span className="inline-flex h-9 w-9 items-center justify-center rounded-lg border-2 border-white bg-[#e4f2ec] text-[10px] font-bold text-[#0a7c6b] tabular-nums">
+                <span className="inline-flex h-[36px] w-[36px] items-center justify-center rounded-[7px] border-2 border-white bg-[#e4f2ec] text-[10px] font-bold text-[#0a7c6b] tabular-nums">
                   +{usableSeeds.length - 4}
                 </span>
               )}
             </div>
-            <span className="truncate text-xs text-[#35515e]">
+            <span className="truncate text-[12.5px] text-[#35515e]">
               训练参考视频 <strong className="tabular-nums">{usableSeeds.length}</strong> 条 · 点击缩略图可直接预览
             </span>
           </div>
 
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             <Button
               type="button"
               variant="ghost"
@@ -258,9 +261,9 @@ export function SimilarVideoFinderCard({
               onClick={() => setShowSeedList((v) => !v)}
             >
               {showSeedList ? (
-                <ChevronUp className="h-4 w-4" />
+                <ChevronUp className="h-3.5 w-3.5" />
               ) : (
-                <ChevronDown className="h-4 w-4" />
+                <ChevronDown className="h-3.5 w-3.5" />
               )}
               {showSeedList ? '收起详情' : '展开视频列表'}
             </Button>
@@ -410,7 +413,7 @@ export function SimilarVideoFinderCard({
                       aria-label={`删除 ${seed.label}`}
                       title="从项目中删除此视频"
                       onClick={() => !isSearching && onDeleteSeed(seed)}
-                      className="inline-flex h-[36px] w-[36px] shrink-0 cursor-pointer items-center justify-center rounded-lg text-[#99aeb4] hover:bg-[#feeeee] hover:text-[#b33838]"
+                      className="inline-flex h-[30px] w-[30px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-[#99aeb4] hover:bg-[#feeeee] hover:text-[#b33838]"
                       disabled={isSearching}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -420,7 +423,7 @@ export function SimilarVideoFinderCard({
                       type="button"
                       aria-label={`移除本地视频 ${seed.label}`}
                       onClick={() => !isSearching && onRemoveLocalSeed(seed.filePath)}
-                      className="inline-flex h-[36px] w-[36px] shrink-0 cursor-pointer items-center justify-center rounded-lg text-[#99aeb4] hover:bg-[#feeeee] hover:text-[#b33838]"
+                      className="inline-flex h-[30px] w-[30px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-[#99aeb4] hover:bg-[#feeeee] hover:text-[#b33838]"
                       disabled={isSearching}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -439,14 +442,14 @@ export function SimilarVideoFinderCard({
       )}
 
       {/* Primary Action Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#e8f2ee] pt-3.5">
-        <div className="flex flex-wrap items-center gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-[#e8f2ee] pt-3">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => setShowAdvanced((v) => !v)}
-            className="inline-flex min-h-[38px] cursor-pointer items-center gap-2 rounded-lg px-2.5 text-[13px] font-medium text-[#46616e] transition-colors hover:bg-[#eff7f3] hover:text-[#0a7c6b]"
+            className="inline-flex h-[32px] cursor-pointer items-center gap-1.5 rounded-[8px] px-2.5 text-[12.5px] font-medium text-[#46616e] transition-colors hover:bg-[#eff7f3] hover:text-[#0a7c6b]"
           >
-            <Settings2 className="h-4 w-4" />
+            <Settings2 className="h-[15px] w-[15px]" />
             <span>高级设置</span>
             <span className="text-[11px] text-[#7a929e] tabular-nums">
               （返回 {limit} 条
@@ -461,7 +464,7 @@ export function SimilarVideoFinderCard({
           </button>
 
           {onToggleHideCreated && (
-            <label className="inline-flex min-h-[38px] cursor-pointer items-center gap-2 rounded-lg border border-[#e0efe8] bg-[#f7fcfa] px-3 text-[13px] text-[#35515e]">
+            <label className="inline-flex h-[32px] cursor-pointer items-center gap-2 rounded-[8px] border border-[#e0efe8] bg-[#f7fcfa] px-2.5 text-[12.5px] text-[#35515e]">
               <Switch
                 checked={hideCreatedVideos}
                 onCheckedChange={(checked) => void onToggleHideCreated(checked)}
@@ -475,7 +478,7 @@ export function SimilarVideoFinderCard({
             <button
               type="button"
               onClick={onToggleHistoryPanel}
-              className={`inline-flex h-[38px] cursor-pointer items-center gap-1.5 rounded-lg border px-3.5 text-[13px] font-medium transition-colors ${
+              className={`inline-flex h-[32px] cursor-pointer items-center gap-1.5 rounded-[8px] border px-3 text-[12.5px] font-medium transition-colors ${
                 showHistoryPanel
                   ? 'border-[#0a7c6b] bg-[#eaf8f3] text-[#085e51]'
                   : 'border-[#dcece5] bg-white text-[#46616e] hover:border-[#0a7c6b]'
@@ -494,7 +497,7 @@ export function SimilarVideoFinderCard({
             size="sm"
             onClick={() => void onPickLocalSeeds()}
             disabled={isSearching || isUploadingSeed}
-            className="text-xs text-[#46616e]"
+            className="text-[12.5px] text-[#46616e]"
           >
             {isUploadingSeed ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -517,7 +520,7 @@ export function SimilarVideoFinderCard({
                   type="button"
                   disabled={isSearching}
                   onClick={() => setLimit(opt)}
-                  className={`cursor-pointer rounded-lg border px-3 py-1 text-xs font-medium tabular-nums transition-colors ${
+                  className={`inline-flex h-[30px] cursor-pointer items-center rounded-[7px] border px-3 text-[12px] font-medium tabular-nums transition-colors ${
                     limit === opt
                       ? 'border-[#0a7c6b] bg-[#e6f7f2] text-[#085e51]'
                       : 'border-[#d8e7e1] bg-white text-[#46616e] hover:border-[#0a7c6b]'

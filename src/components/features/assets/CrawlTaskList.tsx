@@ -131,7 +131,7 @@ export function CrawlTaskList({
               key={opt.value}
               type="button"
               onClick={() => setFilter(opt.value)}
-              className={`min-h-[36px] cursor-pointer rounded-full px-3.5 py-1.5 text-[13px] font-medium transition-colors ${
+              className={`inline-flex h-[30px] cursor-pointer items-center rounded-full px-3 text-[12px] font-medium transition-colors ${
                 active
                   ? 'bg-[#0e9f8a] text-white'
                   : 'bg-[#f2f8f5] text-[#526c78] hover:bg-[#e1f2eb]'
@@ -231,7 +231,7 @@ export function CrawlTaskList({
                           <SelectTrigger
                             size="small"
                             aria-label={`${task.title} 归属合集`}
-                            className="h-[38px] min-w-[130px] text-[13px]"
+                            className="h-[32px] min-w-[120px] text-[12px]"
                           >
                             <SelectValue>{task.collection ?? '未归属'}</SelectValue>
                           </SelectTrigger>
@@ -343,7 +343,7 @@ export function CrawlTaskList({
                       variant="pill"
                       size="sm"
                       onClick={() => onSendToWorkbench(task)}
-                      className="px-4"
+                      className="px-3.5"
                     >
                       <Clapperboard className="h-3.5 w-3.5" />
                       进入工作台

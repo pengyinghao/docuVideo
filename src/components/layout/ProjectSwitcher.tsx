@@ -30,15 +30,15 @@ export function ProjectSwitcher({
 
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger className="inline-flex h-10 cursor-pointer items-center gap-2.5 rounded-full border border-[#d7e8e0] bg-[#f7fcfa] pl-1.5 pr-3.5 text-sm font-semibold text-[#173342] outline-none transition-[border-color,background-color,box-shadow] duration-200 hover:border-[#26b8a0] hover:bg-white focus-visible:border-[#0e9f8a] focus-visible:shadow-[0_0_0_2px_rgba(14,159,138,0.12)]">
+      <DropdownMenuTrigger className="inline-flex h-[34px] cursor-pointer items-center gap-2 rounded-full border border-[#d7e8e0] bg-[#f7fcfa] pl-1 pr-3 text-[13px] font-semibold text-[#173342] outline-none transition-[border-color,background-color,box-shadow] duration-200 hover:border-[#26b8a0] hover:bg-white focus-visible:border-[#0e9f8a] focus-visible:shadow-[0_0_0_2px_rgba(14,159,138,0.12)]">
         <MediaThumb
           src={activeProject?.avatar}
           alt={activeProject?.name ?? '项目'}
-          className="h-7 w-7 rounded-full object-cover ring-1 ring-[#cde2d8]"
+          className="h-[26px] w-[26px] rounded-full object-cover ring-1 ring-[#cde2d8]"
           icon={<FolderKanban className="h-3.5 w-3.5 opacity-75" />}
         />
         <span className="max-w-[160px] truncate">{activeProject?.name ?? '暂无项目'}</span>
-        <ChevronDown className="h-4 w-4 text-[#617981]" />
+        <ChevronDown className="h-3.5 w-3.5 text-[#617981]" />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-[236px]">
         <DropdownMenuGroup>

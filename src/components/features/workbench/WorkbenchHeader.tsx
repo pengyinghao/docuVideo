@@ -58,16 +58,16 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
                 onChange={(e) => onTitleChange(e.target.value)}
                 onBlur={() => setEditingTitle(false)}
                 onKeyDown={(e) => e.key === 'Enter' && setEditingTitle(false)}
-                className="h-8 w-64 text-base font-bold"
+                className="h-[32px] w-64 text-[14px] font-bold"
                 autoFocus
               />
             ) : (
               <>
-                <h1 className="text-[20px] font-bold tracking-tight text-[#173342]">{title}</h1>
+                <h1 className="text-[19px] font-bold tracking-tight text-[#173342]">{title}</h1>
                 <button
                   type="button"
                   onClick={() => setEditingTitle(true)}
-                  className="inline-flex h-[36px] w-[36px] cursor-pointer items-center justify-center rounded-lg text-[#7a929e] hover:bg-[#eff7f3] hover:text-[#0e9f8a]"
+                  className="inline-flex h-[28px] w-[28px] cursor-pointer items-center justify-center rounded-[7px] text-[#7a929e] hover:bg-[#eff7f3] hover:text-[#0e9f8a]"
                   aria-label="编辑标题"
                 >
                   <Pencil className="h-3.5 w-3.5" />
@@ -103,10 +103,10 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2.5">
+      <div className="flex flex-wrap items-center gap-2">
         {onToggleFullFidelity && (
           <label
-            className={`inline-flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+            className={`inline-flex h-[32px] cursor-pointer items-center gap-2 rounded-[8px] border px-2.5 text-[12px] font-medium transition-colors ${
               fullFidelity
                 ? 'border-[#0e9f8a] bg-[#e6f7f2] text-[#0b6b5c]'
                 : 'border-[#d7e6df] bg-[#f8fcfb] text-[#46616e]'
@@ -123,15 +123,15 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
           </label>
         )}
         <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#0e9f8a] tabular-nums">
-          <CheckCircle2 className="h-4 w-4" />
+          <CheckCircle2 className="h-3.5 w-3.5" />
           {lastSavedLabel ?? '已实时同步本地数据库'}
         </span>
-        <Button variant="outline" onClick={onTogglePreview}>
-          <Eye className="h-4 w-4 text-[#0e9f8a]" />
+        <Button variant="outline" size="sm" onClick={onTogglePreview}>
+          <Eye className="h-[15px] w-[15px] text-[#0e9f8a]" />
           {isPlaying ? '暂停预览' : '预览'}
         </Button>
-        <Button onClick={onGoExport}>
-          <Rocket className="h-4 w-4" />
+        <Button size="default" onClick={onGoExport}>
+          <Rocket className="h-[15px] w-[15px]" />
           导出成片
         </Button>
       </div>

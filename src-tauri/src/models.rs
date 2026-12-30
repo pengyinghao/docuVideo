@@ -1527,6 +1527,10 @@ pub struct SimilarSearchResult {
     #[serde(default)]
     pub filtered_created_count: u32,
     #[serde(default)]
+    pub excluded_short_count: u32,
+    #[serde(default)]
+    pub min_duration_sec: u32,
+    #[serde(default)]
     pub excluded_ids: Vec<String>,
     #[serde(default)]
     pub hide_created_applied: bool,

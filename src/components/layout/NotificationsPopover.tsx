@@ -24,10 +24,10 @@ export function NotificationsPopover({
 
   return (
     <Popover>
-      <PopoverTrigger className="relative inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border border-[#d7e8e0] bg-white text-[#46616e] outline-none transition-[border-color,background-color,color,box-shadow] hover:border-[#26b8a0] hover:text-[#0b6b5c] focus-visible:border-[#0e9f8a] focus-visible:shadow-[0_0_0_2px_rgba(14,159,138,0.12)]">
-        <Bell className="h-[18px] w-[18px]" />
+      <PopoverTrigger className="relative inline-flex h-[34px] w-[34px] cursor-pointer items-center justify-center rounded-full border border-[#d7e8e0] bg-white text-[#46616e] outline-none transition-[border-color,background-color,color,box-shadow] hover:border-[#26b8a0] hover:text-[#0b6b5c] focus-visible:border-[#0e9f8a] focus-visible:shadow-[0_0_0_2px_rgba(14,159,138,0.12)]">
+        <Bell className="h-[16px] w-[16px]" />
         {recentItems.length > 0 && (
-          <span className="absolute right-2.5 top-2.5 h-2 w-2 rounded-full bg-[#e65a5a] ring-2 ring-white" />
+          <span className="absolute right-[7px] top-[7px] h-[7px] w-[7px] rounded-full bg-[#e65a5a] ring-2 ring-white" />
         )}
         <span className="sr-only">系统通知</span>
       </PopoverTrigger>

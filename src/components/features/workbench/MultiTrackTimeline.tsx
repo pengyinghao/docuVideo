@@ -426,7 +426,7 @@ export const MultiTrackTimeline = React.memo(function MultiTrackTimeline({
             type="button"
             disabled={!canUndo}
             onClick={onUndo}
-            className="inline-flex h-[36px] cursor-pointer items-center gap-1.5 rounded-lg px-3 text-[13px] font-medium text-[#5a7280] hover:bg-[#eff7f3] hover:text-[#173342] disabled:cursor-not-allowed disabled:opacity-40"
+            className="inline-flex h-[30px] cursor-pointer items-center gap-1 rounded-[7px] px-2.5 text-[12px] font-medium text-[#5a7280] hover:bg-[#eff7f3] hover:text-[#173342] disabled:cursor-not-allowed disabled:opacity-40"
             title="撤销（Cmd/Ctrl + Z）"
           >
             <Undo2 className="h-3.5 w-3.5" />
@@ -438,7 +438,7 @@ export const MultiTrackTimeline = React.memo(function MultiTrackTimeline({
             type="button"
             disabled={!canRedo}
             onClick={onRedo}
-            className="inline-flex h-[36px] cursor-pointer items-center gap-1.5 rounded-lg px-3 text-[13px] font-medium text-[#5a7280] hover:bg-[#eff7f3] hover:text-[#173342] disabled:cursor-not-allowed disabled:opacity-40"
+            className="inline-flex h-[30px] cursor-pointer items-center gap-1 rounded-[7px] px-2.5 text-[12px] font-medium text-[#5a7280] hover:bg-[#eff7f3] hover:text-[#173342] disabled:cursor-not-allowed disabled:opacity-40"
             title="重做（Cmd/Ctrl + Shift + Z）"
           >
             <Redo2 className="h-3.5 w-3.5" />
@@ -451,7 +451,7 @@ export const MultiTrackTimeline = React.memo(function MultiTrackTimeline({
           <button
             type="button"
             onClick={onSplitAtPlayhead}
-            className="inline-flex h-[36px] cursor-pointer items-center gap-1.5 rounded-lg bg-[#edf8f4] px-3.5 text-[13px] font-semibold text-[#0b6b5c] hover:bg-[#d7f0e6]"
+            className="inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-[7px] bg-[#edf8f4] px-2.5 text-[12px] font-semibold text-[#0b6b5c] hover:bg-[#d7f0e6]"
             title="在播放头位置将当前片段拆分为两段"
           >
             <Scissors className="h-3.5 w-3.5" />
@@ -462,7 +462,7 @@ export const MultiTrackTimeline = React.memo(function MultiTrackTimeline({
             <button
               type="button"
               onClick={() => onToggleChapter(activeChapter.id)}
-              className={`inline-flex h-[36px] cursor-pointer items-center gap-1.5 rounded-lg px-3.5 text-[13px] font-medium transition-colors ${
+              className={`inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-[7px] px-2.5 text-[12px] font-medium transition-colors ${
                 activeChapter.status === 'keep'
                   ? 'bg-[#fdecec] text-[#cc3d3d] hover:bg-[#fadada]'
                   : 'bg-[#ddf3ec] text-[#0b6b5c] hover:bg-[#caeade]'
@@ -488,7 +488,7 @@ export const MultiTrackTimeline = React.memo(function MultiTrackTimeline({
                 type="button"
                 disabled={activeKeepIdx <= 0}
                 onClick={() => onMoveChapterStep(activeChapterId, -1)}
-                className="inline-flex h-[34px] w-[34px] cursor-pointer items-center justify-center rounded-lg text-[#5a7280] hover:bg-white hover:text-[#0e9f8a] disabled:cursor-not-allowed disabled:opacity-35"
+                className="inline-flex h-[28px] w-[28px] cursor-pointer items-center justify-center rounded-[7px] text-[#5a7280] hover:bg-white hover:text-[#0e9f8a] disabled:cursor-not-allowed disabled:opacity-35"
                 title="前移当前片段顺序"
                 aria-label="前移片段"
               >
@@ -498,7 +498,7 @@ export const MultiTrackTimeline = React.memo(function MultiTrackTimeline({
                 type="button"
                 disabled={activeKeepIdx >= keepClips.length - 1}
                 onClick={() => onMoveChapterStep(activeChapterId, 1)}
-                className="inline-flex h-[34px] w-[34px] cursor-pointer items-center justify-center rounded-lg text-[#5a7280] hover:bg-white hover:text-[#0e9f8a] disabled:cursor-not-allowed disabled:opacity-35"
+                className="inline-flex h-[28px] w-[28px] cursor-pointer items-center justify-center rounded-[7px] text-[#5a7280] hover:bg-white hover:text-[#0e9f8a] disabled:cursor-not-allowed disabled:opacity-35"
                 title="后移当前片段顺序"
                 aria-label="后移片段"
               >
@@ -522,7 +522,7 @@ export const MultiTrackTimeline = React.memo(function MultiTrackTimeline({
           <button
             type="button"
             onClick={() => setAutoScroll((v) => !v)}
-            className={`inline-flex h-[34px] cursor-pointer items-center rounded-full px-3 text-[12px] font-medium transition-colors ${
+            className={`inline-flex h-[28px] cursor-pointer items-center rounded-full px-2.5 text-[11.5px] font-medium transition-colors ${
               autoScroll
                 ? 'bg-[#ddf3ec] text-[#0b6b5c]'
                 : 'bg-[#f4f7f6] text-[#7a929e]'
@@ -541,7 +541,7 @@ export const MultiTrackTimeline = React.memo(function MultiTrackTimeline({
                 onNotify('当前环境未接入画面分析接口')
               }
             }}
-            className="inline-flex h-[34px] cursor-pointer items-center gap-1.5 rounded-full bg-[#f4fbf8] px-3 text-[12px] font-medium text-[#46616e] ring-1 ring-[#d7e8e0] hover:text-[#0e9f8a] disabled:opacity-60"
+            className="inline-flex h-[28px] cursor-pointer items-center gap-1 rounded-full bg-[#f4fbf8] px-2.5 text-[11.5px] font-medium text-[#46616e] ring-1 ring-[#d7e8e0] hover:text-[#0e9f8a] disabled:opacity-60"
           >
             <Sparkles className={`h-3 w-3 text-[#0e9f8a] ${isAnalyzing ? 'animate-pulse' : ''}`} />
             {isAnalyzing ? '分析中...' : '重新分析'}
@@ -604,7 +604,7 @@ export const MultiTrackTimeline = React.memo(function MultiTrackTimeline({
                     <button
                       type="button"
                       onClick={onToggleOriginalMuted}
-                      className="inline-flex h-[36px] w-[36px] cursor-pointer items-center justify-center rounded-lg text-[#7a929e] hover:bg-white/60 hover:text-[#cc3d3d]"
+                      className="inline-flex h-[28px] w-[28px] cursor-pointer items-center justify-center rounded-[7px] text-[#7a929e] hover:bg-white/60 hover:text-[#cc3d3d]"
                       title={originalMuted ? '取消原声静音' : '静音原声轨'}
                       aria-label={originalMuted ? '开启原声' : '静音原声'}
                     >
@@ -623,7 +623,7 @@ export const MultiTrackTimeline = React.memo(function MultiTrackTimeline({
                     <button
                       type="button"
                       onClick={() => setAmbientMuted((m) => !m)}
-                      className="inline-flex h-[36px] w-[36px] cursor-pointer items-center justify-center rounded-lg text-[#7a929e] hover:bg-white/60 hover:text-[#7c65e0]"
+                      className="inline-flex h-[28px] w-[28px] cursor-pointer items-center justify-center rounded-[7px] text-[#7a929e] hover:bg-white/60 hover:text-[#7c65e0]"
                       title={ambientMuted ? '开启环境声示意' : '静音环境声'}
                       aria-label={ambientMuted ? '开启环境声' : '静音环境声'}
                     >
@@ -1015,7 +1015,7 @@ export const MultiTrackTimeline = React.memo(function MultiTrackTimeline({
                   key={ch.id}
                   type="button"
                   onClick={() => onToggleChapter(ch.id)}
-                  className="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-full bg-white px-3 py-1.5 text-[12px] font-medium text-[#7a4b4b] ring-1 ring-[#eccfcf] hover:bg-[#edf9f4] hover:text-[#0b6b5c] hover:ring-[#b7e2d4]"
+                  className="inline-flex min-h-[28px] cursor-pointer items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#7a4b4b] ring-1 ring-[#eccfcf] hover:bg-[#edf9f4] hover:text-[#0b6b5c] hover:ring-[#b7e2d4]"
                   title="点击恢复该段到成片时间轴"
                 >
                   <RotateCcw className="h-2.5 w-2.5" />

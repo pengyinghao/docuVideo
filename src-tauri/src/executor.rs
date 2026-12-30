@@ -1966,6 +1966,7 @@ impl TaskExecutor {
             "query": trimmed,
             "limit": request_limit,
             "excludeChinese": true,
+            "minDurationSec": 600,
         });
         if hide_created {
             if let Ok((exclude_ids, exclude_urls)) = self.repo.list_excluded_youtube_ids_and_urls() {
@@ -3043,6 +3044,7 @@ impl TaskExecutor {
             "useModel": use_model.unwrap_or(true),
             "allowFallback": allow_fallback.unwrap_or(true),
             "excludeChinese": true,
+            "minDurationSec": 600,
         });
         if hide_created {
             if let Ok((exclude_ids, exclude_urls)) = self.repo.list_excluded_youtube_ids_and_urls() {
@@ -3203,6 +3205,16 @@ impl TaskExecutor {
             .and_then(|v| v.as_u64())
             .map(|n| n as u32)
             .unwrap_or(sidecar_excluded_ids.len() as u32);
+        let excluded_short_count = result
+            .get("excludedShortCount")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32)
+            .unwrap_or(0);
+        let min_duration_sec = result
+            .get("minDurationSec")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32)
+            .unwrap_or(600);
         let timings_ms = result.get("timingsMs").cloned();
         let raw_items = result
             .get("candidates")
@@ -3259,6 +3271,8 @@ impl TaskExecutor {
             method,
             used_fallback,
             filtered_created_count,
+            excluded_short_count,
+            min_duration_sec,
             excluded_ids: local_excluded_ids,
             hide_created_applied: hide_created,
             timings_ms,

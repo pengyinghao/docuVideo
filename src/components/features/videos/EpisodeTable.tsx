@@ -173,7 +173,7 @@ export function EpisodeTable({
                       <DropdownMenu>
                         <DropdownMenuTrigger
                           aria-label={`更多操作：${ep.title}`}
-                          className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-[7px] border border-[#d7e6df] bg-white text-[#5a7280] outline-none transition-[border-color,color,box-shadow] duration-150 hover:border-[#26b8a0] hover:text-[#0b6b5c] focus-visible:border-[#0e9f8a] focus-visible:shadow-[0_0_0_2px_rgba(14,159,138,0.12)]"
+                          className="inline-flex h-[32px] w-[32px] cursor-pointer items-center justify-center rounded-[8px] border border-[#d5e5de] bg-white text-[#5a7280] outline-none transition-[border-color,color,box-shadow] duration-150 hover:border-[#26b8a0] hover:text-[#0b6b5c] focus-visible:border-[#0e9f8a] focus-visible:shadow-[0_0_0_2px_rgba(14,159,138,0.12)]"
                         >
                           <MoreHorizontal className="h-4 w-4" />
                         </DropdownMenuTrigger>
@@ -223,17 +223,17 @@ export function EpisodeTable({
         <div className="flex items-center gap-2">
           <button
             type="button"
-            className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-[7px] border border-[#d7e6df] bg-white text-[#617981] transition-colors hover:border-[#26b8a0] hover:text-[#0b6b5c]"
+            className="inline-flex h-[32px] w-[32px] cursor-pointer items-center justify-center rounded-[8px] border border-[#d5e5de] bg-white text-[#617981] transition-colors hover:border-[#26b8a0] hover:text-[#0b6b5c]"
             aria-label="上一页"
           >
             <ChevronLeft className="h-4 w-4" />
           </button>
-          <span className="inline-flex h-9 min-w-9 items-center justify-center rounded-[7px] bg-[#0e9f8a] px-2.5 font-semibold text-white tabular-nums">
+          <span className="inline-flex h-[32px] min-w-[32px] items-center justify-center rounded-[8px] bg-[#0e9f8a] px-2 font-semibold text-white tabular-nums">
             1
           </span>
           <button
             type="button"
-            className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-[7px] border border-[#d7e6df] bg-white text-[#617981] transition-colors hover:border-[#26b8a0] hover:text-[#0b6b5c]"
+            className="inline-flex h-[32px] w-[32px] cursor-pointer items-center justify-center rounded-[8px] border border-[#d5e5de] bg-white text-[#617981] transition-colors hover:border-[#26b8a0] hover:text-[#0b6b5c]"
             aria-label="下一页"
           >
             <ChevronRight className="h-4 w-4" />

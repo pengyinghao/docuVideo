@@ -364,7 +364,7 @@ export function ExternalAgentsSection({
                         patchDraft(agent.id, { executablePath: e.target.value })
                       }
                       placeholder={agent.defaultExecutablePath ?? `留空则自动探测 ${agent.id}`}
-                      className="h-10 flex-1 font-mono text-[13px]"
+                      className="h-[34px] flex-1 font-mono text-[12.5px]"
                     />
                     <Button
                       variant="outline"
@@ -397,7 +397,7 @@ export function ExternalAgentsSection({
                           ? '留空使用 ~/.codex，或选择独立 CODEX_HOME'
                           : '留空继承本机登录，或选择独立隔离 HOME 目录'
                       }
-                      className="h-10 flex-1 font-mono text-[13px]"
+                      className="h-[34px] flex-1 font-mono text-[12.5px]"
                     />
                     <Button
                       variant="outline"
@@ -419,7 +419,7 @@ export function ExternalAgentsSection({
                       value={draft.model}
                       onChange={(e) => patchDraft(agent.id, { model: e.target.value })}
                       placeholder={isCodex ? '如 o3 / gpt-5-codex' : '留空使用 CLI 默认'}
-                      className="h-10 font-mono text-[13px]"
+                      className="h-[34px] font-mono text-[12.5px]"
                     />
                   </div>
                   <div className="space-y-1">
@@ -430,7 +430,7 @@ export function ExternalAgentsSection({
                         patchDraft(agent.id, { extraArgsText: e.target.value })
                       }
                       placeholder={isCodex ? '如 --full-auto' : '如 --quiet'}
-                      className="h-10 font-mono text-[13px]"
+                      className="h-[34px] font-mono text-[12.5px]"
                     />
                   </div>
                 </div>

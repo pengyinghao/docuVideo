@@ -3837,6 +3837,10 @@ async fn optional_models_selection_env_injection_fallback_and_delete_protection(
         stage: None,
         task_id: None,
         active: false,
+        min_memory_gb: None,
+        recommended_memory_gb: None,
+        tier: None,
+        discovered: false,
     };
 
     let catalog = vec![
@@ -3903,6 +3907,36 @@ async fn optional_models_selection_env_injection_fallback_and_delete_protection(
     assert_eq!(summary.fallback_notices.len(), 1);
     assert!(summary.fallback_notices[0].contains("qwen3-4b"));
     assert!(check_required_models_for_roles_with_settings(&resp, &settings, &["vlm", "llm", "asr"], "test").is_ok());
+
+    // Uninstalling superseded base models while stronger models are installed keeps all roles ready!
+    let upgraded_catalog = vec![
+        make_model("qwen3-vl-2b", "vlm", true, false, Some("docuvideo-qwen3-vl:2b")),
+        make_model("qwen3-vl-8b", "vlm", false, true, Some("docuvideo-qwen3-vl:8b")),
+        make_model("qwen3-1.7b", "llm", true, false, Some("docuvideo-qwen3:1.7b")),
+        make_model("qwen3-8b", "llm", false, true, Some("docuvideo-qwen3:8b")),
+        make_model("faster-whisper-small", "asr", true, false, None),
+        make_model("faster-whisper-large-v3-turbo", "asr", false, true, None),
+        make_model("piper-huayan", "tts", true, false, None),
+        make_model("kokoro-zh", "tts", false, true, None),
+    ];
+    let mut upgraded_settings = settings.clone();
+    upgraded_settings.active_vlm_model_id = Some("qwen3-vl-8b".to_string());
+    upgraded_settings.active_llm_model_id = Some("qwen3-8b".to_string());
+    upgraded_settings.active_asr_model_id = Some("faster-whisper-large-v3-turbo".to_string());
+    let upgraded_resp = ModelsListResponse {
+        models: upgraded_catalog,
+        ..resp.clone()
+    };
+    let upgraded_summary = summarize_models_with_settings(&upgraded_resp, &upgraded_settings);
+    assert!(upgraded_summary.all_required_ready);
+    assert_eq!(upgraded_summary.required_installed, 4);
+    assert!(check_required_models_for_roles_with_settings(
+        &upgraded_resp,
+        &upgraded_settings,
+        &["vlm", "llm", "asr", "tts"],
+        "test"
+    )
+    .is_ok());
 
     // Stub /models endpoint for ModelManager validation + delete protection
     let models_json = serde_json::to_string(&resp).unwrap();
@@ -5522,6 +5556,7 @@ async fn test_search_similar_youtube_with_stub_sidecar() {
         assert_eq!(subs[0]["payload"]["limit"], 18); // over-fetched for creation_history filter
         assert_eq!(subs[0]["payload"]["queries"], serde_json::json!(["重卡变速箱"]));
         assert_eq!(subs[0]["payload"]["excludeChinese"], serde_json::json!(true));
+        assert_eq!(subs[0]["payload"]["minDurationSec"], serde_json::json!(600));
     }
 
     // 2) Auto-discovery via include_project_seeds (picks ready material + style profile ref)
@@ -7439,9 +7474,11 @@ async fn test_search_similar_auto_seeds_only_reference_and_sends_exclude_chinese
     assert_eq!(subs.len(), 2);
     assert_eq!(subs[0]["kind"], "ingest.findSimilar");
     assert_eq!(subs[0]["payload"]["excludeChinese"], serde_json::json!(true));
+    assert_eq!(subs[0]["payload"]["minDurationSec"], serde_json::json!(600));
     assert_eq!(subs[0]["payload"]["referencePaths"].as_array().unwrap().len(), 1);
     assert_eq!(subs[1]["kind"], "ingest.search");
     assert_eq!(subs[1]["payload"]["excludeChinese"], serde_json::json!(true));
+    assert_eq!(subs[1]["payload"]["minDurationSec"], serde_json::json!(600));
 
     stub.abort();
 }

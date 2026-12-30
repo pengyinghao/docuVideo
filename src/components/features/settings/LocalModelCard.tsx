@@ -15,6 +15,7 @@ import {
   RefreshCw,
   Server,
   ShieldCheck,
+  Sparkles,
   Square,
   Trash2,
   X,
@@ -22,6 +23,7 @@ import {
 import { Badge, Button, Card, Input, Progress, Switch } from '@/components/ui'
 import type {
   AppInfo,
+  DeviceInfo,
   ModelProgressEvent,
   ModelsDirInfo,
   ModelStatusSummary,
@@ -29,6 +31,14 @@ import type {
   SidecarLogEvent,
   SidecarStatusInfo,
 } from '@/lib/tauriBindings'
+import {
+  assessModelHardwareFit,
+  buildPostInstallUpgradePlan,
+  computeRoleReadiness,
+  findRunnableUpgradeModels,
+  findSupersededInstalledModels,
+  selectOneClickUpgradeModels,
+} from '@/lib/modelDiscovery'
 import { formatBytes } from '@/lib/tauriMappers'
 import type { AppSettings, LocalModelItem } from '@/types/app'
 
@@ -43,18 +53,28 @@ interface LocalModelCardProps {
   modelsMessage?: string | null
   modelsLoading?: boolean
   downloadingAll?: boolean
+  upgradingRecommended?: boolean
   isTauri?: boolean
   appInfo?: AppInfo | null
+  deviceInfo?: DeviceInfo | null
+  recentlyInstalledModelIds?: string[]
   sidecarStatus?: SidecarStatusInfo | null
   sidecarHealth?: SidecarHealth | null
   sidecarLogs?: SidecarLogEvent[]
   onRefreshModels?: () => void
   onDownloadModel?: (modelId: string) => void
   onDownloadAllMissing?: () => void
+  onUpgradeRecommended?: (modelIds: string[]) => void
   onCancelModelDownload?: (modelId: string) => void
   onVerifyModel?: (modelId: string) => void
   onDeleteModel?: (modelId: string) => void
+  onDeleteModelsBatch?: (modelIds: string[]) => void
   onSelectActiveModel?: (role: 'vlm' | 'llm' | 'asr', modelId: string) => void
+  onSwitchAndUninstallOld?: (
+    switchTargets: Array<{ role: 'vlm' | 'llm' | 'asr'; modelId: string }>,
+    oldModelIds: string[]
+  ) => void
+  onDismissRecentlyInstalledModels?: () => void
   onOpenModelsDir?: () => void
   onChangeModelsDir?: (path: string) => Promise<boolean>
   onStartSidecar?: () => void
@@ -90,18 +110,25 @@ export function LocalModelCard({
   modelsMessage,
   modelsLoading = false,
   downloadingAll = false,
+  upgradingRecommended = false,
   isTauri = false,
   appInfo,
+  deviceInfo,
+  recentlyInstalledModelIds = [],
   sidecarStatus,
   sidecarHealth,
   sidecarLogs = [],
   onRefreshModels,
   onDownloadModel,
   onDownloadAllMissing,
+  onUpgradeRecommended,
   onCancelModelDownload,
   onVerifyModel,
   onDeleteModel,
+  onDeleteModelsBatch,
   onSelectActiveModel,
+  onSwitchAndUninstallOld,
+  onDismissRecentlyInstalledModels,
   onOpenModelsDir,
   onChangeModelsDir,
   onStartSidecar,
@@ -115,6 +142,8 @@ export function LocalModelCard({
   const [editingDir, setEditingDir] = React.useState(false)
   const [dirDraft, setDirDraft] = React.useState(modelsDirInfo?.modelsRoot ?? settings.modelsRoot ?? '')
   const [confirmDeleteId, setConfirmDeleteId] = React.useState<string | null>(null)
+  const [confirmCleanupAll, setConfirmCleanupAll] = React.useState(false)
+  const [cleanupDismissed, setCleanupDismissed] = React.useState(false)
 
   React.useEffect(() => {
     setDirDraft(modelsDirInfo?.modelsRoot ?? settings.modelsRoot ?? '')
@@ -129,15 +158,46 @@ export function LocalModelCard({
     ? modelsDirInfo.subdirs
     : ['vlm', 'llm', 'asr', 'tts', 'ollama']
 
-  const requiredModels = React.useMemo(
-    () => models.filter((m) => m.required !== false),
-    [models]
+  const activeByRole = React.useMemo(
+    () => ({
+      VLM: modelStatus?.activeVlmModelId || settings.activeVlmModelId || 'qwen3-vl-2b',
+      LLM: modelStatus?.activeLlmModelId || settings.activeLlmModelId || 'qwen3-1.7b',
+      ASR: modelStatus?.activeAsrModelId || settings.activeAsrModelId || 'faster-whisper-small',
+    }),
+    [
+      modelStatus?.activeVlmModelId,
+      modelStatus?.activeLlmModelId,
+      modelStatus?.activeAsrModelId,
+      settings.activeVlmModelId,
+      settings.activeLlmModelId,
+      settings.activeAsrModelId,
+    ]
   )
-  const requiredInstalled = requiredModels.filter(
-    (m) => m.status === 'installed' || m.status === 'ready'
-  ).length
-  const missingRequired = requiredModels.filter(
-    (m) => m.status !== 'installed' && m.status !== 'ready'
+
+  const roleReadiness = React.useMemo(
+    () => computeRoleReadiness(models, activeByRole),
+    [models, activeByRole]
+  )
+  const requiredInstalled = roleReadiness.readyRolesCount
+  const requiredTotalCount = roleReadiness.totalRolesCount
+  const missingRequired = roleReadiness.missingBaseModels
+
+  const totalMemoryGb = deviceInfo?.totalMemoryGb ?? null
+  const runnableUpgrades = React.useMemo(
+    () => findRunnableUpgradeModels(models, activeByRole, totalMemoryGb),
+    [models, activeByRole, totalMemoryGb]
+  )
+  const oneClickSelection = React.useMemo(
+    () => selectOneClickUpgradeModels(models, activeByRole, totalMemoryGb),
+    [models, activeByRole, totalMemoryGb]
+  )
+  const supersededSummary = React.useMemo(
+    () => findSupersededInstalledModels(models, activeByRole),
+    [models, activeByRole]
+  )
+  const postInstallPlan = React.useMemo(
+    () => buildPostInstallUpgradePlan(recentlyInstalledModelIds, models, activeByRole),
+    [recentlyInstalledModelIds, models, activeByRole]
   )
 
   const filteredModels = React.useMemo(
@@ -148,16 +208,20 @@ export function LocalModelCard({
     () => filteredModels.filter((m) => m.required !== false),
     [filteredModels]
   )
+  const filteredDiscovered = React.useMemo(
+    () => filteredModels.filter((m) => m.required === false && m.discovered),
+    [filteredModels]
+  )
   const filteredOptional = React.useMemo(
-    () => filteredModels.filter((m) => m.required === false),
+    () => filteredModels.filter((m) => m.required === false && !m.discovered),
     [filteredModels]
   )
 
   const fallbackNotices = modelStatus?.fallbackNotices ?? []
   const getActiveIdForRole = (role: LocalModelItem['role']): string | null => {
-    if (role === 'VLM') return modelStatus?.activeVlmModelId || settings.activeVlmModelId || 'qwen3-vl-2b'
-    if (role === 'LLM') return modelStatus?.activeLlmModelId || settings.activeLlmModelId || 'qwen3-1.7b'
-    if (role === 'ASR') return modelStatus?.activeAsrModelId || settings.activeAsrModelId || 'faster-whisper-small'
+    if (role === 'VLM') return activeByRole.VLM
+    if (role === 'LLM') return activeByRole.LLM
+    if (role === 'ASR') return activeByRole.ASR
     return null
   }
 
@@ -197,8 +261,8 @@ export function LocalModelCard({
   }
 
   const overallRequiredPct =
-    requiredModels.length > 0
-      ? Math.round((requiredInstalled / requiredModels.length) * 100)
+    requiredTotalCount > 0
+      ? Math.round((requiredInstalled / requiredTotalCount) * 100)
       : 100
 
   return (
@@ -221,7 +285,7 @@ export function LocalModelCard({
                 variant={missingRequired.length === 0 ? 'default' : 'warning'}
                 className="px-2 py-0 text-[10px] tabular-nums"
               >
-                必需 {requiredInstalled}/{requiredModels.length} 已安装
+                必需角色 {requiredInstalled}/{requiredTotalCount} 已就绪
               </Badge>
             </div>
             <p className="mt-0.5 text-xs text-[#617981]">
@@ -276,7 +340,7 @@ export function LocalModelCard({
                 <Input
                   value={dirDraft}
                   onChange={(e) => setDirDraft(e.target.value)}
-                  className="h-10 flex-1 font-mono text-[13px]"
+                  className="h-[32px] flex-1 font-mono text-[12.5px]"
                   placeholder="输入可写的绝对路径，例如 ~/Movies/docuVideo-models"
                 />
                 <Button size="sm" className="px-3" onClick={() => void handleSaveDir()}>
@@ -450,6 +514,254 @@ export function LocalModelCard({
         </div>
       )}
 
+      {/* Post-install immediate upgrade & old-model uninstall recommendation */}
+      {postInstallPlan && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#9fdac8] bg-[#edfbf5] px-4 py-3 text-xs text-[#104c41]"
+        >
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-2 font-bold text-[#0c5a4d]">
+              <Sparkles className="h-4 w-4 shrink-0 text-[#0e9f8a]" />
+              <span>
+                新模型「{postInstallPlan.installedModels.map((m) => m.name).join('、')}」已安装完成
+                {postInstallPlan.reclaimBytes > 0
+                  ? `，推荐卸载旧模型释放 ${formatBytes(postInstallPlan.reclaimBytes)}`
+                  : '，推荐立即设为默认启用'}
+              </span>
+            </div>
+            {postInstallPlan.oldModelsToRemove.length > 0 && (
+              <div className="text-[11px] text-[#2c665b]">
+                同角色已安装的旧模型：{postInstallPlan.oldModelsToRemove.map((m) => m.name).join('、')}
+              </div>
+            )}
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            <Button
+              size="sm"
+              onClick={() =>
+                onSwitchAndUninstallOld?.(
+                  postInstallPlan.switchTargets,
+                  postInstallPlan.oldModelsToRemove.map((m) => m.id)
+                )
+              }
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              {postInstallPlan.switchTargets.length > 0 && postInstallPlan.oldModelsToRemove.length > 0
+                ? `一键设为默认并卸载旧模型（释放 ${formatBytes(postInstallPlan.reclaimBytes)}）`
+                : postInstallPlan.oldModelsToRemove.length > 0
+                  ? `卸载旧模型（释放 ${formatBytes(postInstallPlan.reclaimBytes)}）`
+                  : '一键设为默认'}
+            </Button>
+            {postInstallPlan.switchTargets.length > 0 && postInstallPlan.oldModelsToRemove.length > 0 && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => onSwitchAndUninstallOld?.(postInstallPlan.switchTargets, [])}
+              >
+                仅设为默认
+              </Button>
+            )}
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={onDismissRecentlyInstalledModels}
+            >
+              暂不处理
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* Auto-discovered stronger runnable models matched to this machine's RAM */}
+      {runnableUpgrades.length > 0 && (
+        <div className="space-y-2.5 rounded-2xl border border-[#cce8df] bg-[#f4fcf9] p-3.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Sparkles className="h-4 w-4 text-[#0e9f8a]" />
+              <span className="font-bold text-[#173342]">
+                已按本机硬件自动发现 {runnableUpgrades.length} 个更强可运行模型
+              </span>
+              {totalMemoryGb ? (
+                <Badge variant="info" className="px-2 py-0 text-[10px] tabular-nums">
+                  {deviceInfo?.cpuBrand ? `${deviceInfo.cpuBrand} · ` : ''}
+                  {totalMemoryGb} GB 内存适配
+                </Badge>
+              ) : null}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {oneClickSelection.items.length > 0 && (
+                <Button
+                  size="sm"
+                  disabled={upgradingRecommended || activeDownloadCount > 0}
+                  title={`将依次下载并校验：${oneClickSelection.items.map((i) => i.model.name).join('、')}（每角色自动精选本机最流畅的高配版）`}
+                  onClick={() =>
+                    onUpgradeRecommended?.(oneClickSelection.items.map((i) => i.model.id))
+                  }
+                >
+                  {upgradingRecommended ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
+                  {upgradingRecommended
+                    ? '正在加入升级队列…'
+                    : `一键升级（${oneClickSelection.items.length} 个 · ${formatBytes(oneClickSelection.totalDownloadBytes)}）`}
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant="ghost"
+                className="px-2.5 text-[#3b636e]"
+                disabled={modelsLoading}
+                onClick={onRefreshModels}
+              >
+                <RefreshCw className={`h-3 w-3 ${modelsLoading ? 'animate-spin' : ''}`} />
+                重新扫描
+              </Button>
+            </div>
+          </div>
+          <p className="text-[11px] text-[#55727d]">
+            根据当前统一内存自动筛选出比在用版本更强的开源模型（同时支持自动扫描本机 Ollama 已拉取的自定义模型）；安装后将自动推荐卸载同角色旧版本释放空间。
+          </p>
+          <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
+            {runnableUpgrades.slice(0, 3).map(({ model, fit, currentBest }) => (
+              <div
+                key={`upgrade-${model.id}`}
+                className="flex flex-col justify-between gap-2 rounded-xl border border-[#d7ede5] bg-white px-3 py-2.5"
+              >
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge variant={ROLE_BADGE_VARIANT[model.role]} className="px-1.5 py-0 text-[10px]">
+                      {model.role}
+                    </Badge>
+                    <span className="font-semibold text-[#173342]">{model.name}</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                    <Badge
+                      variant={fit.level === 'recommended' ? 'default' : 'warning'}
+                      className="px-1.5 py-0 text-[10px]"
+                    >
+                      {fit.label}
+                    </Badge>
+                    <span className="text-[#617981] tabular-nums">
+                      {model.totalBytes ? formatBytes(model.totalBytes) : `${model.sizeGb.toFixed(1)} GB`}
+                    </span>
+                  </div>
+                  {currentBest && (
+                    <div className="text-[10px] text-[#6d8591]">
+                      强于当前：{currentBest.name}
+                    </div>
+                  )}
+                </div>
+                <div className="flex justify-end">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="px-3"
+                    disabled={activeDownloadCount > 0}
+                    onClick={() => onDownloadModel?.(model.id)}
+                  >
+                    <Download className="h-3 w-3" />
+                    下载升级
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Persistent superseded old-model cleanup recommendation */}
+      {!cleanupDismissed && supersededSummary.items.length > 0 && (
+        <div className="space-y-2.5 rounded-2xl border border-[#eeddb8] bg-[#fffcf4] p-3.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <HardDrive className="h-4 w-4 text-[#c97e0a]" />
+              <span className="font-bold text-[#6c4507]">
+                检测到 {supersededSummary.items.length} 个已被替代的旧模型，推荐卸载以释放{' '}
+                {formatBytes(supersededSummary.totalReclaimBytes)}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {confirmCleanupAll ? (
+                <>
+                  <Button
+                    size="sm"
+                    variant="destructive"
+                    className="px-3"
+                    onClick={() => {
+                      setConfirmCleanupAll(false)
+                      onDeleteModelsBatch?.(supersededSummary.items.map((i) => i.model.id))
+                    }}
+                  >
+                    确认卸载全部 ({supersededSummary.items.length})
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="px-2.5"
+                    onClick={() => setConfirmCleanupAll(false)}
+                  >
+                    取消
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="border-[#e3c384] bg-white px-3 text-[#7c4d03] hover:bg-[#fff6e2]"
+                    onClick={() => setConfirmCleanupAll(true)}
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    一键卸载旧模型
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="px-2 text-[#8a6d3b]"
+                    onClick={() => setCleanupDismissed(true)}
+                  >
+                    忽略
+                  </Button>
+                </>
+              )}
+            </div>
+          </div>
+          <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+            {supersededSummary.items.map((item) => (
+              <div
+                key={`old-${item.model.id}`}
+                className="flex items-center justify-between gap-2 rounded-xl border border-[#f2e4c7] bg-white px-3 py-2"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <Badge variant={ROLE_BADGE_VARIANT[item.model.role]} className="px-1.5 py-0 text-[10px]">
+                      {item.model.role}
+                    </Badge>
+                    <span className="truncate font-semibold text-[#173342]">{item.model.name}</span>
+                    <span className="shrink-0 text-[11px] font-medium text-[#8f6015] tabular-nums">
+                      {formatBytes(item.reclaimBytes)}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 truncate text-[10px] text-[#7a643d]">{item.reason}</div>
+                </div>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="shrink-0 px-2.5 text-[#a04133] hover:bg-[#fff1ef] hover:text-[#b33838]"
+                  onClick={() => onDeleteModel?.(item.model.id)}
+                >
+                  <Trash2 className="h-3 w-3" />
+                  卸载
+                </Button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Role filter pills */}
       <div className="flex flex-wrap items-center gap-1.5">
         {ROLE_FILTERS.map((f) => {
@@ -461,7 +773,7 @@ export function LocalModelCard({
               key={f.id}
               type="button"
               onClick={() => setRoleFilter(f.id)}
-              className={`inline-flex h-[36px] cursor-pointer items-center gap-1 rounded-full px-4 text-[13px] font-medium transition-colors ${
+              className={`inline-flex h-[30px] cursor-pointer items-center gap-1 rounded-full px-3 text-[12px] font-medium transition-colors ${
                 active
                   ? 'bg-[#0e9f8a] text-white'
                   : 'bg-[#f1f8f5] text-[#46616e] hover:bg-[#e1f2eb]'
@@ -508,6 +820,7 @@ export function LocalModelCard({
             selectableRole && (model.active || getActiveIdForRole(model.role) === model.id)
           )
 
+          const fit = assessModelHardwareFit(model, totalMemoryGb)
           const displayTotal =
             model.totalBytes && model.totalBytes > 0
               ? formatBytes(model.totalBytes)
@@ -545,6 +858,10 @@ export function LocalModelCard({
                       <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
                         必需
                       </Badge>
+                    ) : model.discovered ? (
+                      <Badge variant="info" className="px-1.5 py-0 text-[10px]">
+                        本机自动发现
+                      </Badge>
                     ) : (
                       <Badge variant="neutral" className="px-1.5 py-0 text-[10px]">
                         可选
@@ -555,6 +872,20 @@ export function LocalModelCard({
                         当前默认
                       </Badge>
                     )}
+                    {totalMemoryGb ? (
+                      <Badge
+                        variant={
+                          fit.level === 'insufficient'
+                            ? 'danger'
+                            : fit.level === 'heavy'
+                              ? 'warning'
+                              : 'neutral'
+                        }
+                        className="px-1.5 py-0 text-[10px]"
+                      >
+                        {fit.label}
+                      </Badge>
+                    ) : null}
                     <Badge variant="neutral" className="px-1.5 py-0 text-[10px]">
                       {model.quantization}
                     </Badge>
@@ -665,16 +996,18 @@ export function LocalModelCard({
                         设为默认
                       </Button>
                     )}
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="px-3"
-                      disabled={isBusy}
-                      onClick={() => onVerifyModel?.(model.id)}
-                    >
-                      <ShieldCheck className="h-3 w-3" />
-                      校验
-                    </Button>
+                    {!model.discovered && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="px-3"
+                        disabled={isBusy}
+                        onClick={() => onVerifyModel?.(model.id)}
+                      >
+                        <ShieldCheck className="h-3 w-3" />
+                        校验
+                      </Button>
+                    )}
                     {isActiveModel ? (
                       <Button
                         size="sm"
@@ -712,7 +1045,7 @@ export function LocalModelCard({
                       <Button
                         size="sm"
                         variant="ghost"
-                        className="h-[38px] px-3.5 text-[13px] text-[#7a929e] hover:text-[#cc3d3d]"
+                        className="text-[#7a929e] hover:text-[#cc3d3d]"
                         disabled={isBusy}
                         onClick={() => setConfirmDeleteId(model.id)}
                       >
@@ -767,6 +1100,22 @@ export function LocalModelCard({
                 </div>
               </div>
             )}
+            {filteredDiscovered.length > 0 && (
+              <div className="space-y-2 border-t border-[#ebf3ef] pt-3">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#173342]">
+                  <span>本机 Ollama 自动发现模型</span>
+                  <Badge variant="info" className="px-1.5 py-0 text-[10px]">
+                    自动扫描
+                  </Badge>
+                  <span className="text-[11px] font-normal text-[#617981]">
+                    从本机 Ollama 自动识别视觉/文本能力，可直接「设为默认」使用
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  {filteredDiscovered.map(renderModelCard)}
+                </div>
+              </div>
+            )}
             {filteredOptional.length > 0 && (
               <div className="space-y-2 border-t border-[#ebf3ef] pt-3">
                 <div className="flex items-center gap-2 text-xs font-semibold text-[#173342]">
@@ -775,7 +1124,7 @@ export function LocalModelCard({
                     非必需
                   </Badge>
                   <span className="text-[11px] font-normal text-[#617981]">
-                    缺失不阻塞使用；已安装后可点击「设为默认」切换并自动重启推理服务
+                    缺失不阻塞使用；已按本机内存标注流畅度，安装后推荐卸载旧版本释放空间
                   </span>
                 </div>
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-2">

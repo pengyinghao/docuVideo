@@ -264,6 +264,10 @@ export interface LocalModelItem {
   errorMessage?: string
   taskId?: string | null
   active?: boolean
+  minMemoryGb?: number | null
+  recommendedMemoryGb?: number | null
+  tier?: number | null
+  discovered?: boolean
 }
 
 export interface AppSettings {

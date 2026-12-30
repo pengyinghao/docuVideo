@@ -8,21 +8,21 @@ export type InputVariant = 'outlined' | 'filled' | 'borderless'
 export type InputStatus = 'error' | 'warning'
 
 const SIZE_STYLES: Record<ControlSize, string> = {
-  small: 'h-[36px] rounded-[8px] px-3 text-[13px] leading-[20px]',
-  middle: 'h-[42px] rounded-[9px] px-3.5 text-sm leading-[22px]',
-  large: 'h-[46px] rounded-[10px] px-4 text-[15px] leading-[24px]',
+  small: 'h-[32px] rounded-[8px] px-2.5 text-[13px] leading-[18px]',
+  middle: 'h-[36px] rounded-[8px] px-3 text-[13.5px] leading-[20px]',
+  large: 'h-[40px] rounded-[9px] px-3.5 text-[14px] leading-[22px]',
 }
 
 const TEXTAREA_SIZE_STYLES: Record<ControlSize, string> = {
-  small: 'rounded-[4px] px-[7px] py-[2px] text-xs leading-[1.6]',
-  middle: 'rounded-[6px] px-[11px] py-[5px] text-sm leading-[1.5714]',
-  large: 'rounded-[8px] px-[11px] py-[7px] text-[15px] leading-[1.55]',
+  small: 'rounded-[6px] px-2.5 py-1 text-[12.5px] leading-[1.55]',
+  middle: 'rounded-[8px] px-3 py-1.5 text-[13.5px] leading-[1.55]',
+  large: 'rounded-[9px] px-3.5 py-2 text-[14px] leading-[1.55]',
 }
 
 const ADDON_SIZE_STYLES: Record<ControlSize, string> = {
-  small: 'h-[36px] px-3 text-[13px]',
-  middle: 'h-[42px] px-3.5 text-sm',
-  large: 'h-[46px] px-4 text-[15px]',
+  small: 'h-[32px] px-2.5 text-[13px]',
+  middle: 'h-[36px] px-3 text-[13.5px]',
+  large: 'h-[40px] px-3.5 text-[14px]',
 }
 
 const ADDON_RADIUS_LEFT: Record<ControlSize, string> = {

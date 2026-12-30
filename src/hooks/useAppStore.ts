@@ -36,10 +36,12 @@ import type {
   ExportQualityReport,
   ExportRecord,
   Material,
+  ModelCompareResult,
   ModelProgressEvent,
   ModelsDirInfo,
   ModelsListResponse,
   ModelStatusSummary,
+  OnlineModelsResponse,
   PublishMetadataInput,
   RustAppSettings,
   ScriptLine,
@@ -142,6 +144,13 @@ export function useAppStore() {
   const [modelsMessage, setModelsMessage] = React.useState<string | null>(null)
   const [modelsLoading, setModelsLoading] = React.useState<boolean>(false)
   const [downloadingAll, setDownloadingAll] = React.useState<boolean>(false)
+  const [upgradingRecommended, setUpgradingRecommended] = React.useState<boolean>(false)
+  const [recentlyInstalledModelIds, setRecentlyInstalledModelIds] = React.useState<string[]>([])
+  const [onlineModels, setOnlineModels] = React.useState<OnlineModelsResponse | null>(null)
+  const [onlineLoading, setOnlineLoading] = React.useState<boolean>(false)
+  const [pullingTag, setPullingTag] = React.useState<string | null>(null)
+  const [comparingModels, setComparingModels] = React.useState<boolean>(false)
+  const [compareResult, setCompareResult] = React.useState<ModelCompareResult | null>(null)
   const [modelBannerDismissed, setModelBannerDismissed] = React.useState<boolean>(false)
   const demoDownloadTimersRef = React.useRef<Map<string, number>>(new Map())
   const modelsRef = React.useRef<LocalModelItem[]>(models)
@@ -1005,8 +1014,18 @@ export function useAppStore() {
             evt.status === 'failed' ||
             evt.status === 'cancelled'
           ) {
+            if (evt.modelId.startsWith('ollama:')) {
+              setPullingTag((prev) =>
+                prev && `ollama:${prev}` === evt.modelId ? null : prev
+              )
+            }
             if (evt.status === 'installed') {
               notify(evt.message || '模型已安装并校验通过')
+              if (evt.stage !== 'verify') {
+                setRecentlyInstalledModelIds((prev) =>
+                  prev.includes(evt.modelId) ? prev : [...prev, evt.modelId]
+                )
+              }
             } else if (evt.status === 'failed' || evt.status === 'invalid') {
               notify(evt.error || evt.message || '模型操作失败', 'error')
             }
@@ -3696,11 +3715,45 @@ export function useAppStore() {
       try {
         await tauriApi.deleteModel(modelId)
         notify('已提交模型删除请求', 'info')
+        await refreshModels()
       } catch (err) {
         notifyError(err, '删除模型失败')
       }
     },
-    [isTauri, notify, notifyError]
+    [isTauri, notify, notifyError, refreshModels]
+  )
+
+  const deleteModelsBatch = React.useCallback(
+    async (modelIds: string[]) => {
+      const uniqueIds = Array.from(new Set(modelIds.filter(Boolean)))
+      if (uniqueIds.length === 0) return
+      if (!isTauri) {
+        const dropSet = new Set(uniqueIds)
+        setModels((prev) =>
+          prev.map((m) =>
+            dropSet.has(m.id)
+              ? { ...m, status: 'missing' as const, progress: 0, installedBytes: 0, stage: undefined }
+              : m
+          )
+        )
+        notify(`演示模式：已卸载 ${uniqueIds.length} 个旧模型`, 'info')
+        return
+      }
+      let succeeded = 0
+      for (const id of uniqueIds) {
+        try {
+          await tauriApi.deleteModel(id)
+          succeeded += 1
+        } catch (err) {
+          notifyError(err, `卸载模型 ${id} 失败`)
+        }
+      }
+      if (succeeded > 0) {
+        notify(`已提交卸载 ${succeeded} 个旧模型，正在释放磁盘空间`, 'success')
+        await refreshModels()
+      }
+    },
+    [isTauri, notify, notifyError, refreshModels]
   )
 
   const selectActiveModel = React.useCallback(
@@ -3734,6 +3787,155 @@ export function useAppStore() {
       }
     },
     [isTauri, notify, notifyError, refreshModels]
+  )
+
+  const switchModelAndUninstallOld = React.useCallback(
+    async (
+      switchTargets: Array<{ role: 'vlm' | 'llm' | 'asr'; modelId: string }>,
+      oldModelIds: string[]
+    ) => {
+      for (const target of switchTargets) {
+        await selectActiveModel(target.role, target.modelId)
+      }
+      const keepSet = new Set(switchTargets.map((t) => t.modelId))
+      const toRemove = oldModelIds.filter((id) => id && !keepSet.has(id))
+      if (toRemove.length > 0) {
+        await deleteModelsBatch(toRemove)
+      }
+      setRecentlyInstalledModelIds([])
+    },
+    [deleteModelsBatch, selectActiveModel]
+  )
+
+  const dismissRecentlyInstalledModels = React.useCallback(() => {
+    setRecentlyInstalledModelIds([])
+  }, [])
+
+  const fetchOnlineModels = React.useCallback(
+    async (params?: { role?: string; query?: string }) => {
+      setOnlineLoading(true)
+      try {
+        if (!isTauri) {
+          setOnlineModels({
+            onlineReachable: true,
+            sourceNote: '浏览器演示模式',
+            error: null,
+            models: [],
+          })
+          return
+        }
+        const res = await tauriApi.discoverOnlineModels({
+          role: params?.role,
+          query: params?.query,
+          memoryGb: deviceInfo?.totalMemoryGb ? Math.round(deviceInfo.totalMemoryGb) : undefined,
+        })
+        setOnlineModels(res)
+      } catch (err) {
+        notifyError(err, '联网获取在线模型推荐失败')
+      } finally {
+        setOnlineLoading(false)
+      }
+    },
+    [deviceInfo?.totalMemoryGb, isTauri, notifyError]
+  )
+
+  const pullOllamaModel = React.useCallback(
+    async (tag: string) => {
+      const clean = tag.trim()
+      if (!clean) return
+      setPullingTag(clean)
+      try {
+        if (!isTauri) {
+          notify(`演示模式：已开始拉取 Ollama 标签 ${clean}`, 'info')
+          setPullingTag(null)
+          return
+        }
+        const res = await tauriApi.pullOllamaModel(clean)
+        notify(res.message || `已开始拉取 Ollama 模型 ${clean}`, 'info')
+      } catch (err) {
+        setPullingTag(null)
+        notifyError(err, `拉取 Ollama 模型 ${clean} 失败`)
+      }
+    },
+    [isTauri, notify, notifyError]
+  )
+
+  const compareLocalModels = React.useCallback(
+    async (params: {
+      role: 'vlm' | 'llm'
+      modelA: string
+      modelB: string
+      samplePath?: string | null
+      sampleText?: string | null
+    }) => {
+      setComparingModels(true)
+      try {
+        if (!isTauri) {
+          notify('浏览器预览模式无法执行本机实测对比', 'info')
+          return
+        }
+        const res = await tauriApi.compareLocalModels(params)
+        setCompareResult(res)
+        if (res.modelA.error || res.modelB.error) {
+          notify('对比已完成，但其中有模型返回异常，请查看详情', 'warning')
+        } else {
+          notify('双模型本机实测对比完成')
+        }
+      } catch (err) {
+        notifyError(err, '执行双模型实测对比失败')
+      } finally {
+        setComparingModels(false)
+      }
+    },
+    [isTauri, notify, notifyError]
+  )
+
+  const openExternalUrl = React.useCallback(
+    async (url: string) => {
+      if (!url) return
+      try {
+        await tauriApi.openExternalUrl(url)
+      } catch (err) {
+        notifyError(err, '打开外部链接失败')
+      }
+    },
+    [notifyError]
+  )
+
+  const upgradeRecommendedModels = React.useCallback(
+    async (modelIds: string[]) => {
+      const uniqueIds = Array.from(new Set(modelIds.filter(Boolean)))
+      if (uniqueIds.length === 0) return
+      setUpgradingRecommended(true)
+      try {
+        const names = uniqueIds
+          .map((id) => modelsRef.current.find((m) => m.id === id)?.name ?? id)
+          .join('、')
+        if (!isTauri) {
+          for (const id of uniqueIds) {
+            startDemoDownload(id)
+          }
+          notify(`演示模式：已开始一键升级（${names}）`, 'info')
+          return
+        }
+        let queued = 0
+        for (const id of uniqueIds) {
+          try {
+            await tauriApi.downloadModel(id)
+            queued += 1
+          } catch (err) {
+            notifyError(err, `排队下载 ${id} 失败`)
+            break
+          }
+        }
+        if (queued > 0) {
+          notify(`已开启一键升级（${queued} 个模型：${names}），将依次自动下载并校验`, 'success')
+        }
+      } finally {
+        setUpgradingRecommended(false)
+      }
+    },
+    [isTauri, notify, notifyError, startDemoDownload]
   )
 
   const downloadAllMissingModels = React.useCallback(async () => {
@@ -4413,10 +4615,25 @@ export function useAppStore() {
     refreshModels,
     downloadModel,
     downloadAllMissingModels,
+    upgradeRecommendedModels,
+    upgradingRecommended,
     cancelModelDownload,
     verifyModel,
     deleteModel,
+    deleteModelsBatch,
     selectActiveModel,
+    switchModelAndUninstallOld,
+    recentlyInstalledModelIds,
+    dismissRecentlyInstalledModels,
+    onlineModels,
+    onlineLoading,
+    pullingTag,
+    comparingModels,
+    compareResult,
+    fetchOnlineModels,
+    pullOllamaModel,
+    compareLocalModels,
+    openExternalUrl,
     openModelsDir,
     changeModelsDir,
     clearCache,

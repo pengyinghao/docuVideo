@@ -226,7 +226,10 @@ export function WorkbenchPage({
 
         <VideoPreviewStage
           videoRef={player.videoRef}
+          videoBRef={player.videoBRef}
+          activeVideoSlot={player.activeVideoSlot}
           narrationRef={player.narrationRef}
+          narrationBRef={player.narrationBRef}
           subtitle={activeChapter?.scriptText ?? ''}
           sceneSummary={
             activeChapter?.sceneSummary ?? '请点击左侧分段以查看该段画面的简述信息。'

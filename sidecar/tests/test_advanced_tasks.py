@@ -131,6 +131,9 @@ def test_advanced_export_speed_vertical_bgm_and_narration(media, source, tmp_pat
     assert "00:00:00,600 --> 00:00:01,400" in (destination / "zh-Hans.srt").read_text()
     meta = json.loads((destination / "meta.json").read_text())
     assert (meta["render"]["width"], meta["render"]["height"]) == (out["width"], out["height"])
+    assert meta["render"]["frameCount"] == out["frameCount"] == 38
+    assert meta["render"]["frameRate"] == out["frameRate"] == "25"
+    assert meta["render"]["videoDuration"] == out["videoDuration"] == 1.52
     assert meta["bgm"] == {"volume": 0.2, "fadeSec": 0.1, "path": str(bgm), "rights": payload["rights"]}
     assert meta["outputDuration"] == 1.5 and meta["removedDuration"] == 1
 

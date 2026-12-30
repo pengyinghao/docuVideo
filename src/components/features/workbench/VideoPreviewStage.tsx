@@ -23,7 +23,10 @@ import { formatPreciseTimecode } from '@/lib/edl'
 
 interface VideoPreviewStageProps {
   videoRef: React.RefObject<HTMLVideoElement | null>
+  videoBRef?: React.RefObject<HTMLVideoElement | null>
+  activeVideoSlot?: 'A' | 'B'
   narrationRef: React.RefObject<HTMLAudioElement | null>
+  narrationBRef?: React.RefObject<HTMLAudioElement | null>
   videoSrc?: string
   subtitle: string
   sceneSummary: string
@@ -53,7 +56,10 @@ const ASPECT_LABELS: Record<string, string> = {
 
 export function VideoPreviewStage({
   videoRef,
+  videoBRef,
+  activeVideoSlot = 'A',
   narrationRef,
+  narrationBRef,
   videoSrc = DEMO_VIDEO_SRC,
   subtitle,
   sceneSummary,
@@ -77,6 +83,7 @@ export function VideoPreviewStage({
 }: VideoPreviewStageProps) {
   const isPortraitCrop = aspectRatio === '9:16'
   const stageRef = React.useRef<HTMLDivElement | null>(null)
+  const resolvedVideoSrc = resolveMediaSrc(videoSrc)
 
   const handleFullscreen = () => {
     const el = stageRef.current
@@ -91,6 +98,7 @@ export function VideoPreviewStage({
   return (
     <Card className="flex min-w-0 flex-col justify-between overflow-hidden p-2.5 xl:col-span-5">
       <audio ref={narrationRef} preload="auto" className="hidden" />
+      {narrationBRef && <audio ref={narrationBRef} preload="auto" className="hidden" />}
 
       <div className="space-y-1.5">
         <div
@@ -98,7 +106,7 @@ export function VideoPreviewStage({
           className="relative flex min-h-[156px] items-center justify-center overflow-hidden rounded-[12px] bg-[#0d1c24]"
         >
           <div
-            className={`relative overflow-hidden transition-all duration-200 ${
+            className={`relative overflow-hidden bg-[#0d1c24] transition-all duration-200 ${
               isPortraitCrop
                 ? 'h-[178px] w-[100px] rounded-xl shadow-lg ring-2 ring-[#0a7c6b]'
                 : 'aspect-video max-h-[178px] w-full'
@@ -106,23 +114,49 @@ export function VideoPreviewStage({
           >
             <video
               ref={videoRef}
-              src={resolveMediaSrc(videoSrc)}
+              src={resolvedVideoSrc}
               playsInline
-              preload="metadata"
+              preload="auto"
               onClick={onTogglePlay}
-              className={`h-full w-full cursor-pointer object-cover ${
+              data-player-slot="A"
+              aria-hidden={activeVideoSlot !== 'A'}
+              style={{
+                zIndex: activeVideoSlot === 'A' ? 2 : 1,
+                pointerEvents: activeVideoSlot === 'A' ? 'auto' : 'none',
+              }}
+              className={`absolute inset-0 h-full w-full cursor-pointer bg-[#0d1c24] object-cover ${
                 isPortraitCrop ? 'scale-105' : ''
               }`}
             />
 
+            {videoBRef && (
+              <video
+                ref={videoBRef}
+                src={resolvedVideoSrc}
+                playsInline
+                muted
+                preload="auto"
+                onClick={onTogglePlay}
+                data-player-slot="B"
+                aria-hidden={activeVideoSlot !== 'B'}
+                style={{
+                  zIndex: activeVideoSlot === 'B' ? 2 : 1,
+                  pointerEvents: activeVideoSlot === 'B' ? 'auto' : 'none',
+                }}
+                className={`absolute inset-0 h-full w-full cursor-pointer bg-[#0d1c24] object-cover ${
+                  isPortraitCrop ? 'scale-105' : ''
+                }`}
+              />
+            )}
+
             {isPortraitCrop && (
-              <span className="pointer-events-none absolute left-2 top-2 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-semibold text-[#7ae7d3]">
+              <span className="pointer-events-none absolute left-2 top-2 z-10 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-semibold text-[#7ae7d3]">
                 9:16 竖屏裁切
               </span>
             )}
 
             {isActiveChapterDeleted && (
-              <span className="pointer-events-none absolute left-2.5 top-2.5 rounded-md bg-[#cc3d3d]/90 px-2 py-0.5 text-[10px] font-semibold text-white shadow-xs">
+              <span className="pointer-events-none absolute left-2.5 top-2.5 z-10 rounded-md bg-[#cc3d3d]/90 px-2 py-0.5 text-[10px] font-semibold text-white shadow-xs">
                 已删除段预览（成片自动跳过）
               </span>
             )}
@@ -131,7 +165,7 @@ export function VideoPreviewStage({
               <button
                 type="button"
                 onClick={onTogglePlay}
-                className="absolute left-1/2 top-1/2 flex h-12 w-12 -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full bg-black/45 text-white ring-2 ring-white/75 backdrop-blur-xs transition-transform hover:scale-105 hover:bg-[#0e9f8a]/85"
+                className="absolute left-1/2 top-1/2 z-10 flex h-12 w-12 -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full bg-black/45 text-white ring-2 ring-white/75 backdrop-blur-xs transition-transform hover:scale-105 hover:bg-[#0e9f8a]/85"
                 aria-label="播放视频"
               >
                 <Play className="h-5 w-5 fill-current pl-0.5" />
@@ -139,7 +173,7 @@ export function VideoPreviewStage({
             )}
 
             {showSubtitles && subtitle.trim().length > 0 && (
-              <div className="pointer-events-none absolute inset-x-3 bottom-2 text-center">
+              <div className="pointer-events-none absolute inset-x-3 bottom-2 z-10 text-center">
                 <span
                   className={`inline-block max-w-[94%] line-clamp-2 rounded-md bg-black/60 px-2 py-0.5 font-semibold leading-snug tracking-wide text-white ${
                     isPortraitCrop ? 'text-[10px]' : 'text-[12px]'

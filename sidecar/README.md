@@ -72,7 +72,7 @@ FFmpeg 测试需要 `libx264`、AAC 与 libass（烧录字幕）。测试生成�
 | `kind` | 参数及产物 |
 |---|---|
 | `models.download`、`models.verify`、`models.delete` | `{modelId}`，返回模型状态或带错误码的终态。下载阶段为 `download`、`verify`、`import` |
-| `media.probe` | `path`，返回 `duration,width,height,fps,frameRate,hasAudio,hasVideo,codec,audioCodec,videoStreamIndex,timeBase` |
+| `media.probe` | `path`，返回 `duration,width,height,fps,frameRate,hasAudio,hasVideo,codec,audioCodec,videoStreamIndex,timeBase,nominalFrameRate,frameCount,videoDuration` |
 | `media.thumbnails` | `path,times,outputDir`，可选 `width,imageFormat`，新目录内返回每帧 `time,path` |
 | `media.peaks` | `path,buckets`，返回 `peaks`，无音轨为空数组 |
 | `edl.preview` | `sourceDuration,segments` 或 Rust `originalDurationSec,clips`，可选 `fullFidelity,sourceTimes,outputTimes`，返回摘要、连续 `clips` 和双向 seek 查询结果 |
@@ -121,6 +121,9 @@ Piper 中文目录还有小雅和超文。小雅的训练数据限非商业使�
 - 云配置未就绪或 HTTP 404 为 `MODEL_MISSING`。401、403、429、超时和无效响应为 `INFERENCE_UNAVAILABLE`，507 或云端报告 OOM 为 `MEMORY_INSUFFICIENT`。取消为 `CANCELLED`，任务可立即结束，已发送的请求可能仍在远端执行。云回退不自动重试计费 POST。
 
 #### 进阶导出
+
+- 画面使用全片统一的恒定帧率网格。优先选合理的源标称帧率（整数或常见的 NTSC 分数），异常标称率按平均帧率选最接近的 24/25/30/50/60 fps。每段按源半开区间取帧，累积成片边界四舍五入到输出帧，最终帧数为 `round(outputDuration * fps)`。采样相位继承成片网格，普通接缝不补尾帧。慢放或 VFR 缺帧时可保持已有画面；若源音轨长于视频轨，保留超出视频轨的源尾部时沿用最后一帧。发布前验证 MP4 帧率、帧数和视频轨时长，容器时长与 EDL 偏差须在一帧以内。 `meta.json` 中 `outputDuration` 为 EDL 时长，`renderedDuration` 为容器时长，`render.fps/frameRate/frameCount/videoDuration` 记录实际画面参数。
+- 内部画面接缝采用硬切，保留用户选定的跳切，不混叠画面或插黑。 `fadeSec` 仅控制全片首尾。经批准的原声在内部接缝两侧各做最多 5 ms 的淡化，短段限制为段长的一半。按片段变速而需拆分的旁白也应用该淡化。成片时码下的连续旁白和 BGM 不随画面切开，BGM 的首尾淡化仍由 `bgmFadeSec` 控制。
 
 - `edl.preview` 接受顶层 `speed` 及 `segments[].speed` 或 `clips[].speed`，有限数值范围 0.5–2，默认 1。导出全局速度也可传 `render.speed`，优先级是片段速度、`edl.speed`、`render.speed`、默认值。完全保真使用全局速度覆盖整段。每个输出 clip 含 `speed`，输出边界与双向映射按速度重算。`removedDuration` 和 `compressionRatio` 只度量源区间删减，慢放可使成片长于源片。
 - `render.timing` 默认为 `"output"`，表示 `cues` 和 `render.narrationPath` 已使用变速后的成片时码。`"beforeSpeed"` 表示两者基于按 EDL 顺序拼接、各段 1 倍速的时间线。sidecar 逐段映射字幕，逐段以 `atempo` 变速解说，重新校验成片字幕范围和重叠。原声获准且音量大于 0 时独立跟随该片段变速。调用方提交最终时间线的字幕同步审核快照。`pipeline.subtitle` 使用含速度的 `edl` 与 `sourceStart` 时，将原速输入音频时长和 ASR 时码换算为成片时码。

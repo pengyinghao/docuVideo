@@ -43,7 +43,13 @@ class Media:
         require(math.isfinite(duration) and duration > 0 and (video or audio),
                 "Media has no playable stream with duration", "INVALID_MEDIA")
         fps = Fraction(rate) if rate not in ("0/0", "N/A") else Fraction(0)
+        nominal = video.get("r_frame_rate", "0/1")
+        nominal = Fraction(nominal) if nominal not in ("0/0", "N/A") else Fraction(0)
+        frame_count = video.get("nb_frames", "")
         return {
+            "nominalFrameRate": str(nominal),
+            "frameCount": int(frame_count) if frame_count.isdecimal() else None,
+            "videoDuration": float(video["duration"]) if video.get("duration", "N/A") != "N/A" else None,
             "duration": duration, "width": video.get("width"), "height": video.get("height"),
             "fps": float(fps), "frameRate": str(fps), "hasAudio": bool(audio),
             "hasVideo": bool(video), "codec": (video or audio).get("codec_name"),
@@ -148,7 +154,7 @@ class Media:
                           retime_narration=False, bgm_path=None, bgm_volume=0.15, bgm_fade_sec=0,
                           bgm_authorized=False, cancel_event=None):
         info = self.probe(source, cancel_event)
-        require(info["hasVideo"] and info["fps"] > 0, "Video stream required", "INVALID_MEDIA")
+        require(info["hasVideo"], "Video stream required", "INVALID_MEDIA")
         duration = edl["outputDuration"]
         require(duration > 0, "Render requires a kept clip", "INVALID_TRANSITION")
         number(source_volume, 0, 4, "sourceVolume")
@@ -177,12 +183,25 @@ class Media:
 
         graph, videos, audios = [], [], []
         use_source_audio = bool(source_volume and info["hasAudio"])
-        rate = Fraction(info["frameRate"])
-        def retimed_audio(input_label, start, end, speed, length, label):
+        rate = Fraction(info["nominalFrameRate"])
+        if not 1 <= rate <= 120 or rate.denominator not in (1, 1001):
+            average = Fraction(info["frameRate"])
+            rate = Fraction(min((24, 25, 30, 50, 60), key=lambda fps: abs(fps - average))
+                            if average else 30)
+        frame_count = round(Fraction(seconds_to_us(duration), 1_000_000) * rate)
+        tick = 1 / rate
+
+        def retimed_audio(input_label, start, end, speed, length, label, clip_index):
+            edge = min(0.005, length / 2)
+            fades = ""
+            if clip_index > 0:
+                fades += f",afade=t=in:d={edge:.6f}"
+            if clip_index < clip_count - 1:
+                fades += f",afade=t=out:st={length - edge:.6f}:d={edge:.6f}"
             tempo = f",atempo={speed}" if speed != 1 else ""
             graph.append(
                 f"{input_label}atrim=start={start}:end={end},asetpts=PTS-STARTPTS{tempo},"
-                f"apad=whole_dur={length},atrim=duration={length}{label}"
+                f"apad=whole_dur={length},atrim=duration={length}{fades}{label}"
             )
 
         if use_source_audio:
@@ -209,30 +228,46 @@ class Media:
             start, end = clip["srcIn"], clip["srcOut"]
             speed = number(clip.get("speed", 1), 0.5, 2, "clip speed")
             length = round(clip["outputOut"] - clip["outputIn"], 6)
-            frames = round(clip["outputOut"] * rate) - round(clip["outputIn"] * rate)
+            output_in = Fraction(seconds_to_us(clip["outputIn"]), 1_000_000)
+            output_out = Fraction(seconds_to_us(clip["outputOut"]), 1_000_000)
+            first_frame = round(output_in * rate)
+            frames = round(output_out * rate) - first_frame
             require(frames > 0, "Kept clip is shorter than one output frame")
+            # Trim before sampling so rounding can never select a frame from another clip.
+            # Shift into the cumulative grid's phase without rebasing to the first decoded frame.
+            # Allow one microsecond for rounding when the source is converted to AVTB.
+            phase_us = float((output_in - first_frame * tick) * 1_000_000) - 1
             label = f"[v{i}]"
+            tail = ""
+            # Some containers retain audio beyond the last video timestamp.
+            # Hold the last picture only for that uncovered source tail.
+            video_end = info["videoDuration"]
+            if video_end is not None and end > video_end + 0.000001:
+                require(start < video_end, "Kept clip has no source video", "INVALID_MEDIA")
+                tail_frames = math.ceil((end - video_end) / speed * rate) + 1
+                tail = f",tpad=stop_mode=clone:stop={tail_frames}"
             graph.append(
-                f"[0:{info['videoStreamIndex']}]setpts=PTS-STARTPTS,"
-                f"trim=start={start}:end={end},setpts=(PTS-STARTPTS)/{speed},fps={rate},"
-                f"tpad=stop_mode=clone:stop={frames},trim=end_frame={frames}{label}"
+                f"[0:{info['videoStreamIndex']}]setpts=PTS-STARTPTS,settb=AVTB,"
+                f"trim=start={start}:end={end},"
+                f"setpts=(PTS-{seconds_to_us(start)})/{speed}+({phase_us:.9f}),"
+                f"fps={rate}:start_time=0:round=up{tail},trim=end_frame={frames}{label}"
             )
             videos.append(label)
             if use_source_audio:
                 audio_label = f"[a{i}]"
-                retimed_audio(f"[sourceAudio{i}]", start, end, speed, length, audio_label)
+                retimed_audio(f"[sourceAudio{i}]", start, end, speed, length, audio_label, i)
                 audios.append(audio_label)
             if split_narration:
                 narration_end = round(narration_cursor + end - start, 6)
                 narration_label = f"[n{i}]"
                 retimed_audio(f"[narrationInput{i}]", narration_cursor, narration_end,
-                              speed, length, narration_label)
+                              speed, length, narration_label, i)
                 narration_clips.append(narration_label)
                 narration_cursor = narration_end
 
         # Compute video timestamps on the cumulative output frame grid.
         graph.append("".join(videos) + f"concat=n={len(videos)}:v=1:a=0[vjoined]")
-        filters = [f"setpts=N/({rate}*TB)"]
+        filters = [f"settb={tick}", "setpts=N"]
         if vertical:
             filters += [
                 "scale=1080:1920:force_original_aspect_ratio=increase:"
@@ -281,15 +316,17 @@ class Media:
 
         filtergraph = ";".join(graph)
         args += ["-filter_complex", filtergraph, "-map", "[video]",
-                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", str(rate)]
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-fps_mode", "passthrough",
+                 "-enc_time_base", str(tick)]
         if audio_labels:
             args += ["-map", "[audio]", "-c:a", "aac"]
         if srt_file and not burn_subtitles:
             args += ["-map", f"{bgm_index + (bgm_path is not None)}:s:0", "-c:s", "mov_text",
                      "-metadata:s:s:0", "language=zho"]
         args += ["-map_metadata", "-1", "-map_chapters", "-1", "-movflags", "+faststart",
-                 "-t", str(duration), str(Path(output).resolve())]
+                 "-t", str(max(duration, float(frame_count * tick))), str(Path(output).resolve())]
         return {"args": args, "filterGraph": filtergraph, "outputDuration": duration,
+                "frameCount": frame_count, "frameRate": str(rate),
                 "stagedSubtitle": str(local_file(srt_file)) if burn_subtitles else None}
 
     def render(self, source, edl, output, *, progress=None, cancel_event=None, **options):
@@ -310,6 +347,14 @@ class Media:
 
             self.ffmpeg(plan["args"], cancel_event=cancel_event, on_line=on_line, cwd=work)
             info = self.validate_video(staged, cancel_event)
+            require(info["frameRate"] == plan["frameRate"]
+                    and info["nominalFrameRate"] == plan["frameRate"]
+                    and info["frameCount"] == plan["frameCount"],
+                    "Rendered frame grid differs from EDL", "INVALID_MEDIA")
+            expected_video_duration = plan["frameCount"] / info["fps"]
+            require(info["videoDuration"] is not None
+                    and abs(info["videoDuration"] - expected_video_duration) <= 0.000001,
+                    "Rendered video duration differs from frame grid", "INVALID_MEDIA")
             require(abs(info["duration"] - plan["outputDuration"]) <= 1 / info["fps"] + 0.000001,
                     "Rendered duration differs from EDL by more than one frame", "INVALID_MEDIA")
             check_cancel(cancel_event)

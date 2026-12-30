@@ -123,7 +123,9 @@ def export_package(media, payload, *, progress=None, cancel_event=None):
             "episode": payload["episode"], "revision": payload["revision"],
             "editPlanVersion": payload["editPlanVersion"], "source": payload["source"],
             "rights": rights, "quality": quality,
-            "render": options | {"width": output["width"], "height": output["height"]},
+            "render": options | {key: output[key] for key in (
+                "width", "height", "fps", "frameRate", "frameCount", "videoDuration",
+            )},
             "rightsSnapshotSha256": snapshot_sha256,
             **{key: snapshot[key] for key in ("projectId", "materialId", "exportId") if key in snapshot},
             "generatedAt": datetime.now(timezone.utc).isoformat(),

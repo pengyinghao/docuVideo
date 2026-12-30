@@ -586,6 +586,7 @@ export function MultiTrackTimeline({
                     onPointerDown={handleScrubDown}
                     onPointerMove={handleScrubMove}
                     onPointerUp={handleScrubUp}
+                    onPointerCancel={handleScrubUp}
                     className="relative h-12 border-b border-[#eef5f2] bg-[#f2f7f5]"
                   >
                     {keepClips.length === 0 ? (
@@ -692,6 +693,7 @@ export function MultiTrackTimeline({
                     onPointerDown={handleScrubDown}
                     onPointerMove={handleScrubMove}
                     onPointerUp={handleScrubUp}
+                    onPointerCancel={handleScrubUp}
                     className="relative h-10 border-b border-[#eef5f2] bg-[#f6fbf9]"
                   >
                     {keepClips.map((clip) => {
@@ -766,6 +768,7 @@ export function MultiTrackTimeline({
                     onPointerDown={handleScrubDown}
                     onPointerMove={handleScrubMove}
                     onPointerUp={handleScrubUp}
+                    onPointerCancel={handleScrubUp}
                     className="relative h-9 border-b border-[#eef5f2] bg-[#f8fbff]"
                   >
                     {keepClips.map((clip) => {
@@ -800,6 +803,7 @@ export function MultiTrackTimeline({
                     onPointerDown={handleScrubDown}
                     onPointerMove={handleScrubMove}
                     onPointerUp={handleScrubUp}
+                    onPointerCancel={handleScrubUp}
                     className="relative h-10 border-b border-[#eef5f2] bg-[#f6fbfa]"
                   >
                     {keepClips.map((clip) => {
@@ -836,6 +840,7 @@ export function MultiTrackTimeline({
                     onPointerDown={handleScrubDown}
                     onPointerMove={handleScrubMove}
                     onPointerUp={handleScrubUp}
+                    onPointerCancel={handleScrubUp}
                     className="relative h-9 bg-[#faf9ff]"
                   >
                     {keepClips.map((clip) => {
@@ -887,6 +892,7 @@ export function MultiTrackTimeline({
                         if (parent) seekFromClientX(e.clientX, parent)
                       }}
                       onPointerUp={handleScrubUp}
+                      onPointerCancel={handleScrubUp}
                       className="pointer-events-auto absolute -left-2 -top-0.5 h-3.5 w-4 cursor-ew-resize rounded-b-sm border border-white bg-[#0e9f8a] shadow-sm"
                       title="拖动播放头"
                     />

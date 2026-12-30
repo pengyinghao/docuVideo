@@ -14,6 +14,8 @@ import {
 import { isTauriRuntime, tauriApi } from '@/lib/tauriBridge'
 import type {
   AppInfo,
+  BatchItem,
+  BatchSummary,
   BudgetSummary,
   CliQuotasResponse,
   DeviceInfo,
@@ -31,6 +33,7 @@ import type {
   SidecarHealth,
   SidecarLogEvent,
   SidecarStatusInfo,
+  StyleManualScores,
   StyleProfile,
   StyleProgressEvent,
   TaskRecord,
@@ -159,6 +162,8 @@ export function useAppStore() {
   const [workbenchScripts, setWorkbenchScripts] = React.useState<WorkbenchScriptLine[]>([])
   const [voiceSegments, setVoiceSegments] = React.useState<VoiceoverSegment[]>([])
   const [batchTasks, setBatchTasks] = React.useState<BatchTaskItem[]>([])
+  const [batchItems, setBatchItems] = React.useState<BatchItem[]>([])
+  const [batchSummary, setBatchSummary] = React.useState<BatchSummary | null>(null)
   const [settings, setSettings] = React.useState<AppSettings>(() => createDefaultSettings())
   const [cliQuotas, setCliQuotas] = React.useState<CliQuotasResponse | null>(null)
   const [quotasLoading, setQuotasLoading] = React.useState(false)
@@ -474,10 +479,20 @@ export function useAppStore() {
         notify(msg, 'error')
       }
 
-      // Refresh real budget summary in background
+      // Refresh real budget summary & batch items in background
       tauriApi
         .getBudgetSummary()
         .then((b) => setBudgetSummary(b))
+        .catch(() => {})
+      Promise.all([
+        tauriApi.listBatchItems({ projectId }),
+        tauriApi.getBatchSummary({ projectId }),
+      ])
+        .then(([items, sum]) => {
+          setBatchItems(items)
+          setBatchSummary(sum)
+        })
+        .catch(() => {})
         .catch(() => {})
 
       if (stylesRes.status === 'fulfilled') {
@@ -669,6 +684,17 @@ export function useAppStore() {
               .listProjects()
               .then((list) => setProjects(list.map(mapProjectFromRust)))
               .catch(() => {})
+            if (activeProjectIdRef.current) {
+              Promise.all([
+                tauriApi.listBatchItems({ projectId: activeProjectIdRef.current }),
+                tauriApi.getBatchSummary({ projectId: activeProjectIdRef.current }),
+              ])
+                .then(([items, sum]) => {
+                  setBatchItems(items)
+                  setBatchSummary(sum)
+                })
+                .catch(() => {})
+            }
             const matId = activeMaterialIdRef.current
             const rawKind = prevRaw?.kind
             if (evt.status === 'completed' && matId) {
@@ -1211,8 +1237,20 @@ export function useAppStore() {
       for (const t of created) {
         rustTasksRef.current.set(t.id, t)
       }
-      setBatchTasks((prev) => [...created.map(mapTaskFromRust), ...prev])
-      notify(`已为 ${created.length} 集创建排队任务（待逐集审批删减与文案，失败仅重跑失败步骤）`)
+      if (created.length > 0) {
+        setBatchTasks((prev) => [...created.map(mapTaskFromRust), ...prev])
+      }
+      const [items, sum] = await Promise.all([
+        tauriApi.listBatchItems({ projectId: activeProjectIdRef.current }),
+        tauriApi.getBatchSummary({ projectId: activeProjectIdRef.current }),
+      ])
+      setBatchItems(items)
+      setBatchSummary(sum)
+      notify(
+        created.length > 0
+          ? `已为 ${created.length} 集创建分析任务（待逐集审批删减与文案，失败仅重跑失败步骤）`
+          : '已命中跨集分析缓存并置为待审批删减（仍需逐集人工确认）'
+      )
     } catch (err) {
       notify(formatAppError(err, '批量入队失败'), 'error')
     }
@@ -1277,6 +1315,207 @@ export function useAppStore() {
   const removeReferenceVideoPath = React.useCallback((path: string) => {
     setSelectedRefVideoPaths((prev) => prev.filter((p) => p !== path))
   }, [])
+
+  const refreshBatchItems = React.useCallback(async () => {
+    if (!isTauri || !activeProjectIdRef.current) return
+    try {
+      const [items, sum, tasksList] = await Promise.all([
+        tauriApi.listBatchItems({ projectId: activeProjectIdRef.current }),
+        tauriApi.getBatchSummary({ projectId: activeProjectIdRef.current }),
+        tauriApi.listTasks(activeProjectIdRef.current),
+      ])
+      setBatchItems(items)
+      setBatchSummary(sum)
+      const nextMap = new Map<string, TaskRecord>()
+      for (const t of tasksList) nextMap.set(t.id, t)
+      rustTasksRef.current = nextMap
+      setBatchTasks(tasksList.map(mapTaskFromRust))
+    } catch (err) {
+      notify(formatAppError(err, '刷新批量进度失败'), 'error')
+    }
+  }, [isTauri, notify])
+
+  const approveBatchCutPlan = React.useCallback(
+    async (batchItemId: string) => {
+      if (!isTauri) return
+      try {
+        await tauriApi.approveBatchCutPlan({ batchItemId })
+        await refreshBatchItems()
+        notify('已确认删减方案，已入队文案生成任务')
+      } catch (err) {
+        notifyError(err, '审批删减方案失败')
+      }
+    },
+    [isTauri, notify, notifyError, refreshBatchItems]
+  )
+
+  const approveBatchScript = React.useCallback(
+    async (batchItemId: string) => {
+      if (!isTauri) return
+      try {
+        await tauriApi.approveBatchScript({ batchItemId })
+        await refreshBatchItems()
+        notify('已确认文案，已推进配音 / 字幕 / 导出流水线')
+      } catch (err) {
+        notifyError(err, '审批文案失败')
+      }
+    },
+    [isTauri, notify, notifyError, refreshBatchItems]
+  )
+
+  const pauseBatchItem = React.useCallback(
+    async (batchItemId: string) => {
+      if (!isTauri) return
+      try {
+        await tauriApi.pauseBatchItem(batchItemId)
+        await refreshBatchItems()
+        notify('已暂停该集排队任务')
+      } catch (err) {
+        notifyError(err, '暂停批量任务失败')
+      }
+    },
+    [isTauri, notify, notifyError, refreshBatchItems]
+  )
+
+  const continueBatchEpisode = React.useCallback(
+    async (batchItemId: string) => {
+      if (!isTauri) return
+      try {
+        await tauriApi.continueBatchEpisode({ batchItemId })
+        await refreshBatchItems()
+        notify('已继续执行该集批量任务')
+      } catch (err) {
+        notifyError(err, '继续批量任务失败')
+      }
+    },
+    [isTauri, notify, notifyError, refreshBatchItems]
+  )
+
+  const retryBatchItem = React.useCallback(
+    async (batchItemId: string) => {
+      if (!isTauri) return
+      try {
+        await tauriApi.retryBatchItem(batchItemId)
+        await refreshBatchItems()
+        notify('已仅重试失败步骤')
+      } catch (err) {
+        notifyError(err, '重试失败步骤出错')
+      }
+    },
+    [isTauri, notify, notifyError, refreshBatchItems]
+  )
+
+  const skipBatchItem = React.useCallback(
+    async (batchItemId: string) => {
+      if (!isTauri) return
+      try {
+        await tauriApi.skipBatchItem(batchItemId)
+        await refreshBatchItems()
+        notify('已跳过该集')
+      } catch (err) {
+        notifyError(err, '跳过失败')
+      }
+    },
+    [isTauri, notify, notifyError, refreshBatchItems]
+  )
+
+  const cancelBatchItem = React.useCallback(
+    async (batchItemId: string) => {
+      if (!isTauri) return
+      try {
+        await tauriApi.cancelBatchItem(batchItemId)
+        await refreshBatchItems()
+        notify('已取消该集批量任务')
+      } catch (err) {
+        notifyError(err, '取消失败')
+      }
+    },
+    [isTauri, notify, notifyError, refreshBatchItems]
+  )
+
+  const refreshStyleProfiles = React.useCallback(
+    async (selectId?: string) => {
+      if (!isTauri || !activeProjectIdRef.current) return
+      const [all, projs] = await Promise.all([
+        tauriApi.listStyleProfiles(activeProjectIdRef.current),
+        tauriApi.listProjects(),
+      ])
+      setStyleProfiles(all)
+      if (projs.length > 0) setProjects(projs.map(mapProjectFromRust))
+      if (selectId) {
+        const picked = all.find((p) => p.id === selectId)
+        if (picked) setSelectedStyleProfile(picked)
+      }
+    },
+    [isTauri]
+  )
+
+  const saveStyleProfileScores = React.useCallback(
+    async (
+      profileId: string,
+      scores: StyleManualScores,
+      reviewer: string,
+      notes: string
+    ) => {
+      if (!isTauri) return
+      try {
+        const updated = await tauriApi.saveStyleProfileScores({
+          profileId,
+          scores,
+          reviewer,
+          notes,
+        })
+        setStyleProfiles((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
+        setSelectedStyleProfile(updated)
+        notify(`已保存风格档案 v${updated.version} 人工评分草稿`)
+      } catch (err) {
+        notifyError(err, '保存人工评分失败')
+      }
+    },
+    [isTauri, notify, notifyError]
+  )
+
+  const publishStyleProfile = React.useCallback(
+    async (profileId: string) => {
+      if (!isTauri) return
+      try {
+        const updated = await tauriApi.publishStyleProfile(profileId)
+        await refreshStyleProfiles(updated.id)
+        notify(`已发布风格档案 v${updated.version}，现已对文案与配音生效`)
+      } catch (err) {
+        notifyError(err, '发布风格档案失败')
+      }
+    },
+    [isTauri, notify, notifyError, refreshStyleProfiles]
+  )
+
+  const archiveStyleProfile = React.useCallback(
+    async (profileId: string) => {
+      if (!isTauri) return
+      try {
+        const updated = await tauriApi.archiveStyleProfile(profileId)
+        await refreshStyleProfiles(updated.id)
+        notify(`已归档风格档案 v${updated.version}`)
+      } catch (err) {
+        notifyError(err, '归档风格档案失败')
+      }
+    },
+    [isTauri, notify, notifyError, refreshStyleProfiles]
+  )
+
+  const rollbackStyleProfile = React.useCallback(
+    async (profileId: string) => {
+      if (!isTauri) return
+      try {
+        const updated = await tauriApi.rollbackStyleProfile(profileId)
+        await refreshStyleProfiles(updated.id)
+        notify(`已回滚至风格档案 v${updated.version}（已设为生效）`)
+      } catch (err) {
+        notifyError(err, '回滚风格档案失败')
+      }
+    },
+    [isTauri, notify, notifyError, refreshStyleProfiles]
+  )
 
   const runStyleTraining = React.useCallback(
     async (sampleText: string): Promise<boolean> => {
@@ -2996,6 +3235,10 @@ export function useAppStore() {
     styleProfiles,
     selectedStyleProfile,
     setSelectedStyleProfile,
+    saveStyleProfileScores,
+    publishStyleProfile,
+    archiveStyleProfile,
+    rollbackStyleProfile,
     isStyleTraining,
     styleProgress,
     styleError,
@@ -3009,6 +3252,16 @@ export function useAppStore() {
     workbenchScripts,
     voiceSegments,
     batchTasks,
+    batchItems,
+    batchSummary,
+    refreshBatchItems,
+    approveBatchCutPlan,
+    approveBatchScript,
+    pauseBatchItem,
+    continueBatchEpisode,
+    retryBatchItem,
+    skipBatchItem,
+    cancelBatchItem,
     settings,
     cliQuotas,
     quotasLoading,

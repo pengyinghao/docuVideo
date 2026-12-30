@@ -11,13 +11,23 @@ import {
 import { Badge, Button, Card } from '@/components/ui'
 import { StyleRadarChart } from '@/components/charts'
 import { PageBanner } from '@/components/shared/PageBanner'
-import { mapStyleProfileToRadar } from '@/lib/tauriMappers'
-import type { StyleProfile } from '@/lib/tauriBindings'
+import { StyleManualReviewCard } from '@/components/features/style/StyleManualReviewCard'
+import { mapStyleProfileToRadar, STYLE_STATUS_LABELS } from '@/lib/tauriMappers'
+import type { StyleManualScores, StyleProfile } from '@/lib/tauriBindings'
 
 interface TrainingResultPageProps {
   profile: StyleProfile | null
   styleProfiles: StyleProfile[]
   onSelectProfile: (profile: StyleProfile) => void
+  onSaveScores?: (
+    profileId: string,
+    scores: StyleManualScores,
+    reviewer: string,
+    notes: string
+  ) => Promise<void> | void
+  onPublishProfile?: (profileId: string) => Promise<void> | void
+  onArchiveProfile?: (profileId: string) => Promise<void> | void
+  onRollbackProfile?: (profileId: string) => Promise<void> | void
   onBackToTraining: () => void
   onApplyToProject: () => void
 }
@@ -41,6 +51,10 @@ export function TrainingResultPage({
   profile,
   styleProfiles,
   onSelectProfile,
+  onSaveScores,
+  onPublishProfile,
+  onArchiveProfile,
+  onRollbackProfile,
   onBackToTraining,
   onApplyToProject,
 }: TrainingResultPageProps) {
@@ -101,6 +115,18 @@ export function TrainingResultPage({
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <Badge
+            variant={
+              (profile.status ?? 'draft') === 'published'
+                ? 'default'
+                : (profile.status ?? 'draft') === 'archived'
+                  ? 'neutral'
+                  : 'warning'
+            }
+            className="px-3 py-1 text-xs"
+          >
+            {STYLE_STATUS_LABELS[profile.status ?? 'draft']}
+          </Badge>
           <Badge variant={isAsr ? 'default' : 'warning'} className="gap-1 px-3 py-1 text-xs">
             <Cpu className="h-3.5 w-3.5" />
             {isAsr ? '启发式 + faster-whisper ASR' : 'FFmpeg 离线启发式'}
@@ -259,11 +285,24 @@ export function TrainingResultPage({
                       : 'border-[#e3efe9] bg-[#f9fdfb] hover:border-[#b7dfd2]'
                   }`}
                 >
-                  <span className="font-semibold text-[#173342]">
+                  <span className="flex items-center gap-1.5 font-semibold text-[#173342]">
                     v{p.version}
-                    <span className="ml-2 text-[10px] font-normal text-[#5a7280]">
-                      {p.sourceVideos.length} 条 · {p.engine.includes('faster-whisper') ? 'ASR' : '启发式'}
-                    </span>
+                    <Badge
+                      variant={
+                        (p.status ?? 'draft') === 'published'
+                          ? 'default'
+                          : (p.status ?? 'draft') === 'archived'
+                            ? 'neutral'
+                            : 'warning'
+                      }
+                      className="px-1.5 py-0 text-[9px]"
+                    >
+                      {p.status === 'published'
+                        ? '已发布'
+                        : p.status === 'archived'
+                          ? '归档'
+                          : '草稿'}
+                    </Badge>
                   </span>
                   <span className="font-mono text-[#0b6b5c] tabular-nums">
                     {Math.round(p.confidence * 100)}%
@@ -275,10 +314,25 @@ export function TrainingResultPage({
         </Card>
       </div>
 
+      {onSaveScores && onPublishProfile && (
+        <StyleManualReviewCard
+          profile={profile}
+          onSaveScores={onSaveScores}
+          onPublish={onPublishProfile}
+          onArchive={onArchiveProfile}
+          onRollback={onRollbackProfile}
+        />
+      )}
+
       <div className="flex flex-wrap items-center justify-center gap-4 pt-2">
-        <Button variant="pill" size="lg" onClick={onApplyToProject} className="min-w-[180px]">
+        <Button
+          variant="pill"
+          size="lg"
+          onClick={onApplyToProject}
+          className="min-w-[180px]"
+        >
           <CheckCircle2 className="h-4 w-4" />
-          应用到项目
+          返回分类总览
         </Button>
         <Button variant="pillOutline" size="lg" onClick={onBackToTraining} className="min-w-[160px]">
           <ArrowLeft className="h-4 w-4" />

@@ -324,7 +324,10 @@ def align_segment(media, payload, *, provider=None, cancel_event=None, cache=Non
     require(payload.get("confirmed") is True, "Confirmed original script required", "INVALID_TRANSITION")
     path = payload.get("audioPath")
     duration = payload.get("audioDuration")
+    audio_revision = None
     if path:
+        if cache is not None:
+            audio_revision = file_revision(local_file(path))
         info = media.probe(path, cancel_event)
         require(info["hasAudio"] and not info["hasVideo"], "Narration audio required", "INVALID_MEDIA")
         duration = info["duration"]
@@ -372,10 +375,9 @@ def align_segment(media, payload, *, provider=None, cancel_event=None, cache=Non
         baseline = cues.copy()
         key, cached = None, None
         if cache is not None and path:
-            audio_revision = file_revision(local_file(path))
-            key = (fingerprint(path, cancel_event),
-                   sha256(json.dumps([cues, transcription], ensure_ascii=False).encode()).digest(),
-                   speed, duration, offset, forced)
+            key = (fingerprint(path, cancel_event), sha256(payload["text"].encode()).hexdigest(),
+                   sha256(json.dumps(transcription, ensure_ascii=False, sort_keys=True).encode()).hexdigest(),
+                   speed, source_duration, duration, offset, limit, forced)
             if file_revision(local_file(path)) == audio_revision:
                 cached = cache.get(key)
         if cached is not None:

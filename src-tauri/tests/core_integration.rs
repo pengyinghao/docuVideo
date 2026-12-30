@@ -13,9 +13,10 @@ use docuvideo_lib::edl::{
 use docuvideo_lib::error::ErrorCode;
 use docuvideo_lib::executor::TaskExecutor;
 use docuvideo_lib::models::{
-    AddMaterialInput, CreateCategoryInput, CreateEpisodeInput, CreateProjectInput, CreateTaskInput,
-    EpisodeStatus, MaterialStatus, PublishMetadataInput, PublishStatus, QueueEpisodesInput,
-    RightsStatus, SegmentStatus, TaskBudgetState, TaskCompleteCallback, TaskFailCallback,
+    AddMaterialInput, BatchItemStatus, BatchStage, CreateCategoryInput, CreateEpisodeInput,
+    CreateProjectInput, CreateTaskInput, EpisodeStatus, ExportOptionsInput, MaterialStatus,
+    PublishMetadataInput, PublishStatus, QueueEpisodesInput, RightsStatus, SegmentStatus,
+    StyleManualScores, StyleProfileStatus, TaskBudgetState, TaskCompleteCallback, TaskFailCallback,
     TaskKind, TaskStatus, UpdateCategoryInput, UpdateEpisodeInput, UpdateExportMetadataInput,
     UpdateMaterialMetadataInput, UpdateMaterialStatusInput,
 };
@@ -43,7 +44,7 @@ fn test_migrations_wal_foreign_keys_and_seed_idempotency() {
 
     assert_eq!(db.journal_mode().unwrap().to_lowercase(), "wal");
     assert!(db.foreign_keys_enabled().unwrap());
-    assert_eq!(db.schema_version().unwrap(), 10);
+    assert_eq!(db.schema_version().unwrap(), 12);
 
     assert!(seed_demo_data(&db).unwrap());
     assert!(!seed_demo_data(&db).unwrap(), "second seed must be a no-op");
@@ -1136,7 +1137,7 @@ fn test_rs04_wal_checkpoint_backup_and_restore_including_corruption_rejection() 
         .create_backup(Some("测试 WAL 检查点备份".to_string()), None)
         .unwrap();
     assert_eq!(bkp.integrity_status, "ok");
-    assert_eq!(bkp.schema_version, 10);
+    assert_eq!(bkp.schema_version, 12);
     assert!(bkp.size_bytes > 0);
     assert!(std::path::Path::new(&bkp.file_path).is_file());
 
@@ -1203,7 +1204,7 @@ fn test_rs04_wal_checkpoint_backup_and_restore_including_corruption_rejection() 
 
     // Restore valid backup -> data reverts to backup point, rollback snapshot created.
     let restored = backups.restore_backup(&bkp.id).unwrap();
-    assert_eq!(restored.schema_version, 10);
+    assert_eq!(restored.schema_version, 12);
     assert_eq!(repo.list_projects().unwrap().len(), 3);
     assert_eq!(
         repo.get_script("ws-1").unwrap().text,
@@ -2854,10 +2855,12 @@ async fn test_in03_ed03_and_style_training_with_stub_sidecar() {
         .await
         .unwrap();
     assert_eq!(prof1.version, 1);
+    assert_eq!(prof1.status, docuvideo_lib::models::StyleProfileStatus::Draft);
     assert_eq!(prof1.engine, "ffmpeg-heuristic");
     assert!(prof1.source_videos[0].contains("imports/references"));
     assert!(progress_events.iter().any(|e| e.progress == 50));
-    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, 1);
+    // Draft profiles MUST NOT automatically update projects.style_version (docs/04)
+    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, 0);
 
     let prof2 = exec
         .run_style_training(
@@ -2871,7 +2874,8 @@ async fn test_in03_ed03_and_style_training_with_stub_sidecar() {
         .await
         .unwrap();
     assert_eq!(prof2.version, 2);
-    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, 2);
+    assert_eq!(prof2.status, docuvideo_lib::models::StyleProfileStatus::Draft);
+    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, 0);
 
     let list = repo.list_style_profiles("proj-batie").unwrap();
     assert_eq!(list.len(), 2);
@@ -3377,20 +3381,34 @@ fn test_style_profile_applied_to_script_and_voice_requests() {
     let tasks = TaskService::new(repo.clone(), emitter);
     let exec = TaskExecutor::new(repo.clone(), tasks, dir.path().to_path_buf(), "tok".to_string());
 
-    // Save a fast-paced style profile for proj-batie
-    let profile = repo
+    // Save a fast-paced style profile for proj-batie (starts as draft; MUST NOT apply yet!)
+    let draft_profile = repo
         .save_style_profile(
             "proj-batie",
             serde_json::json!({ "pacing": 82.0, "shotPacing": 80.0, "speechPacing": 84.0, "audioStyle": 70.0 }),
-            serde_json::json!({ "speechCharsPerSec": 4.2, "avgShotDurationSec": 2.3 }),
+            serde_json::json!({
+                "speechCharsPerSec": 4.2,
+                "avgShotDurationSec": 2.3,
+                "videos": [
+                    { "durationSec": 45.0 },
+                    { "durationSec": 52.0 },
+                    { "durationSec": 60.0 }
+                ]
+            }),
             0.78,
             "ffmpeg-heuristic+faster-whisper",
             vec!["短句节奏紧凑".to_string(), "减少无效铺垫".to_string()],
             vec![],
-            vec!["/tmp/ref.mp4".to_string()],
+            vec![
+                "/tmp/ref1.mp4".to_string(),
+                "/tmp/ref2.mp4".to_string(),
+                "/tmp/ref3.mp4".to_string(),
+            ],
         )
         .unwrap();
-    assert_eq!(profile.version, 1);
+    assert_eq!(draft_profile.version, 1);
+    assert_eq!(draft_profile.status, StyleProfileStatus::Draft);
+    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, 0);
 
     let segs = repo.list_workbench_segments("mat-batie-27").unwrap();
     let script_task = repo
@@ -3416,6 +3434,29 @@ fn test_style_profile_applied_to_script_and_voice_requests() {
             estimated_cost: None,
         })
         .unwrap();
+
+    // While still draft, build_sidecar_request MUST NOT inject it
+    let draft_req = exec.build_sidecar_request(&script_task).unwrap();
+    assert!(draft_req.payload.get("styleProfile").is_none());
+    assert!((draft_req.payload["charsPerSec"].as_f64().unwrap() - 3.5).abs() < 1e-6);
+
+    // Score and publish profile -> now it applies!
+    repo.save_style_profile_scores(
+        &draft_profile.id,
+        StyleManualScores {
+            pacing: Some(4.0),
+            narration: Some(5.0),
+            subtitle: Some(4.0),
+            cover: Some(4.0),
+            editing: Some(4.0),
+        },
+        Some("reviewer-qa"),
+        Some("节奏明快，适合纪实解说"),
+    )
+    .unwrap();
+    let profile = repo.publish_style_profile(&draft_profile.id).unwrap();
+    assert_eq!(profile.status, StyleProfileStatus::Published);
+    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, 1);
 
     let script_req = exec.build_sidecar_request(&script_task).unwrap();
     assert_eq!(script_req.kind, "pipeline.script");
@@ -4450,6 +4491,665 @@ async fn test_full_fidelity_edl_persistence_rollback_and_real_export_gates() {
         pause_running_err.details.unwrap()["policy"],
         "pause_queued_only"
     );
+
+    stub.abort();
+}
+
+#[test]
+fn test_style_profile_draft_scoring_publish_gate_and_rollback() {
+    let (_dir, repo) = setup_seeded_repo();
+
+    // 1) Insufficient sample count (< 3) blocks publish even with perfect 5/5 manual scores
+    let p_short = repo
+        .save_style_profile(
+            "proj-batie",
+            serde_json::json!({ "pacing": 80.0 }),
+            serde_json::json!({ "videos": [{ "durationSec": 45.0 }, { "durationSec": 50.0 }] }),
+            0.7,
+            "ffmpeg-heuristic",
+            vec![],
+            vec![],
+            vec!["/tmp/a.mp4".to_string(), "/tmp/b.mp4".to_string()],
+        )
+        .unwrap();
+    assert_eq!(p_short.status, StyleProfileStatus::Draft);
+    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, 0);
+    assert!(!p_short.publish_eligibility.can_publish);
+
+    let p_short = repo
+        .save_style_profile_scores(
+            &p_short.id,
+            StyleManualScores {
+                pacing: Some(5.0),
+                narration: Some(5.0),
+                subtitle: Some(5.0),
+                cover: Some(5.0),
+                editing: Some(5.0),
+            },
+            Some("alice"),
+            Some("样本不足测试"),
+        )
+        .unwrap();
+    assert!(!p_short.publish_eligibility.can_publish);
+    assert!(repo.publish_style_profile(&p_short.id).is_err());
+
+    // 2) Sample duration outside 30-90s blocks publish
+    let p_dur = repo
+        .save_style_profile(
+            "proj-batie",
+            serde_json::json!({ "pacing": 75.0 }),
+            serde_json::json!({
+                "videos": [
+                    { "durationSec": 18.0 },
+                    { "durationSec": 45.0 },
+                    { "durationSec": 60.0 }
+                ]
+            }),
+            0.7,
+            "ffmpeg-heuristic",
+            vec![],
+            vec![],
+            vec!["/tmp/1.mp4".to_string(), "/tmp/2.mp4".to_string(), "/tmp/3.mp4".to_string()],
+        )
+        .unwrap();
+    repo.save_style_profile_scores(
+        &p_dur.id,
+        StyleManualScores {
+            pacing: Some(5.0),
+            narration: Some(5.0),
+            subtitle: Some(5.0),
+            cover: Some(5.0),
+            editing: Some(5.0),
+        },
+        Some("alice"),
+        None,
+    )
+    .unwrap();
+    let dur_err = repo.publish_style_profile(&p_dur.id).unwrap_err();
+    assert_eq!(dur_err.code, ErrorCode::ValidationError);
+    assert!(dur_err.message.contains("30–90s"));
+
+    // 3) Valid 3 samples (30-90s), but avg < 4.0 OR min < 3.0 blocks publish
+    let p_v1 = repo
+        .save_style_profile(
+            "proj-batie",
+            serde_json::json!({ "pacing": 78.0 }),
+            serde_json::json!({
+                "videos": [
+                    { "durationSec": 35.0 },
+                    { "durationSec": 55.0 },
+                    { "durationSec": 85.0 }
+                ]
+            }),
+            0.8,
+            "ffmpeg-heuristic+faster-whisper",
+            vec![],
+            vec![],
+            vec!["/tmp/1.mp4".to_string(), "/tmp/2.mp4".to_string(), "/tmp/3.mp4".to_string()],
+        )
+        .unwrap();
+    // Min < 3 (even though avg = 4.2!)
+    repo.save_style_profile_scores(
+        &p_v1.id,
+        StyleManualScores {
+            pacing: Some(5.0),
+            narration: Some(5.0),
+            subtitle: Some(5.0),
+            cover: Some(4.0),
+            editing: Some(2.0),
+        },
+        Some("bob"),
+        Some("剪辑习惯评分过低"),
+    )
+    .unwrap();
+    assert!(repo.publish_style_profile(&p_v1.id).is_err());
+
+    // Avg < 4.0 (3.8)
+    repo.save_style_profile_scores(
+        &p_v1.id,
+        StyleManualScores {
+            pacing: Some(4.0),
+            narration: Some(4.0),
+            subtitle: Some(4.0),
+            cover: Some(4.0),
+            editing: Some(3.0),
+        },
+        Some("bob"),
+        Some("均分不足"),
+    )
+    .unwrap();
+    assert!(repo.publish_style_profile(&p_v1.id).is_err());
+
+    // Passing score (avg = 4.2, min = 3.0) -> publish succeeds!
+    repo.save_style_profile_scores(
+        &p_v1.id,
+        StyleManualScores {
+            pacing: Some(5.0),
+            narration: Some(4.0),
+            subtitle: Some(4.0),
+            cover: Some(5.0),
+            editing: Some(3.0),
+        },
+        Some("bob"),
+        Some("通过评审"),
+    )
+    .unwrap();
+    let published_v1 = repo.publish_style_profile(&p_v1.id).unwrap();
+    assert_eq!(published_v1.status, StyleProfileStatus::Published);
+    assert!(published_v1.published_at.is_some());
+    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, published_v1.version);
+    assert_eq!(
+        repo.get_latest_published_style_profile("proj-batie").unwrap().unwrap().id,
+        published_v1.id
+    );
+
+    // 4) Publish a second version -> archives v1; rollback switches back to v1; archive falls back to 0
+    let p_v2 = repo
+        .save_style_profile(
+            "proj-batie",
+            serde_json::json!({ "pacing": 85.0 }),
+            serde_json::json!({
+                "videos": [
+                    { "durationSec": 40.0 },
+                    { "durationSec": 60.0 },
+                    { "durationSec": 70.0 }
+                ]
+            }),
+            0.85,
+            "ffmpeg-heuristic+faster-whisper",
+            vec![],
+            vec![],
+            vec!["/tmp/4.mp4".to_string(), "/tmp/5.mp4".to_string(), "/tmp/6.mp4".to_string()],
+        )
+        .unwrap();
+    repo.save_style_profile_scores(
+        &p_v2.id,
+        StyleManualScores {
+            pacing: Some(5.0),
+            narration: Some(5.0),
+            subtitle: Some(4.0),
+            cover: Some(4.0),
+            editing: Some(4.0),
+        },
+        Some("bob"),
+        Some("v2 ok"),
+    )
+    .unwrap();
+    let published_v2 = repo.publish_style_profile(&p_v2.id).unwrap();
+    assert_eq!(published_v2.status, StyleProfileStatus::Published);
+    assert_eq!(repo.get_style_profile(&published_v1.id).unwrap().status, StyleProfileStatus::Archived);
+    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, published_v2.version);
+
+    // Cannot rollback to unreviewed draft `p_short`
+    assert!(repo.rollback_style_profile(&p_short.id).is_err());
+
+    // Rollback to v1 switches active version cleanly
+    let rolled = repo.rollback_style_profile(&published_v1.id).unwrap();
+    assert_eq!(rolled.status, StyleProfileStatus::Published);
+    assert_eq!(repo.get_style_profile(&published_v2.id).unwrap().status, StyleProfileStatus::Archived);
+    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, published_v1.version);
+
+    // Archive v1 -> active style_version resets to 0
+    let archived = repo.archive_style_profile(&published_v1.id).unwrap();
+    assert_eq!(archived.status, StyleProfileStatus::Archived);
+    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, 0);
+    assert!(repo.get_latest_published_style_profile("proj-batie").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_batch_multistage_orchestration_approval_gates_retry_and_cache_reuse() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let (dir, repo) = setup_seeded_repo();
+    let emitter = Arc::new(RecordingEmitter::new());
+    let tasks = TaskService::new(repo.clone(), emitter);
+    let token = "batch-stub-token";
+
+    // Create two local video files with identical content & rights=cc for two episodes
+    let vid1 = dir.path().join("ep_a.mp4");
+    let vid2 = dir.path().join("ep_b.mp4");
+    std::fs::write(&vid1, b"stub-video-bytes").unwrap();
+    std::fs::write(&vid2, b"stub-video-bytes").unwrap();
+
+    let mat1 = repo
+        .add_material_to_pool(AddMaterialInput {
+            project_id: "proj-batie".to_string(),
+            category_id: Some("cat-truck".to_string()),
+            episode_id: None,
+            source_url: "local://ep_a.mp4".to_string(),
+            title: "Batch Mat A".to_string(),
+            duration_sec: Some(12.0),
+            thumbnail: None,
+            status: Some(MaterialStatus::Ready),
+            rights_status: Some(RightsStatus::Cc),
+            file_path: Some(vid1.display().to_string()),
+            metadata: Some(serde_json::json!({ "collection": "测试合集" })),
+        })
+        .unwrap();
+    {
+        let mat1_meta_conn = repo.db().lock().unwrap();
+        mat1_meta_conn
+            .execute(
+                "UPDATE materials SET raw_fingerprint = 'fp-shared-001', published_fingerprint = 'fp-shared-001' WHERE id = ?1",
+                rusqlite::params![mat1.id],
+            )
+            .unwrap();
+    }
+
+    let mat2 = repo
+        .add_material_to_pool(AddMaterialInput {
+            project_id: "proj-batie".to_string(),
+            category_id: Some("cat-truck".to_string()),
+            episode_id: None,
+            source_url: "local://ep_b.mp4".to_string(),
+            title: "Batch Mat B".to_string(),
+            duration_sec: Some(12.0),
+            thumbnail: None,
+            status: Some(MaterialStatus::Ready),
+            rights_status: Some(RightsStatus::Cc),
+            file_path: Some(vid2.display().to_string()),
+            metadata: Some(serde_json::json!({ "collection": "测试合集" })),
+        })
+        .unwrap();
+    {
+        let mat2_meta_conn = repo.db().lock().unwrap();
+        mat2_meta_conn
+            .execute(
+                "UPDATE materials SET raw_fingerprint = 'fp-shared-001', published_fingerprint = 'fp-shared-001' WHERE id = ?1",
+                rusqlite::params![mat2.id],
+            )
+            .unwrap();
+    }
+
+    let ep_a = repo
+        .create_episode(CreateEpisodeInput {
+            project_id: "proj-batie".to_string(),
+            category_id: "cat-truck".to_string(),
+            title: "批量测试集 A".to_string(),
+            description: None,
+            episode_number: Some(901),
+            number_label: Some("E901".to_string()),
+            status: None,
+            duration: None,
+            thumbnail: None,
+            material_id: Some(mat1.id.clone()),
+            cover_path: None,
+            publish_title: None,
+            publish_tags: None,
+            ai_disclosure: None,
+            ai_disclosure_text: None,
+            publish_status: None,
+        })
+        .unwrap();
+    let ep_b = repo
+        .create_episode(CreateEpisodeInput {
+            project_id: "proj-batie".to_string(),
+            category_id: "cat-truck".to_string(),
+            title: "批量测试集 B".to_string(),
+            description: None,
+            episode_number: Some(902),
+            number_label: Some("E902".to_string()),
+            status: None,
+            duration: None,
+            thumbnail: None,
+            material_id: Some(mat2.id.clone()),
+            cover_path: None,
+            publish_title: None,
+            publish_tags: None,
+            ai_disclosure: None,
+            ai_disclosure_text: None,
+            publish_status: None,
+        })
+        .unwrap();
+
+    // Ensure default voice preset allowed
+    repo.sync_voice_preset_status("voice-docu-male", true, true, "verified")
+        .unwrap();
+
+    let voice_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let voice_calls_srv = voice_calls.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stub = tokio::spawn(async move {
+        let mut reqs: std::collections::HashMap<String, (String, serde_json::Value)> =
+            std::collections::HashMap::new();
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break };
+            let mut buf = vec![0u8; 65536];
+            let Ok(n) = socket.read(&mut buf).await else { continue };
+            if n == 0 { continue; }
+            let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first_line = raw.lines().next().unwrap_or("");
+            let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+            if first_line.starts_with("GET /health ") {
+                let body = r#"{"status":"ok","service":"docuvideo-engine","version":"0.1.0","ffmpegOk":true,"modelsReady":true,"vlmReady":true,"llmReady":true,"ttsReady":true,"asrReady":true}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(resp.as_bytes()).await;
+                continue;
+            }
+            if first_line.starts_with("POST /tasks ") {
+                let json: serde_json::Value = serde_json::from_str(body_str).unwrap_or_default();
+                let tid = json["taskId"].as_str().unwrap_or("").to_string();
+                let kind = json["kind"].as_str().unwrap_or("").to_string();
+                let payload = json["payload"].clone();
+                reqs.insert(tid.clone(), (kind.clone(), payload));
+                let body = serde_json::json!({"taskId": tid, "kind": kind, "status": "queued", "seq": 1}).to_string();
+                let resp = format!("HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(resp.as_bytes()).await;
+                continue;
+            }
+            if first_line.starts_with("GET /tasks/") && first_line.contains("/events") {
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let tid = path.trim_start_matches("/tasks/").split('/').next().unwrap_or("");
+                let (kind, payload) = reqs.get(tid).cloned().unwrap_or_default();
+                let ndjson = match kind.as_str() {
+                    "pipeline.segment" => serde_json::json!({
+                        "taskId": tid, "seq": 2, "status": "completed", "stage": "pipeline.segment", "progress": 100,
+                        "result": {
+                            "segments": [{
+                                "id": "seg-batch-1",
+                                "title": "主画面",
+                                "srcIn": 0.0,
+                                "srcOut": 6.0,
+                                "sceneSummary": "测试场景",
+                                "reasonType": "keep",
+                                "reason": "保留",
+                                "confidence": 95,
+                                "aiSuggestedDelete": false
+                            }]
+                        }
+                    }).to_string() + "\n",
+                    "pipeline.script" => serde_json::json!({
+                        "taskId": tid, "seq": 2, "status": "completed", "stage": "pipeline.script", "progress": 100,
+                        "result": {
+                            "candidates": [{ "text": "这是批量测试生成的解说文案。" }]
+                        }
+                    }).to_string() + "\n",
+                    "pipeline.voice" | "pipeline.voiceRegenerate" => {
+                        let count = voice_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if count == 0 {
+                            // Fail first voice attempt to exercise failed-only retry!
+                            serde_json::json!({
+                                "taskId": tid, "seq": 2, "status": "failed", "stage": "pipeline.voice", "progress": 100,
+                                "error": { "code": "TTS_TEMP_ERROR", "message": "simulated voice failure" }
+                            }).to_string() + "\n"
+                        } else {
+                            let seg_id = payload["segment"]["id"].as_str().unwrap_or("");
+                            let out_path = payload["outPath"].as_str().unwrap_or("/tmp/voice.wav");
+                            serde_json::json!({
+                                "taskId": tid, "seq": 2, "status": "completed", "stage": "pipeline.voice", "progress": 100,
+                                "result": { "segmentId": seg_id, "path": out_path, "durationSec": 4.0 }
+                            }).to_string() + "\n"
+                        }
+                    }
+                    "pipeline.subtitle" => serde_json::json!({
+                        "taskId": tid, "seq": 2, "status": "completed", "stage": "pipeline.subtitle", "progress": 100,
+                        "result": {
+                            "cues": [{ "start": 0.0, "end": 4.0, "text": "这是批量测试生成的解说文案。" }],
+                            "syncReview": { "maxErrorMs": 80.0, "crossSegment": false, "overlap": false },
+                            "forcedAlignment": { "anchoredCueCount": 1, "fallbackCueCount": 0 }
+                        }
+                    }).to_string() + "\n",
+                    "export" => serde_json::json!({
+                        "taskId": tid, "seq": 2, "status": "completed", "stage": "export", "progress": 100,
+                        "result": { "packagePath": payload["outputDir"].as_str().unwrap_or("/tmp/out") }
+                    }).to_string() + "\n",
+                    _ => serde_json::json!({
+                        "taskId": tid, "seq": 2, "status": "completed", "stage": kind, "progress": 100, "result": {}
+                    }).to_string() + "\n",
+                };
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ndjson}", ndjson.len());
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let exec = TaskExecutor::new(repo.clone(), tasks.clone(), dir.path().to_path_buf(), token.to_string())
+        .with_base_url(format!("http://127.0.0.1:{}", addr.port()));
+
+    // 1) Queue episode A -> runs Analyze -> MUST stop at awaiting-cut-approval!
+    let queued_a = repo
+        .queue_episodes(QueueEpisodesInput {
+            project_id: Some("proj-batie".to_string()),
+            category_id: None,
+            episode_ids: Some(vec![ep_a.id.clone()]),
+            kind: Some(TaskKind::Analyze),
+            stage: None,
+            model_used: None,
+            estimated_cost: Some(0.0),
+            skip_blocked: Some(false),
+        })
+        .unwrap();
+    assert_eq!(queued_a.len(), 1);
+    assert_eq!(exec.run_dispatch_cycle().await.unwrap(), 1);
+
+    let item_a = repo.get_latest_batch_item_for_episode(&ep_a.id).unwrap().unwrap();
+    assert_eq!(item_a.current_stage, BatchStage::AwaitingCutApproval);
+    assert_eq!(item_a.status, BatchItemStatus::AwaitingApproval);
+    // Gate check: continue_batch_episode cannot bypass cut approval!
+    assert!(repo.continue_batch_episode(Some(&item_a.id), None).is_err());
+
+    // 2) Queue episode B (identical fingerprint + model!) -> Analyze cache hit! Zero sidecar calls!
+    let checks_b = repo
+        .preview_batch_queue(&QueueEpisodesInput {
+            project_id: Some("proj-batie".to_string()),
+            category_id: None,
+            episode_ids: Some(vec![ep_b.id.clone()]),
+            kind: Some(TaskKind::Analyze),
+            stage: None,
+            model_used: None,
+            estimated_cost: None,
+            skip_blocked: None,
+        })
+        .unwrap();
+    assert!(checks_b[0].cache_hit_available);
+    let queued_b = repo
+        .queue_episodes(QueueEpisodesInput {
+            project_id: Some("proj-batie".to_string()),
+            category_id: None,
+            episode_ids: Some(vec![ep_b.id.clone()]),
+            kind: Some(TaskKind::Analyze),
+            stage: None,
+            model_used: None,
+            estimated_cost: Some(0.0),
+            skip_blocked: Some(false),
+        })
+        .unwrap();
+    assert!(queued_b.is_empty()); // Reused Analyze cache!
+    let item_b = repo.get_latest_batch_item_for_episode(&ep_b.id).unwrap().unwrap();
+    assert!(item_b.cache_hit);
+    assert_eq!(item_b.current_stage, BatchStage::AwaitingCutApproval);
+    assert_eq!(item_b.status, BatchItemStatus::AwaitingApproval);
+    assert_eq!(repo.list_workbench_segments(&mat2.id).unwrap().len(), 1);
+    // Skip episode B
+    let skipped_b = repo.skip_batch_item(&item_b.id).unwrap();
+    assert_eq!(skipped_b.status, BatchItemStatus::Skipped);
+
+    // 3) Approve episode A cut plan -> queues Script -> stops at awaiting-script-approval!
+    let after_cut = repo.approve_batch_cut_plan(Some(&item_a.id), None).unwrap();
+    assert_eq!(after_cut.current_stage, BatchStage::Script);
+    assert_eq!(exec.run_dispatch_cycle().await.unwrap(), 1);
+
+    let item_a = repo.get_batch_item(&item_a.id).unwrap();
+    assert_eq!(item_a.current_stage, BatchStage::AwaitingScriptApproval);
+    assert_eq!(item_a.status, BatchItemStatus::AwaitingApproval);
+    // Gate check: continue_batch_episode cannot bypass script approval!
+    assert!(repo.continue_batch_episode(Some(&item_a.id), None).is_err());
+
+    // 4) Approve episode A script -> queues Voice (first attempt fails!) -> failed!
+    let after_script = repo.approve_batch_script(Some(&item_a.id), None).unwrap();
+    assert_eq!(after_script.current_stage, BatchStage::Voice);
+    assert_eq!(exec.run_dispatch_cycle().await.unwrap(), 1);
+    let item_a = repo.get_batch_item(&item_a.id).unwrap();
+    assert_eq!(item_a.current_stage, BatchStage::Voice);
+    assert_eq!(item_a.status, BatchItemStatus::Failed);
+    assert!(item_a.error_message.as_deref().unwrap_or("").contains("TTS_TEMP_ERROR"));
+
+    // 5) Retry ONLY failed voice step -> Voice succeeds -> Subtitle -> Export -> Done!
+    let retried = repo.retry_batch_item(&item_a.id).unwrap();
+    assert_eq!(retried.current_stage, BatchStage::Voice);
+    assert_eq!(retried.status, BatchItemStatus::Queued);
+    assert_eq!(exec.run_dispatch_cycle().await.unwrap(), 3); // voice + subtitle + export
+
+    let final_a = repo.get_batch_item(&item_a.id).unwrap();
+    assert_eq!(final_a.current_stage, BatchStage::Done);
+    assert_eq!(final_a.status, BatchItemStatus::Completed);
+
+    let summary = repo.get_batch_summary(Some("proj-batie"), Some("cat-truck"), None).unwrap();
+    assert_eq!(summary.total, 2);
+    assert_eq!(summary.completed, 1);
+    assert_eq!(summary.skipped, 1);
+    assert_eq!(summary.cache_hits, 1);
+    assert_eq!(summary.progress_pct, 100);
+
+    stub.abort();
+}
+
+#[tokio::test]
+async fn test_export_burn_subtitles_setting_and_payload_passthrough() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let (dir, repo) = setup_seeded_repo();
+    let emitter = Arc::new(RecordingEmitter::new());
+    let tasks = TaskService::new(repo.clone(), emitter);
+    let token = "burn-stub-token";
+
+    // Default burnSubtitles setting is false
+    let mut settings = repo.get_settings().unwrap();
+    assert!(!settings.export_burn_subtitles);
+    settings.export_burn_subtitles = true;
+    repo.update_settings(settings).unwrap();
+    assert!(repo.get_settings().unwrap().export_burn_subtitles);
+
+    let vid = dir.path().join("burn_src.mp4");
+    std::fs::write(&vid, b"mp4").unwrap();
+    let mat = repo
+        .add_material_to_pool(AddMaterialInput {
+            project_id: "proj-batie".to_string(),
+            category_id: Some("cat-truck".to_string()),
+            episode_id: None,
+            source_url: "local://burn_src.mp4".to_string(),
+            title: "Burn Test".to_string(),
+            duration_sec: Some(6.0),
+            thumbnail: None,
+            status: Some(MaterialStatus::Ready),
+            rights_status: Some(RightsStatus::Cc),
+            file_path: Some(vid.display().to_string()),
+            metadata: None,
+        })
+        .unwrap();
+    repo.apply_analysis_segments(
+        &mat.id,
+        &[serde_json::json!({
+            "id": "burn-seg-1",
+            "title": "S1",
+            "srcIn": 0.0,
+            "srcOut": 6.0,
+            "reasonType": "keep",
+            "confidence": 90
+        })],
+    )
+    .unwrap();
+    repo.upsert_script_for_segment("burn-seg-1", "测试烧录字幕。").unwrap();
+
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let captured_srv = captured.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stub = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break };
+            let mut buf = vec![0u8; 65536];
+            let Ok(n) = socket.read(&mut buf).await else { continue };
+            if n == 0 { continue; }
+            let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first_line = raw.lines().next().unwrap_or("");
+            let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+            if first_line.starts_with("GET /health ") {
+                let body = r#"{"status":"ok","service":"docuvideo-engine","version":"0.1.0","ffmpegOk":true,"modelsReady":true}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(resp.as_bytes()).await;
+            } else if first_line.starts_with("POST /tasks ") {
+                let json: serde_json::Value = serde_json::from_str(body_str).unwrap_or_default();
+                captured_srv.lock().unwrap().push(json["payload"].clone());
+                let tid = json["taskId"].as_str().unwrap_or("");
+                let kind = json["kind"].as_str().unwrap_or("");
+                let body = serde_json::json!({"taskId": tid, "kind": kind, "status": "queued", "seq": 1}).to_string();
+                let resp = format!("HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(resp.as_bytes()).await;
+            } else if first_line.starts_with("GET /tasks/") && first_line.contains("/events") {
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let tid = path.trim_start_matches("/tasks/").split('/').next().unwrap_or("");
+                let ndjson = serde_json::json!({
+                    "taskId": tid, "seq": 2, "status": "completed", "stage": "export", "progress": 100,
+                    "result": { "packagePath": "/tmp/burn-out" }
+                }).to_string() + "\n";
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ndjson}", ndjson.len());
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let exec = TaskExecutor::new(repo.clone(), tasks, dir.path().to_path_buf(), token.to_string())
+        .with_base_url(format!("http://127.0.0.1:{}", addr.port()));
+
+    // 1) Implicitly inherits persisted settings.export_burn_subtitles = true
+    let start_true = exec
+        .start_export_task(
+            "proj-batie",
+            &mat.id,
+            Some(dir.path().to_str().unwrap()),
+            None,
+            Some(serde_json::json!({
+                "approved": true,
+                "subtitleSync": { "maxErrorMs": 50.0, "crossSegment": false, "overlap": false }
+            })),
+            None,
+            Some(serde_json::json!([])),
+            Some(ExportOptionsInput {
+                plan_confirmed: Some(true),
+                budget_approved: Some(true),
+                quality_approved: Some(true),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_true.export.metadata["burnSubtitles"], serde_json::json!(true));
+    assert_eq!(exec.run_dispatch_cycle().await.unwrap(), 1);
+
+    // 2) Explicit override burn_subtitles = false takes precedence
+    let start_false = exec
+        .start_export_task(
+            "proj-batie",
+            &mat.id,
+            Some(dir.path().to_str().unwrap()),
+            None,
+            Some(serde_json::json!({
+                "approved": true,
+                "subtitleSync": { "maxErrorMs": 50.0, "crossSegment": false, "overlap": false }
+            })),
+            None,
+            Some(serde_json::json!([])),
+            Some(ExportOptionsInput {
+                plan_confirmed: Some(true),
+                budget_approved: Some(true),
+                quality_approved: Some(true),
+                burn_subtitles: Some(false),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_false.export.metadata["burnSubtitles"], serde_json::json!(false));
+    assert_eq!(exec.run_dispatch_cycle().await.unwrap(), 1);
+
+    let payloads = captured.lock().unwrap();
+    assert_eq!(payloads.len(), 2);
+    assert_eq!(payloads[0]["render"]["burnSubtitles"], serde_json::json!(true));
+    assert_eq!(payloads[1]["render"]["burnSubtitles"], serde_json::json!(false));
 
     stub.abort();
 }

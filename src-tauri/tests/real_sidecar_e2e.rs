@@ -1576,3 +1576,226 @@ async fn real_sidecar_subtitle_export_style_e2e() {
 
     assert!(failures.is_empty(), "Part 2 E2E failures: {:?}", failures);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Requires real FFmpeg and frozen docuvideo-engine sidecar"]
+async fn test_real_full_fidelity_export_e2e() {
+    use docuvideo_lib::models::SegmentStatus;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    let export_root = dir.path().join("exports");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&export_root).unwrap();
+
+    // Synthesize a clean 6s 640x360 test clip using ffmpeg (fast & deterministic, no external downloads)
+    let src_mp4 = dir.path().join("full_fidelity_6s.mp4");
+    let ff_status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f", "lavfi", "-i", "testsrc=duration=6:size=640x360:rate=25",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+            "-c:a", "aac", "-shortest",
+            src_mp4.to_str().unwrap(),
+        ])
+        .status()
+        .expect("ffmpeg available");
+    assert!(ff_status.success(), "ffmpeg failed to synthesize 6s test video");
+
+    let db = Database::open_in_dir(&data_dir).unwrap();
+    let repo = Repository::new(db);
+    let emitter = Arc::new(RecordingEmitter::new());
+    let tasks = TaskService::new(repo.clone(), emitter);
+    let logs = RecordingLogForwarder::new();
+    let sidecar = SidecarManager::new();
+
+    let port = free_loopback_port();
+    let base_url = format!("http://127.0.0.1:{port}");
+    let mut settings = repo.get_settings().unwrap();
+    settings.local_service_port = port;
+    settings.output_dir = export_root.display().to_string();
+    settings.cache_dir = data_dir.join("cache").display().to_string();
+    settings.rights_gate_enabled = true;
+    settings.cloud_api_enabled = false;
+    let settings = repo.update_settings(settings).unwrap();
+
+    let cb_server = InternalCallbackServer::start(repo.clone(), tasks.clone())
+        .await
+        .expect("start callback server");
+    let cb_info = cb_server.info.clone();
+    let executor = TaskExecutor::new(repo.clone(), tasks.clone(), data_dir.clone(), cb_info.token.clone())
+        .with_base_url(base_url.clone());
+
+    let mut engine_envs = build_sidecar_env_vars(&data_dir, &settings, Some(&cb_info));
+    upsert_env(&mut engine_envs, "DOCUVIDEO_PORT", port.to_string());
+    upsert_env(&mut engine_envs, "DOCUVIDEO_SERVICE_PORT", port.to_string());
+    let engine_refs: Vec<(&str, &str)> = engine_envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+
+    let ev_dir = evidence_dir();
+    let guard = StackGuard {
+        sidecar: sidecar.clone(),
+        cb_server: Some(cb_server),
+        logs: logs.clone(),
+        log_path: ev_dir.join("sidecar-full-fidelity.log"),
+    };
+
+    let sidecar_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../sidecar");
+    let frozen_bin = sidecar_root.join("dist/docuvideo-engine/docuvideo-engine");
+    let venv_py = sidecar_root.join(".venv/bin/python");
+    let mut cmd = if frozen_bin.is_file() {
+        let mut c = Command::new(&frozen_bin);
+        c.args(["--port", &port.to_string()]);
+        c
+    } else {
+        let mut c = Command::new(&venv_py);
+        c.args(["-m", "docuvideo_sidecar", "--port", &port.to_string()]);
+        c
+    };
+    cmd.current_dir(&sidecar_root);
+    for (k, v) in &engine_refs {
+        cmd.env(k, v);
+    }
+    struct EngineChildGuard(std::process::Child);
+    impl Drop for EngineChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _child_guard = EngineChildGuard(
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn docuvideo-engine"),
+    );
+
+    let client = executor.sidecar_client().expect("sidecar client");
+    let mut healthy = false;
+    for _ in 0..60 {
+        if client.health(1000).await.is_ok() {
+            healthy = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(healthy, "docuvideo-engine did not become healthy in time");
+
+    let project = repo
+        .create_project(CreateProjectInput {
+            name: "FullFidelityE2E".to_string(),
+            group_name: Some("recent".to_string()),
+            avatar: None,
+            is_favorite: Some(false),
+            budget_limit: Some(10.0),
+        })
+        .unwrap();
+
+    let mat = executor
+        .import_local_material(
+            &project.id,
+            src_mp4.to_str().unwrap(),
+            None,
+            None,
+            Some("Full Fidelity 6s"),
+            Some(RightsStatus::Authorized),
+            Some("local://synthetic-test"),
+        )
+        .await
+        .expect("import 6s video");
+
+    // Create 2 segments: [0, 3] DELETED and [3, 6] KEPT (edited duration = 3s, source = 6s)
+    repo.apply_analysis_segments(
+        &mat.id,
+        &[
+            json!({ "id": "ff-seg-1", "title": "Drop", "srcIn": 0.0, "srcOut": 3.0, "reasonType": "filler", "confidence": 90 }),
+            json!({ "id": "ff-seg-2", "title": "Keep", "srcIn": 3.0, "srcOut": 6.0, "reasonType": "keep", "confidence": 95 }),
+        ],
+    )
+    .unwrap();
+    repo.set_segment_status("ff-seg-1", SegmentStatus::Delete).unwrap();
+    repo.upsert_script_for_segment("ff-seg-2", "保真导出测试片段。").unwrap();
+
+    let quality = json!({
+        "approved": true,
+        "subtitleSync": { "maxErrorMs": 0.0, "crossSegment": false, "overlap": false }
+    });
+    let cues = json!([{ "start": 0.0, "end": 2.5, "text": "保真导出测试片段。" }]);
+
+    // 1) fullFidelity = true -> output duration MUST equal full source (~6.0s)
+    let started_full = executor
+        .start_export_task(
+            &project.id,
+            &mat.id,
+            Some(export_root.to_str().unwrap()),
+            None,
+            Some(quality.clone()),
+            Some(json!({ "burnSubtitles": false, "sourceVolume": 0.0, "narrationVolume": 0.0 })),
+            Some(cues.clone()),
+            Some(ExportOptionsInput {
+                plan_confirmed: Some(true),
+                budget_approved: Some(true),
+                quality_approved: Some(true),
+                full_fidelity: Some(true),
+                speed: Some(1.0),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("start full fidelity export");
+    let _ = executor.run_dispatch_cycle().await;
+    let done_full = wait_for_task_terminal(&repo, &started_full.task.id, Duration::from_secs(120)).await;
+    assert_eq!(done_full.status, TaskStatus::Completed, "full export failed: {:?}", done_full.error_message);
+    let rec_full = repo.get_export(&started_full.export.id).unwrap();
+    let mp4_full = PathBuf::from(&rec_full.package_path).join("video.mp4");
+    assert!(mp4_full.is_file(), "full export video.mp4 missing");
+    let dur_full = extract_media_summary(&ffprobe_json(&mp4_full))["durationSec"]
+        .as_f64()
+        .unwrap_or(0.0);
+    assert!(
+        (dur_full - 6.0).abs() < 0.35,
+        "expected fullFidelity duration ~6.0s, got {dur_full:.3}s"
+    );
+
+    // 2) fullFidelity = false -> output duration MUST restore edited duration (~3.0s)
+    let started_cut = executor
+        .start_export_task(
+            &project.id,
+            &mat.id,
+            Some(export_root.to_str().unwrap()),
+            None,
+            Some(quality),
+            Some(json!({ "burnSubtitles": false, "sourceVolume": 0.0, "narrationVolume": 0.0 })),
+            Some(cues),
+            Some(ExportOptionsInput {
+                plan_confirmed: Some(true),
+                budget_approved: Some(true),
+                quality_approved: Some(true),
+                full_fidelity: Some(false),
+                speed: Some(1.0),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("start cut export");
+    let _ = executor.run_dispatch_cycle().await;
+    let done_cut = wait_for_task_terminal(&repo, &started_cut.task.id, Duration::from_secs(120)).await;
+    assert_eq!(done_cut.status, TaskStatus::Completed, "cut export failed: {:?}", done_cut.error_message);
+    let rec_cut = repo.get_export(&started_cut.export.id).unwrap();
+    let mp4_cut = PathBuf::from(&rec_cut.package_path).join("video.mp4");
+    assert!(mp4_cut.is_file(), "cut export video.mp4 missing");
+    let dur_cut = extract_media_summary(&ffprobe_json(&mp4_cut))["durationSec"]
+        .as_f64()
+        .unwrap_or(0.0);
+    assert!(
+        (dur_cut - 3.0).abs() < 0.35,
+        "expected edited duration ~3.0s, got {dur_cut:.3}s"
+    );
+
+    // Verify original segments were never altered by fullFidelity toggle
+    let segs_after = repo.list_workbench_segments(&mat.id).unwrap();
+    assert_eq!(segs_after.len(), 2);
+    assert_eq!(segs_after[0].status, SegmentStatus::Delete);
+    assert_eq!(segs_after[1].status, SegmentStatus::Keep);
+    drop(guard);
+}

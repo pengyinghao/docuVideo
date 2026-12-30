@@ -19,10 +19,15 @@ def reference(media, tmp_path):
 
 
 def test_offline_fades_cover_and_sample_evidence(media, reference):
-    profile = analyze_style(media, {"videoPaths": [reference] * 3, "useModel": False})["styleProfile"]
+    payload = {"videoPaths": [reference] * 3, "useModel": False}
+    profile = analyze_style(media, payload)["styleProfile"]
     features = profile["features"]
     dims = features["styleDimensions"]
     assert features["cutCount"] == 0
+    keys = ("editingStyle", "coverStyle", "subtitleStyle", "narrationStyle", "audioStyle")
+    for _ in range(2):
+        repeat = analyze_style(media, payload)["styleProfile"]["features"]["styleDimensions"]
+        assert {key: repeat[key] for key in keys} == {key: dims[key] for key in keys}
     assert dims["sampleCount"] == 1 and not dims["sampleSufficient"]
     assert dims["warnings"] == ["FEWER_THAN_3_DISTINCT_REFERENCES", "REFERENCE_SHORTER_THAN_30_SECONDS"]
     edit = dims["editingStyle"]

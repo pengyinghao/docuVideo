@@ -39,6 +39,7 @@ interface ExportGatePageProps {
   exportResolution: string
   exportSpeed?: number
   exportVertical?: boolean
+  exportBurnSubtitles?: boolean
   fullFidelity?: boolean
   sourceDurationSec?: number
   bgmPath?: string
@@ -60,6 +61,7 @@ interface ExportGatePageProps {
   onUpdateExportOptions?: (patch: {
     exportSpeed?: number
     exportVertical?: boolean
+    exportBurnSubtitles?: boolean
     fullFidelity?: boolean
     bgmPath?: string
     bgmVolume?: number
@@ -96,6 +98,7 @@ export function ExportGatePage({
   exportResolution,
   exportSpeed = 1.0,
   exportVertical = false,
+  exportBurnSubtitles = false,
   fullFidelity = false,
   sourceDurationSec,
   bgmPath = '',
@@ -288,6 +291,7 @@ export function ExportGatePage({
     return {
       speed: exportSpeed,
       vertical: exportVertical,
+      burnSubtitles: exportBurnSubtitles,
       fullFidelity,
       planConfirmed,
       budgetApproved: !budgetOver,
@@ -424,6 +428,7 @@ export function ExportGatePage({
             publishStatus={publishStatus}
             exportSpeed={exportSpeed}
             exportVertical={exportVertical}
+            exportBurnSubtitles={exportBurnSubtitles}
             fullFidelity={fullFidelity}
             bgmPath={bgmPath}
             bgmVolume={bgmVolume}
@@ -444,6 +449,9 @@ export function ExportGatePage({
             onChangePublishStatus={setPublishStatus}
             onChangeExportSpeed={(val) => onUpdateExportOptions?.({ exportSpeed: val })}
             onChangeExportVertical={(val) => onUpdateExportOptions?.({ exportVertical: val })}
+            onChangeExportBurnSubtitles={(val) =>
+              onUpdateExportOptions?.({ exportBurnSubtitles: val })
+            }
             onChangeFullFidelity={(val) => onUpdateExportOptions?.({ fullFidelity: val })}
             onChangeBgmPath={(val) => onUpdateExportOptions?.({ bgmPath: val })}
             onChangeBgmVolume={(val) => onUpdateExportOptions?.({ bgmVolume: val })}

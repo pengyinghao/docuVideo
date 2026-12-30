@@ -1,5 +1,8 @@
 import type {
   AppError,
+  BatchItem,
+  BatchItemStatus,
+  BatchStage,
   Category,
   Episode,
   Material,
@@ -10,7 +13,10 @@ import type {
   RustAppSettings,
   ScriptLine,
   SegmentSnapshotInput,
+  StyleManualScores,
   StyleProfile,
+  StyleProfileStatus,
+  StylePublishEligibility,
   TaskKind,
   TaskRecord,
   TaskStatus,
@@ -689,6 +695,7 @@ export function mapSettingsFromRust(
     modelCacheGb: Math.round(modelCacheGb * 10) / 10,
     exportSpeed: rust.exportSpeed ?? base.exportSpeed ?? 1.0,
     exportVertical: rust.exportVertical ?? base.exportVertical ?? false,
+    exportBurnSubtitles: rust.exportBurnSubtitles ?? base.exportBurnSubtitles ?? false,
     fullFidelity: rust.fullFidelity ?? base.fullFidelity ?? false,
     bgmPath: rust.bgmPath ?? base.bgmPath ?? undefined,
     bgmVolume: rust.bgmVolume ?? base.bgmVolume ?? 0.15,
@@ -738,6 +745,7 @@ export function mapSettingsToRust(
     exportSpeed: ui.exportSpeed ?? baseRust.exportSpeed ?? 1.0,
     exportVertical:
       ui.exportVertical !== undefined ? ui.exportVertical : parsedExportRes.vertical,
+    exportBurnSubtitles: ui.exportBurnSubtitles ?? baseRust.exportBurnSubtitles ?? false,
     fullFidelity: ui.fullFidelity ?? baseRust.fullFidelity ?? false,
     bgmPath: ui.bgmPath ?? null,
     bgmVolume: ui.bgmVolume ?? baseRust.bgmVolume ?? 0.15,
@@ -866,4 +874,186 @@ export function mapStyleProfileToRadar(
       available: isAvail(profile.scores.audioStyle),
     },
   ]
+}
+
+// ---------------------------------------------------------------------------
+// Batch Production Orchestration Mappers (docs/09)
+// ---------------------------------------------------------------------------
+
+export const BATCH_STAGE_LABELS: Record<BatchStage, string> = {
+  analyze: '画面分析',
+  'awaiting-cut-approval': '待审批删减',
+  script: '文案生成',
+  'awaiting-script-approval': '待审批文案',
+  voice: '配音合成',
+  subtitle: '字幕对齐',
+  export: '导出封装',
+  done: '已完成',
+  blocked: '已阻断',
+  failed: '失败',
+}
+
+export const BATCH_ITEM_STATUS_LABELS: Record<BatchItemStatus, string> = {
+  queued: '排队中',
+  running: '执行中',
+  awaiting_approval: '待人工审批',
+  paused: '已暂停',
+  skipped: '已跳过',
+  cancelled: '已取消',
+  blocked: '已阻断',
+  failed: '失败待重试',
+  completed: '已完成',
+}
+
+export function mapBatchStageLabel(stage?: string | null): string {
+  if (!stage) return '未入队'
+  return BATCH_STAGE_LABELS[stage as BatchStage] ?? stage
+}
+
+export function mapBatchItemStatusLabel(status?: string | null): string {
+  if (!status) return '待处理'
+  return BATCH_ITEM_STATUS_LABELS[status as BatchItemStatus] ?? status
+}
+
+export function mapApprovalStateLabel(state?: string | null): string {
+  switch (state) {
+    case 'awaiting_cut':
+      return '待确认删减方案'
+    case 'cut_approved':
+      return '删减已确认'
+    case 'awaiting_script':
+      return '待确认解说文案'
+    case 'script_approved':
+      return '文案已确认'
+    default:
+      return '尚未审批'
+  }
+}
+
+export function getBatchItemAvailableActions(item: BatchItem): {
+  canApproveCut: boolean
+  canApproveScript: boolean
+  canPause: boolean
+  canResume: boolean
+  canRetry: boolean
+  canSkip: boolean
+  canCancel: boolean
+} {
+  const isTerminal =
+    item.status === 'completed' || item.status === 'skipped' || item.status === 'cancelled'
+  return {
+    canApproveCut:
+      item.currentStage === 'awaiting-cut-approval' && item.status === 'awaiting_approval',
+    canApproveScript:
+      item.currentStage === 'awaiting-script-approval' && item.status === 'awaiting_approval',
+    canPause: item.status === 'queued',
+    canResume: item.status === 'paused',
+    canRetry:
+      item.status === 'failed' || item.status === 'cancelled' || item.status === 'blocked',
+    canSkip: !isTerminal,
+    canCancel: !isTerminal,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Style Profile Draft / Manual Scoring / Publish Gate Helpers (docs/04)
+// ---------------------------------------------------------------------------
+
+export const STYLE_STATUS_LABELS: Record<StyleProfileStatus, string> = {
+  draft: '草稿',
+  published: '已发布（生效中）',
+  archived: '已归档',
+}
+
+export const STYLE_MANUAL_DIMENSIONS: Array<{
+  key: keyof StyleManualScores
+  label: string
+  hint: string
+}> = [
+  { key: 'pacing', label: '节奏', hint: '有声字速、镜头密度与整体推进感' },
+  { key: 'narration', label: '口播', hint: '句长、停顿、叙述视角与口语自然度' },
+  { key: 'subtitle', label: '字幕', hint: '位置、行数、对比度与强调方式' },
+  { key: 'cover', label: '封面', hint: '文字密度、构图层次与色调统一性' },
+  { key: 'editing', label: '剪辑习惯', hint: '转场风格与信息留存节奏（删减仍需逐集确认）' },
+]
+
+export function evaluateStylePublishEligibilityClient(
+  scores: StyleManualScores,
+  profile: StyleProfile
+): StylePublishEligibility {
+  const blockers: string[] = []
+  const validScores: number[] = []
+  const missing: string[] = []
+  const invalid: string[] = []
+
+  for (const dim of STYLE_MANUAL_DIMENSIONS) {
+    const val = scores[dim.key]
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      if (val >= 1 && val <= 5) {
+        validScores.push(val)
+      } else {
+        invalid.push(dim.label)
+      }
+    } else {
+      missing.push(dim.label)
+    }
+  }
+
+  if (invalid.length > 0) {
+    blockers.push(`以下维度评分超出 1–5 分范围：${invalid.join('、')}`)
+  }
+  if (missing.length > 0) {
+    blockers.push(`请完成全部 5 个维度人工评分（待补齐：${missing.join('、')}）`)
+  }
+
+  let averageScore: number | null = null
+  let minScore: number | null = null
+  if (validScores.length === 5) {
+    const avg = Math.round((validScores.reduce((a, b) => a + b, 0) / 5) * 100) / 100
+    const min = Math.min(...validScores)
+    averageScore = avg
+    minScore = min
+    if (avg < 4 - 1e-6) {
+      blockers.push(`人工复核均分需 ≥ 4.0（当前 ${avg.toFixed(2)}）`)
+    }
+    if (min < 3 - 1e-6) {
+      blockers.push(`任意维度评分需 ≥ 3（当前最低 ${min.toFixed(1)}）`)
+    }
+  } else if (validScores.length > 0) {
+    minScore = Math.min(...validScores)
+  }
+
+  const sd = profile.features?.styleDimensions as { sampleCount?: number } | undefined
+  const sampleCount =
+    typeof profile.sampleCount === 'number' && profile.sampleCount > 0
+      ? profile.sampleCount
+      : typeof sd?.sampleCount === 'number' && sd.sampleCount > 0
+        ? sd.sampleCount
+        : profile.sourceVideos.length
+  const minSamplesRequired = 3
+  if (sampleCount < minSamplesRequired) {
+    blockers.push(`参考样本数量不足：至少需 ${minSamplesRequired} 个样本（当前 ${sampleCount} 个）`)
+  }
+
+  const sampleDurationWarnings: string[] = []
+  const videos = Array.isArray(profile.features?.videos) ? profile.features.videos : []
+  videos.forEach((v, idx) => {
+    const dur = v?.durationSec
+    if (typeof dur === 'number' && Number.isFinite(dur) && dur > 0 && (dur < 30 || dur > 90)) {
+      const msg = `样本 #${idx + 1} 时长 ${dur.toFixed(1)}s 不在建议范围 30–90s 内`
+      sampleDurationWarnings.push(msg)
+      blockers.push(msg)
+    }
+  })
+
+  return {
+    canPublish: blockers.length === 0,
+    averageScore,
+    minScore,
+    completedDimensions: validScores.length,
+    sampleCount,
+    minSamplesRequired,
+    sampleDurationWarnings,
+    blockers,
+  }
 }

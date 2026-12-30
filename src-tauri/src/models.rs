@@ -513,6 +513,167 @@ pub struct BatchEpisodeCheck {
     pub block_code: Option<String>,
     pub block_reason: Option<String>,
     pub estimated_cost: f64,
+    #[serde(default)]
+    pub batch_item_id: Option<String>,
+    #[serde(default)]
+    pub current_stage: Option<String>,
+    #[serde(default)]
+    pub batch_status: Option<String>,
+    #[serde(default)]
+    pub approval_state: Option<String>,
+    #[serde(default)]
+    pub cache_key: Option<String>,
+    #[serde(default)]
+    pub cache_hit_available: bool,
+}
+
+/// Episode-level batch production stage (docs/09).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum BatchStage {
+    #[serde(rename = "analyze")]
+    Analyze,
+    #[serde(rename = "awaiting-cut-approval")]
+    AwaitingCutApproval,
+    #[serde(rename = "script")]
+    Script,
+    #[serde(rename = "awaiting-script-approval")]
+    AwaitingScriptApproval,
+    #[serde(rename = "voice")]
+    Voice,
+    #[serde(rename = "subtitle")]
+    Subtitle,
+    #[serde(rename = "export")]
+    Export,
+    #[serde(rename = "done")]
+    Done,
+    #[serde(rename = "blocked")]
+    Blocked,
+    #[serde(rename = "failed")]
+    Failed,
+}
+
+impl BatchStage {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Analyze => "analyze",
+            Self::AwaitingCutApproval => "awaiting-cut-approval",
+            Self::Script => "script",
+            Self::AwaitingScriptApproval => "awaiting-script-approval",
+            Self::Voice => "voice",
+            Self::Subtitle => "subtitle",
+            Self::Export => "export",
+            Self::Done => "done",
+            Self::Blocked => "blocked",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "analyze" => Self::Analyze,
+            "awaiting-cut-approval" => Self::AwaitingCutApproval,
+            "script" => Self::Script,
+            "awaiting-script-approval" => Self::AwaitingScriptApproval,
+            "voice" => Self::Voice,
+            "subtitle" => Self::Subtitle,
+            "export" => Self::Export,
+            "done" => Self::Done,
+            "blocked" => Self::Blocked,
+            "failed" => Self::Failed,
+            _ => Self::Analyze,
+        }
+    }
+}
+
+/// Episode-level batch item execution status (docs/09).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchItemStatus {
+    Queued,
+    Running,
+    AwaitingApproval,
+    Paused,
+    Skipped,
+    Cancelled,
+    Blocked,
+    Failed,
+    Completed,
+}
+
+impl BatchItemStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::Paused => "paused",
+            Self::Skipped => "skipped",
+            Self::Cancelled => "cancelled",
+            Self::Blocked => "blocked",
+            Self::Failed => "failed",
+            Self::Completed => "completed",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "queued" => Self::Queued,
+            "running" => Self::Running,
+            "awaiting_approval" => Self::AwaitingApproval,
+            "paused" => Self::Paused,
+            "skipped" => Self::Skipped,
+            "cancelled" => Self::Cancelled,
+            "blocked" => Self::Blocked,
+            "failed" => Self::Failed,
+            "completed" => Self::Completed,
+            _ => Self::Queued,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchItem {
+    pub id: String,
+    pub batch_id: String,
+    pub project_id: String,
+    pub category_id: String,
+    pub episode_id: String,
+    #[serde(default)]
+    pub episode_label: String,
+    #[serde(default)]
+    pub episode_title: String,
+    pub material_id: Option<String>,
+    pub current_stage: BatchStage,
+    pub status: BatchItemStatus,
+    pub last_task_id: Option<String>,
+    pub cache_key: Option<String>,
+    pub cache_hit: bool,
+    pub error_message: Option<String>,
+    pub cut_approved_at: Option<String>,
+    pub script_approved_at: Option<String>,
+    pub requires_script_approval: bool,
+    pub estimated_cost: f64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchSummary {
+    pub total: usize,
+    pub queued: usize,
+    pub running: usize,
+    pub awaiting_cut_approval: usize,
+    pub awaiting_script_approval: usize,
+    pub paused: usize,
+    pub skipped: usize,
+    pub cancelled: usize,
+    pub blocked: usize,
+    pub failed: usize,
+    pub completed: usize,
+    pub cache_hits: usize,
+    pub progress_pct: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1196,14 +1357,198 @@ pub struct YoutubeCandidate {
     pub height: Option<u32>,
 }
 
-/// Persisted style training profile produced by sidecar `pipeline.style` (NEW-03).
+/// Lifecycle status of a style profile (docs/04).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum StyleProfileStatus {
+    Draft,
+    Published,
+    Archived,
+}
+
+impl StyleProfileStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Published => "published",
+            Self::Archived => "archived",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "published" => Self::Published,
+            "archived" => Self::Archived,
+            _ => Self::Draft,
+        }
+    }
+}
+
+/// Five-dimension manual review scores (each 1–5, equal weight) per docs/04.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StyleManualScores {
+    #[serde(default)]
+    pub pacing: Option<f64>,
+    #[serde(default)]
+    pub narration: Option<f64>,
+    #[serde(default)]
+    pub subtitle: Option<f64>,
+    #[serde(default)]
+    pub cover: Option<f64>,
+    #[serde(default)]
+    pub editing: Option<f64>,
+}
+
+/// Publish gate evaluation derived directly from manual scores and sample requirements (docs/04).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StylePublishEligibility {
+    pub can_publish: bool,
+    pub average_score: Option<f64>,
+    pub min_score: Option<f64>,
+    pub completed_dimensions: usize,
+    pub sample_count: i64,
+    pub min_samples_required: i64,
+    pub sample_duration_warnings: Vec<String>,
+    pub blockers: Vec<String>,
+}
+
+/// Evaluates whether a style profile meets docs/04 publish thresholds:
+/// - All 5 manual dimensions scored in [1, 5]
+/// - Average >= 4.0 and every dimension >= 3.0
+/// - At least 3 reference samples
+/// - Each reference sample with known duration is within 30–90 seconds
+pub fn evaluate_style_publish_eligibility(
+    manual_scores: &StyleManualScores,
+    features: &serde_json::Value,
+    sample_count: i64,
+    source_videos_len: usize,
+) -> StylePublishEligibility {
+    let dims: [(&str, Option<f64>); 5] = [
+        ("节奏", manual_scores.pacing),
+        ("口播", manual_scores.narration),
+        ("字幕", manual_scores.subtitle),
+        ("封面", manual_scores.cover),
+        ("剪辑习惯", manual_scores.editing),
+    ];
+
+    let mut blockers = Vec::new();
+    let mut valid_scores = Vec::with_capacity(5);
+    let mut missing_dims = Vec::new();
+    let mut invalid_dims = Vec::new();
+
+    for (label, val) in dims {
+        match val {
+            Some(v) if v.is_finite() && (1.0..=5.0).contains(&v) => valid_scores.push(v),
+            Some(_) => invalid_dims.push(label),
+            None => missing_dims.push(label),
+        }
+    }
+
+    if !invalid_dims.is_empty() {
+        blockers.push(format!(
+            "以下维度评分超出 1–5 分范围：{}",
+            invalid_dims.join("、")
+        ));
+    }
+    if !missing_dims.is_empty() {
+        blockers.push(format!(
+            "请完成全部 5 个维度人工评分（待补齐：{}）",
+            missing_dims.join("、")
+        ));
+    }
+
+    let (average_score, min_score) = if valid_scores.len() == 5 {
+        let sum: f64 = valid_scores.iter().sum();
+        let avg = ((sum / 5.0) * 100.0).round() / 100.0;
+        let min = valid_scores
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        if avg < 4.0 - 1e-6 {
+            blockers.push(format!("人工复核均分需 ≥ 4.0（当前 {avg:.2}）"));
+        }
+        if min < 3.0 - 1e-6 {
+            blockers.push(format!("任意维度评分需 ≥ 3（当前最低 {min:.1}）"));
+        }
+        (Some(avg), Some(min))
+    } else if !valid_scores.is_empty() {
+        let min = valid_scores
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        (None, Some(min))
+    } else {
+        (None, None)
+    };
+
+    let effective_sample_count = if sample_count > 0 {
+        sample_count
+    } else {
+        features
+            .get("styleDimensions")
+            .and_then(|d| d.get("sampleCount"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(source_videos_len as i64)
+    };
+    const MIN_SAMPLES: i64 = 3;
+    if effective_sample_count < MIN_SAMPLES {
+        blockers.push(format!(
+            "参考样本数量不足：至少需 {MIN_SAMPLES} 个样本（当前 {effective_sample_count} 个）"
+        ));
+    }
+
+    let mut sample_duration_warnings = Vec::new();
+    if let Some(videos) = features.get("videos").and_then(|v| v.as_array()) {
+        for (idx, v) in videos.iter().enumerate() {
+            if let Some(dur) = v.get("durationSec").and_then(|d| d.as_f64()) {
+                if dur.is_finite() && dur > 0.0 && (dur < 30.0 || dur > 90.0) {
+                    let msg = format!(
+                        "样本 #{} 时长 {:.1}s 不在建议范围 30–90s 内",
+                        idx + 1,
+                        dur
+                    );
+                    sample_duration_warnings.push(msg.clone());
+                    blockers.push(msg);
+                }
+            }
+        }
+    }
+
+    StylePublishEligibility {
+        can_publish: blockers.is_empty(),
+        average_score,
+        min_score,
+        completed_dimensions: valid_scores.len(),
+        sample_count: effective_sample_count,
+        min_samples_required: MIN_SAMPLES,
+        sample_duration_warnings,
+        blockers,
+    }
+}
+
+/// Persisted style training profile produced by sidecar `pipeline.style` (NEW-03 & docs/04).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StyleProfile {
     pub id: String,
     pub project_id: String,
     pub version: i64,
+    pub status: StyleProfileStatus,
     pub scores: serde_json::Value,
+    #[serde(default)]
+    pub manual_scores: StyleManualScores,
+    #[serde(default)]
+    pub reviewer: String,
+    #[serde(default)]
+    pub review_notes: String,
+    #[serde(default)]
+    pub reviewed_at: Option<String>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub sample_count: i64,
     pub features: serde_json::Value,
     pub confidence: f64,
     pub engine: String,
@@ -1212,6 +1557,7 @@ pub struct StyleProfile {
     pub fallback_codes: Vec<String>,
     #[serde(default)]
     pub source_videos: Vec<String>,
+    pub publish_eligibility: StylePublishEligibility,
     pub created_at: String,
 }
 
@@ -1314,6 +1660,8 @@ pub struct AppSettings {
     pub export_speed: f64,
     #[serde(default)]
     pub export_vertical: bool,
+    #[serde(default)]
+    pub export_burn_subtitles: bool,
     #[serde(default)]
     pub full_fidelity: bool,
     #[serde(default)]
@@ -1420,6 +1768,7 @@ impl Default for AppSettings {
             monthly_budget_limit: 50.0,
             export_speed: 1.0,
             export_vertical: false,
+            export_burn_subtitles: false,
             full_fidelity: false,
             bgm_path: None,
             bgm_volume: 0.15,

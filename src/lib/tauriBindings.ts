@@ -239,6 +239,74 @@ export interface BatchEpisodeCheck {
   blockCode: string | null
   blockReason: string | null
   estimatedCost: number
+  batchItemId?: string | null
+  currentStage?: BatchStage | string | null
+  batchStatus?: BatchItemStatus | string | null
+  approvalState?: string | null
+  cacheKey?: string | null
+  cacheHitAvailable?: boolean
+}
+
+export type BatchStage =
+  | 'analyze'
+  | 'awaiting-cut-approval'
+  | 'script'
+  | 'awaiting-script-approval'
+  | 'voice'
+  | 'subtitle'
+  | 'export'
+  | 'done'
+  | 'blocked'
+  | 'failed'
+
+export type BatchItemStatus =
+  | 'queued'
+  | 'running'
+  | 'awaiting_approval'
+  | 'paused'
+  | 'skipped'
+  | 'cancelled'
+  | 'blocked'
+  | 'failed'
+  | 'completed'
+
+export interface BatchItem {
+  id: string
+  batchId: string
+  projectId: string
+  categoryId: string
+  episodeId: string
+  episodeLabel: string
+  episodeTitle: string
+  materialId: string | null
+  currentStage: BatchStage
+  status: BatchItemStatus
+  lastTaskId: string | null
+  cacheKey: string | null
+  cacheHit: boolean
+  errorMessage: string | null
+  cutApprovedAt: string | null
+  scriptApprovedAt: string | null
+  requiresScriptApproval: boolean
+  estimatedCost: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface BatchSummary {
+  total: number
+  queued: number
+  running: number
+  awaitingCutApproval: number
+  awaitingScriptApproval: number
+  paused: number
+  skipped: number
+  cancelled: number
+  blocked: number
+  failed: number
+  completed: number
+  cacheHits: number
+  progressPct: number
 }
 
 export interface Material {
@@ -469,6 +537,7 @@ export interface RustAppSettings {
   monthlyBudgetLimit: number
   exportSpeed?: number
   exportVertical?: boolean
+  exportBurnSubtitles?: boolean
   fullFidelity?: boolean
   bgmPath?: string | null
   bgmVolume?: number
@@ -788,10 +857,32 @@ export interface YoutubeCandidate {
   height?: number | null
 }
 
+export type StyleProfileStatus = 'draft' | 'published' | 'archived'
+
+export interface StyleManualScores {
+  pacing?: number | null
+  narration?: number | null
+  subtitle?: number | null
+  cover?: number | null
+  editing?: number | null
+}
+
+export interface StylePublishEligibility {
+  canPublish: boolean
+  averageScore: number | null
+  minScore: number | null
+  completedDimensions: number
+  sampleCount: number
+  minSamplesRequired: number
+  sampleDurationWarnings: string[]
+  blockers: string[]
+}
+
 export interface StyleProfile {
   id: string
   projectId: string
   version: number
+  status?: StyleProfileStatus
   scores: {
     pacing?: number | null
     speechPacing?: number | null
@@ -799,6 +890,13 @@ export interface StyleProfile {
     audioStyle?: number | null
     [key: string]: number | null | undefined
   }
+  manualScores?: StyleManualScores
+  reviewer?: string
+  reviewNotes?: string
+  reviewedAt?: string | null
+  publishedAt?: string | null
+  sampleCount?: number
+  publishEligibility?: StylePublishEligibility
   features: {
     durationSec?: number
     cutCount?: number
@@ -1151,6 +1249,30 @@ export interface TauriCommands {
   delete_episode: { args: { episodeId: string }; result: void }
   preview_batch_queue: { args: { input: QueueEpisodesInput }; result: BatchEpisodeCheck[] }
   queue_episodes: { args: { input: QueueEpisodesInput }; result: TaskRecord[] }
+  list_batch_items: {
+    args: { projectId?: string; categoryId?: string; batchId?: string }
+    result: BatchItem[]
+  }
+  get_batch_summary: {
+    args: { projectId?: string; categoryId?: string; batchId?: string }
+    result: BatchSummary
+  }
+  approve_batch_cut_plan: {
+    args: { batchItemId?: string; episodeId?: string }
+    result: BatchItem
+  }
+  approve_batch_script: {
+    args: { batchItemId?: string; episodeId?: string }
+    result: BatchItem
+  }
+  continue_batch_episode: {
+    args: { batchItemId?: string; episodeId?: string }
+    result: BatchItem
+  }
+  pause_batch_item: { args: { batchItemId: string }; result: BatchItem }
+  cancel_batch_item: { args: { batchItemId: string }; result: BatchItem }
+  skip_batch_item: { args: { batchItemId: string }; result: BatchItem }
+  retry_batch_item: { args: { batchItemId: string }; result: BatchItem }
   list_materials: { args: { projectId?: string; status?: MaterialStatus }; result: Material[] }
   add_material_to_pool: { args: { input: AddMaterialInput }; result: Material }
   import_local_material: {
@@ -1193,6 +1315,18 @@ export interface TauriCommands {
   }
   list_style_profiles: { args: { projectId: string }; result: StyleProfile[] }
   get_latest_style_profile: { args: { projectId: string }; result: StyleProfile | null }
+  save_style_profile_scores: {
+    args: {
+      profileId: string
+      scores: StyleManualScores
+      reviewer?: string
+      notes?: string
+    }
+    result: StyleProfile
+  }
+  publish_style_profile: { args: { profileId: string }; result: StyleProfile }
+  archive_style_profile: { args: { profileId: string }; result: StyleProfile }
+  rollback_style_profile: { args: { profileId: string }; result: StyleProfile }
   list_workbench_segments: { args: { materialId: string }; result: WorkbenchSummary }
   ensure_segment_thumbnails: { args: { materialId: string }; result: WorkbenchSummary }
   get_media_peaks: {

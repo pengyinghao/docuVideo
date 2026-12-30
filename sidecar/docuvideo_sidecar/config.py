@@ -29,6 +29,8 @@ class Config:
     piper_bin: str = "piper"
     allowed_roots: str = ""
     task_scratch_retention_hours: float = 24.0
+    cache_max_mib: int = 256
+    cache_retention_days: float = 7.0
     ingest_max_bytes: int = 8 * 1024**3
     max_pending: int = 64
     max_completed: int = 200

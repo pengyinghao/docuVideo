@@ -263,6 +263,7 @@ export interface AppSettings {
   maxHeavyConcurrency?: number
   exportSpeed?: number
   exportVertical?: boolean
+  exportBurnSubtitles?: boolean
   fullFidelity?: boolean
   bgmPath?: string
   bgmVolume?: number

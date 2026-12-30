@@ -61,7 +61,11 @@ export function App() {
         activeCategory={store.activeCategory}
         onSelectCategory={store.selectCategory}
         activeEpisodeLabel={store.activeEpisode?.numberLabel}
-        selectedStyleVersion={store.selectedStyleProfile?.version}
+        selectedStyleVersion={
+          store.styleProfiles.find((p) => p.status === 'published')?.version ??
+          store.activeProject?.styleVersion ??
+          0
+        }
         taskCount={store.batchTasks.length}
         tasks={store.batchTasks}
         showCodexQuota={store.settings.showCodexQuota ?? true}
@@ -139,6 +143,18 @@ export function App() {
             category={store.activeCategory}
             categories={store.categories}
             episodes={store.categoryEpisodes}
+            batchItems={store.batchItems.filter(
+              (item) => !store.activeCategory || item.categoryId === store.activeCategory.id
+            )}
+            batchSummary={store.batchSummary}
+            onRefreshBatchItems={() => void store.refreshBatchItems()}
+            onApproveBatchCutPlan={store.approveBatchCutPlan}
+            onApproveBatchScript={store.approveBatchScript}
+            onPauseBatchItem={store.pauseBatchItem}
+            onContinueBatchItem={store.continueBatchEpisode}
+            onRetryBatchItem={store.retryBatchItem}
+            onSkipBatchItem={store.skipBatchItem}
+            onCancelBatchItem={store.cancelBatchItem}
             onCreateEpisode={store.createEpisode}
             onUpdateEpisode={store.updateEpisode}
             onDeleteEpisode={store.deleteEpisode}
@@ -191,11 +207,12 @@ export function App() {
             profile={store.selectedStyleProfile}
             styleProfiles={store.styleProfiles}
             onSelectProfile={store.setSelectedStyleProfile}
+            onSaveScores={store.saveStyleProfileScores}
+            onPublishProfile={store.publishStyleProfile}
+            onArchiveProfile={store.archiveStyleProfile}
+            onRollbackProfile={store.rollbackStyleProfile}
             onBackToTraining={() => store.setActivePage('style-training')}
             onApplyToProject={() => {
-              if (store.selectedStyleProfile) {
-                store.notify(`已将风格档案 v${store.selectedStyleProfile.version} 应用到项目`)
-              }
               store.setActivePage('categories')
             }}
           />
@@ -248,7 +265,8 @@ export function App() {
               store.activeMaterial!.filePath!.startsWith('/demo/')
             }
             styleVersion={
-              store.selectedStyleProfile?.version ?? store.activeProject?.styleVersion
+              store.styleProfiles.find((p) => p.status === 'published')?.version ??
+              store.activeProject?.styleVersion
             }
             defaultVoiceId={store.settings.defaultVoiceId}
             defaultVoiceSpeed={store.settings.voiceSpeed ? parseFloat(store.settings.voiceSpeed) || 1.0 : 1.0}
@@ -316,6 +334,7 @@ export function App() {
             exportResolution={store.settings.exportResolution}
             exportSpeed={store.settings.exportSpeed ?? 1.0}
             exportVertical={store.settings.exportVertical ?? false}
+            exportBurnSubtitles={store.settings.exportBurnSubtitles ?? false}
             fullFidelity={store.settings.fullFidelity ?? false}
             sourceDurationSec={store.activeMaterial?.durationSec || undefined}
             bgmPath={store.settings.bgmPath ?? ''}

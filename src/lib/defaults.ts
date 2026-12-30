@@ -27,6 +27,7 @@ export function createDefaultSettings(): AppSettings {
     ytConcurrency: '1 路（本地单槽约束）',
     ytManualFallback: true,
     exportResolution: '1920 × 1080（跟随源视频 16:9）',
+    exportBurnSubtitles: false,
     fullFidelity: false,
     exportLoudnessNorm: true,
     exportBgmDucking: true,

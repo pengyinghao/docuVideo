@@ -16,7 +16,8 @@ from ..model_worker import kokoro_worker, piper_worker
 from ..models import all_files, manifest, model_status, safe_path
 from ..lifecycle import staging_directory
 from ..runner import CommandFailed, ProcessRunner, check_cancel
-from .cache import ByteCache, file_revision, runtime_revision
+from .cache import DiskCache, file_revision, runtime_revision
+from .ingest import fingerprint
 from .providers import provider_error
 
 DEFAULT_VOICE = "voice-docu-male"
@@ -99,7 +100,7 @@ class PiperProvider:
     def __init__(self, config, media=None):
         self.config = config
         self.media = media
-        self.cache = ByteCache(16 * 1024 * 1024)
+        self.cache = DiskCache(config, "piper")
         self.model = Path(config.piper_model).expanduser().resolve() if config.piper_model else None
 
     def executable(self):
@@ -152,9 +153,11 @@ class PiperProvider:
         executable = Path(self.executable()).resolve()
         python = self.worker_python(executable)
         runtime = runtime_revision(python, "piper_tts") if python else None
-        revisions = tuple(file_revision(path) for path in (executable, *self.resources()))
-        key = (sha256(text.encode("utf-8")).digest(), params.get("speed", 1), params.get("pauseMs", 0),
-               revisions, runtime)
+        resources = self.resources()
+        revisions = tuple(file_revision(path) for path in (executable, *resources))
+        assets = tuple(fingerprint(path, cancel_event) for path in resources)
+        key = (voice_id, "wav", sha256(text.encode("utf-8")).hexdigest(),
+               params.get("speed", 1), params.get("pauseMs", 0), assets, revisions[0], runtime)
         # The caller controls the output basename, so reserve a dedicated workspace.
         with staging_directory(self.config.work_dir, output.parent) as directory:
             source, wave = Path(directory) / "text.txt", Path(directory) / "voice.wav"
@@ -187,7 +190,8 @@ class PiperProvider:
                     if exc.code == "PROCESS_TIMEOUT":
                         raise SidecarError("INFERENCE_UNAVAILABLE", "Piper synthesis timed out") from exc
                     raise
-                if wave.stat().st_size <= self.cache.max_bytes:
+                if (wave.stat().st_size <= self.cache.max_bytes
+                        and revisions == tuple(file_revision(path) for path in (executable, *resources))):
                     self.cache.put(key, wave.read_bytes(), cancel_event)
             render_voice(self.media, wave, output, params.get("pitch", 0), 22050, cancel_event)
 
@@ -196,7 +200,7 @@ class KokoroProvider:
     def __init__(self, config, media=None):
         self.config = config
         self.media = media
-        self.cache = ByteCache(16 * 1024 * 1024)
+        self.cache = DiskCache(config, "kokoro")
         self.model = kokoro_model()
         self.voices = {voice["id"]: voice for voice in self.model["voices"]} if self.model else {}
         self.python = config.asr_python or ("" if getattr(sys, "frozen", False) else sys.executable)
@@ -224,12 +228,16 @@ class KokoroProvider:
             "speed": params.get("speed", 1), "pauseMs": params.get("pauseMs"),
         }
         request_json = json.dumps(request_data, ensure_ascii=False)
-        revisions = tuple(file_revision(safe_path(self.config.models_dir, asset["path"]))
+        resources = tuple(safe_path(self.config.models_dir, asset["path"])
                           for asset in all_files(self.model) if not asset.get("outputs"))
+        revisions = tuple(file_revision(path) for path in resources)
+        assets = tuple(fingerprint(path, cancel_event) for path in resources)
         interpreter = shutil.which(self.python)
         require(interpreter, "Kokoro runtime unavailable", "MODEL_MISSING")
         runtime = runtime_revision(interpreter, "sherpa_onnx")
-        key = (sha256(request_json.encode("utf-8")).digest(), revisions, runtime)
+        persistent = os.environ.get("DOCUVIDEO_KOKORO_PERSISTENT", "1") != "0"
+        key = (voice_id, "wav", sha256(request_json.encode("utf-8")).hexdigest(),
+               assets, runtime, persistent)
         with staging_directory(self.config.work_dir, output.parent) as directory:
             request, wave = Path(directory) / "request.json", Path(directory) / "voice.wav"
             cached = self.cache.get(key)
@@ -239,7 +247,7 @@ class KokoroProvider:
                 command = [self.python, "-B", "-m", "docuvideo_sidecar.kokoro_worker", str(model_path)]
                 request.write_text(request_json, encoding="utf-8")
                 try:
-                    if os.environ.get("DOCUVIDEO_KOKORO_PERSISTENT", "1") != "0":
+                    if persistent:
                         kokoro_worker.request(
                             [*command, "--serve"], (revisions, runtime),
                             [str(request), str(wave)], timeout=90, cancel_event=cancel_event,
@@ -254,7 +262,8 @@ class KokoroProvider:
                     if exc.code == "PROCESS_TIMEOUT":
                         raise SidecarError("INFERENCE_UNAVAILABLE", "Kokoro synthesis timed out") from exc
                     raise
-                if wave.stat().st_size <= self.cache.max_bytes:
+                if (wave.stat().st_size <= self.cache.max_bytes
+                        and revisions == tuple(file_revision(path) for path in resources)):
                     self.cache.put(key, wave.read_bytes(), cancel_event)
             render_voice(self.media, wave, output, params.get("pitch", 0), 24000, cancel_event)
 

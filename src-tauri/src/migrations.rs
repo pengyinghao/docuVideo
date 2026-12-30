@@ -61,10 +61,20 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0010_segment_speed",
         sql: include_str!("migrations/0010_segment_speed.sql"),
     },
+    Migration {
+        version: 11,
+        name: "0011_batch_items",
+        sql: include_str!("migrations/0011_batch_items.sql"),
+    },
+    Migration {
+        version: 12,
+        name: "0012_style_profile_lifecycle",
+        sql: include_str!("migrations/0012_style_profile_lifecycle.sql"),
+    },
 ];
 
 /// Latest schema version defined by embedded migrations.
-pub const LATEST_SCHEMA_VERSION: i64 = 10;
+pub const LATEST_SCHEMA_VERSION: i64 = 12;
 
 /// Runs all unapplied migrations inside transactions and returns the latest schema version.
 pub fn run_migrations(conn: &mut Connection) -> AppResult<i64> {

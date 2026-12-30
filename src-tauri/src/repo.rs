@@ -6,12 +6,14 @@ use uuid::Uuid;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AddMaterialInput, AppSettings, BatchEpisodeCheck, BudgetState, Category, CreateCategoryInput, CreateEpisodeInput,
-    CreateProjectInput, CreateTaskInput, EditSummary, Episode, EpisodeStatus,
-    ExportPlaceholderResult, ExportRecord, ExportResultCallback, Material, MaterialResultCallback,
-    MaterialStatus, Project, PublishMetadataInput, PublishStatus, QueueEpisodesInput, QueueState,
-    ReasonType, RetryCrawlResult, RightsStatus, ScriptLine, SegmentStatus, SegmentSnapshotInput,
-    SplitSegmentResult, StartupRecoveryReport, StyleProfile, TaskBudgetState, TaskKind, TaskRecord,
+    evaluate_style_publish_eligibility, AddMaterialInput, AppSettings, BatchEpisodeCheck,
+    BatchItem, BatchItemStatus, BatchStage, BatchSummary, BudgetState, Category,
+    CreateCategoryInput, CreateEpisodeInput, CreateProjectInput, CreateTaskInput, EditSummary,
+    Episode, EpisodeStatus, ExportPlaceholderResult, ExportRecord, ExportResultCallback, Material,
+    MaterialResultCallback, MaterialStatus, Project, PublishMetadataInput, PublishStatus,
+    QueueEpisodesInput, QueueState, ReasonType, RetryCrawlResult, RightsStatus, ScriptLine,
+    SegmentStatus, SegmentSnapshotInput, SplitSegmentResult, StartupRecoveryReport,
+    StyleManualScores, StyleProfile, StyleProfileStatus, TaskBudgetState, TaskKind, TaskRecord,
     TaskStatus, UpdateCategoryInput, UpdateEpisodeInput, UpdateExportMetadataInput,
     UpdateMaterialMetadataInput, UpdateMaterialStatusInput, VoicePreset, WorkbenchSegment,
     WorkbenchSummary,
@@ -27,7 +29,8 @@ const APP_SETTINGS_KEY: &str = "app_settings";
 const TASK_SELECT_COLS: &str = "id, project_id, material_id, kind, status, stage, progress, model_used, error_code, error_message, attempt, idempotency_key, started_at, finished_at, payload_json, created_at, updated_at, priority, queue_seq, reserved_budget, actual_cost, budget_state, interrupted, checkpoint_json, sidecar_task_id, last_callback_seq, sidecar_cursor_seq";
 const MATERIAL_SELECT_COLS: &str = "id, project_id, category_id, episode_id, source_url, title, duration_sec, thumbnail, status, progress, error_message, rights_status, fingerprint, raw_fingerprint, published_fingerprint, file_path, metadata_json, created_at, updated_at";
 const EXPORT_SELECT_COLS: &str = "id, project_id, material_id, task_id, format, package_path, status, title, tags_json, cover_path, ai_disclosure, ai_disclosure_text, publish_status, speed, vertical, bgm_path, bgm_volume, bgm_fade_sec, bgm_approved, metadata_json, created_at";
-const STYLE_PROFILE_SELECT_COLS: &str = "id, project_id, version, scores_json, features_json, confidence, engine, notes_json, fallback_codes_json, source_videos_json, created_at";
+const STYLE_PROFILE_SELECT_COLS: &str = "id, project_id, version, scores_json, features_json, confidence, engine, notes_json, fallback_codes_json, source_videos_json, created_at, status, manual_scores_json, reviewer, review_notes, reviewed_at, published_at, sample_count";
+const BATCH_ITEM_SELECT_COLS: &str = "b.id, b.batch_id, b.project_id, b.category_id, b.episode_id, COALESCE(e.number_label, ''), COALESCE(e.title, ''), b.material_id, b.current_stage, b.status, b.last_task_id, b.cache_key, b.cache_hit, b.error_message, b.cut_approved_at, b.script_approved_at, b.requires_script_approval, b.estimated_cost, b.created_at, b.updated_at";
 
 /// Repository wrapping all SQLite CRUD operations and state-machine invariants.
 #[derive(Clone)]
@@ -617,6 +620,41 @@ impl Repository {
                 }
             }
 
+            let latest_batch = self.get_latest_batch_item_for_episode(&ep.id).ok().flatten();
+            let model_label = self
+                .resolve_model_label_for_kind(kind)
+                .map(|(n, _)| n)
+                .unwrap_or_default();
+            let cache_key = if kind == TaskKind::Analyze {
+                ep.material_id
+                    .as_deref()
+                    .and_then(|mid| self.get_material(mid).ok())
+                    .map(|mat| compute_material_cache_key(kind, &model_label, &mat, "interval=1.0"))
+            } else {
+                None
+            };
+            let cache_hit_available = cache_key
+                .as_deref()
+                .and_then(|ck| {
+                    self.find_reusable_analyzed_material(&ep.project_id, ck, ep.material_id.as_deref())
+                        .ok()
+                        .flatten()
+                })
+                .is_some();
+            let approval_state = latest_batch.as_ref().map(|item| {
+                if item.current_stage == BatchStage::AwaitingCutApproval {
+                    "awaiting_cut".to_string()
+                } else if item.current_stage == BatchStage::AwaitingScriptApproval {
+                    "awaiting_script".to_string()
+                } else if item.script_approved_at.is_some() {
+                    "script_approved".to_string()
+                } else if item.cut_approved_at.is_some() {
+                    "cut_approved".to_string()
+                } else {
+                    "none".to_string()
+                }
+            });
+
             checks.push(BatchEpisodeCheck {
                 episode_id: ep.id,
                 episode_label: ep.number_label,
@@ -627,6 +665,16 @@ impl Repository {
                 block_code,
                 block_reason,
                 estimated_cost: est_cost,
+                batch_item_id: latest_batch.as_ref().map(|b| b.id.clone()),
+                current_stage: latest_batch
+                    .as_ref()
+                    .map(|b| b.current_stage.as_str().to_string()),
+                batch_status: latest_batch
+                    .as_ref()
+                    .map(|b| b.status.as_str().to_string()),
+                approval_state,
+                cache_key,
+                cache_hit_available,
             });
         }
         Ok(checks)
@@ -767,14 +815,84 @@ impl Repository {
             .or_else(|| resolved_model.as_ref().map(|(name, _)| name.clone()));
         let memory_gb = resolved_model.and_then(|(_, mem)| mem);
 
+        let batch_id = format!("batch-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let mut created = Vec::with_capacity(eligible.len());
         for ep in eligible {
             let cat_name = self
                 .get_category(&ep.category_id)
                 .map(|c| c.name)
                 .unwrap_or_else(|_| ep.category_id.clone());
+            let batch_item_id = format!("bi-{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let model_key = model_used.as_deref().unwrap_or("");
+            let mat_opt = ep
+                .material_id
+                .as_deref()
+                .and_then(|mid| self.get_material(mid).ok());
+            let cache_key = if kind == TaskKind::Analyze {
+                mat_opt
+                    .as_ref()
+                    .map(|mat| compute_material_cache_key(kind, model_key, mat, "interval=1.0"))
+            } else {
+                mat_opt.as_ref().map(|mat| {
+                    compute_material_cache_key(
+                        kind,
+                        model_key,
+                        mat,
+                        &format!("ep={}", ep.id),
+                    )
+                })
+            };
+
+            // Conservative cross-episode cache reuse ONLY for Analyze (visual segments):
+            // Never skip human cut approval, and never auto-reuse whole scripts across episodes (docs/09).
+            let mut reused_analyze = false;
+            if kind == TaskKind::Analyze {
+                if let (Some(ck), Some(target_mat_id)) =
+                    (cache_key.as_deref(), ep.material_id.as_deref())
+                {
+                    if let Ok(Some(src_mat_id)) =
+                        self.find_reusable_analyzed_material(&ep.project_id, ck, Some(target_mat_id))
+                    {
+                        if src_mat_id == target_mat_id
+                            || self
+                                .clone_segments_for_cache_reuse(&src_mat_id, target_mat_id)
+                                .is_ok()
+                        {
+                            reused_analyze = true;
+                        }
+                    }
+                }
+            }
+
+            let now = now_iso8601();
+            if reused_analyze {
+                let conn = self.db.lock()?;
+                conn.execute(
+                    "INSERT INTO batch_items
+                     (id, batch_id, project_id, category_id, episode_id, material_id, current_stage, status,
+                      last_task_id, cache_key, cache_hit, error_message, cut_approved_at, script_approved_at,
+                      requires_script_approval, estimated_cost, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'awaiting-cut-approval', 'awaiting_approval',
+                             NULL, ?7, 1, NULL, NULL, NULL, 1, ?8, ?9, ?9)",
+                    params![
+                        batch_item_id,
+                        batch_id,
+                        ep.project_id,
+                        ep.category_id,
+                        ep.id,
+                        ep.material_id,
+                        cache_key,
+                        input.estimated_cost.unwrap_or(0.0).max(0.0),
+                        now,
+                    ],
+                )?;
+                continue;
+            }
+
             let mut payload = serde_json::json!({
                 "batch": true,
+                "batchId": batch_id,
+                "batchItemId": batch_item_id,
                 "episodeId": ep.id,
                 "materialId": ep.material_id,
                 "episodeLabel": ep.number_label,
@@ -785,6 +903,11 @@ impl Repository {
                 "requiresApproval": true,
                 "failedOnlyRetry": true,
             });
+            if let Some(ref ck) = cache_key {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("cacheKey".to_string(), serde_json::json!(ck));
+                }
+            }
             if let Some(mem) = memory_gb {
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("memoryGb".to_string(), serde_json::json!(mem));
@@ -806,10 +929,894 @@ impl Repository {
                 priority: Some(20),
                 estimated_cost: input.estimated_cost,
             })?;
+            if let Some(ref ck) = cache_key {
+                let _ = self.set_task_cache_key(&task.id, ck);
+            }
+            let init_stage = match kind {
+                TaskKind::Script => BatchStage::Script,
+                TaskKind::Voice => BatchStage::Voice,
+                TaskKind::Subtitle => BatchStage::Subtitle,
+                TaskKind::Render | TaskKind::Export => BatchStage::Export,
+                _ => BatchStage::Analyze,
+            };
+            {
+                let conn = self.db.lock()?;
+                conn.execute(
+                    "INSERT INTO batch_items
+                     (id, batch_id, project_id, category_id, episode_id, material_id, current_stage, status,
+                      last_task_id, cache_key, cache_hit, error_message, cut_approved_at, script_approved_at,
+                      requires_script_approval, estimated_cost, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued',
+                             ?8, ?9, 0, NULL, NULL, NULL, 1, ?10, ?11, ?11)",
+                    params![
+                        batch_item_id,
+                        batch_id,
+                        ep.project_id,
+                        ep.category_id,
+                        ep.id,
+                        ep.material_id,
+                        init_stage.as_str(),
+                        task.id,
+                        cache_key,
+                        input.estimated_cost.unwrap_or(0.0).max(0.0),
+                        now,
+                    ],
+                )?;
+            }
             created.push(task);
         }
 
         Ok(created)
+    }
+
+    // -----------------------------------------------------------------------
+    // Batch Item Orchestration & Cross-Episode Cache Helpers (docs/09)
+    // -----------------------------------------------------------------------
+
+    pub fn list_batch_items(
+        &self,
+        project_id: Option<&str>,
+        category_id: Option<&str>,
+        batch_id: Option<&str>,
+    ) -> AppResult<Vec<BatchItem>> {
+        let conn = self.db.lock()?;
+        let mut clauses = Vec::new();
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) {
+            clauses.push(format!("b.project_id = ?{}", values.len() + 1));
+            values.push(rusqlite::types::Value::Text(pid.to_string()));
+        }
+        if let Some(cid) = category_id.filter(|s| !s.trim().is_empty()) {
+            clauses.push(format!("b.category_id = ?{}", values.len() + 1));
+            values.push(rusqlite::types::Value::Text(cid.to_string()));
+        }
+        if let Some(bid) = batch_id.filter(|s| !s.trim().is_empty()) {
+            clauses.push(format!("b.batch_id = ?{}", values.len() + 1));
+            values.push(rusqlite::types::Value::Text(bid.to_string()));
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT {BATCH_ITEM_SELECT_COLS}
+             FROM batch_items b
+             LEFT JOIN episodes e ON e.id = b.episode_id
+             {where_sql}
+             ORDER BY b.updated_at DESC, b.created_at DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut items = Vec::new();
+        for row in stmt.query_map(rusqlite::params_from_iter(values), map_batch_item)? {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    pub fn get_batch_item(&self, batch_item_id: &str) -> AppResult<BatchItem> {
+        let conn = self.db.lock()?;
+        let sql = format!(
+            "SELECT {BATCH_ITEM_SELECT_COLS}
+             FROM batch_items b
+             LEFT JOIN episodes e ON e.id = b.episode_id
+             WHERE b.id = ?1"
+        );
+        conn.query_row(&sql, params![batch_item_id], map_batch_item)
+            .optional()?
+            .ok_or_else(|| AppError::not_found("batch_item", batch_item_id))
+    }
+
+    pub fn get_latest_batch_item_for_episode(&self, episode_id: &str) -> AppResult<Option<BatchItem>> {
+        let conn = self.db.lock()?;
+        let sql = format!(
+            "SELECT {BATCH_ITEM_SELECT_COLS}
+             FROM batch_items b
+             LEFT JOIN episodes e ON e.id = b.episode_id
+             WHERE b.episode_id = ?1
+             ORDER BY b.created_at DESC, b.updated_at DESC
+             LIMIT 1"
+        );
+        let row = conn
+            .query_row(&sql, params![episode_id], map_batch_item)
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn get_batch_item_by_task(&self, task_id: &str) -> AppResult<Option<BatchItem>> {
+        let conn = self.db.lock()?;
+        let sql = format!(
+            "SELECT {BATCH_ITEM_SELECT_COLS}
+             FROM batch_items b
+             LEFT JOIN episodes e ON e.id = b.episode_id
+             WHERE b.last_task_id = ?1
+             ORDER BY b.updated_at DESC
+             LIMIT 1"
+        );
+        let row = conn
+            .query_row(&sql, params![task_id], map_batch_item)
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn resolve_batch_item(
+        &self,
+        batch_item_id: Option<&str>,
+        episode_id: Option<&str>,
+    ) -> AppResult<BatchItem> {
+        if let Some(bid) = batch_item_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return self.get_batch_item(bid);
+        }
+        if let Some(eid) = episode_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return self
+                .get_latest_batch_item_for_episode(eid)?
+                .ok_or_else(|| AppError::not_found("batch_item_for_episode", eid));
+        }
+        Err(AppError::validation("请提供 batchItemId 或 episodeId"))
+    }
+
+    pub fn get_batch_summary(
+        &self,
+        project_id: Option<&str>,
+        category_id: Option<&str>,
+        batch_id: Option<&str>,
+    ) -> AppResult<BatchSummary> {
+        let items = self.list_batch_items(project_id, category_id, batch_id)?;
+        let total = items.len();
+        let mut summary = BatchSummary {
+            total,
+            queued: 0,
+            running: 0,
+            awaiting_cut_approval: 0,
+            awaiting_script_approval: 0,
+            paused: 0,
+            skipped: 0,
+            cancelled: 0,
+            blocked: 0,
+            failed: 0,
+            completed: 0,
+            cache_hits: 0,
+            progress_pct: 0,
+        };
+        let mut weighted_sum = 0.0_f64;
+        for item in &items {
+            if item.cache_hit {
+                summary.cache_hits += 1;
+            }
+            match item.status {
+                BatchItemStatus::Queued => summary.queued += 1,
+                BatchItemStatus::Running => summary.running += 1,
+                BatchItemStatus::AwaitingApproval => {
+                    if item.current_stage == BatchStage::AwaitingScriptApproval {
+                        summary.awaiting_script_approval += 1;
+                    } else {
+                        summary.awaiting_cut_approval += 1;
+                    }
+                }
+                BatchItemStatus::Paused => summary.paused += 1,
+                BatchItemStatus::Skipped => summary.skipped += 1,
+                BatchItemStatus::Cancelled => summary.cancelled += 1,
+                BatchItemStatus::Blocked => summary.blocked += 1,
+                BatchItemStatus::Failed => summary.failed += 1,
+                BatchItemStatus::Completed => summary.completed += 1,
+            }
+            let stage_weight = match item.current_stage {
+                BatchStage::Analyze => 0.1,
+                BatchStage::AwaitingCutApproval => 0.25,
+                BatchStage::Script => 0.4,
+                BatchStage::AwaitingScriptApproval => 0.55,
+                BatchStage::Voice => 0.7,
+                BatchStage::Subtitle => 0.85,
+                BatchStage::Export => 0.92,
+                BatchStage::Done => 1.0,
+                BatchStage::Blocked | BatchStage::Failed => 0.0,
+            };
+            if matches!(item.status, BatchItemStatus::Completed | BatchItemStatus::Skipped) {
+                weighted_sum += 1.0;
+            } else if !matches!(
+                item.status,
+                BatchItemStatus::Cancelled | BatchItemStatus::Failed | BatchItemStatus::Blocked
+            ) {
+                weighted_sum += stage_weight;
+            }
+        }
+        if total > 0 {
+            summary.progress_pct = ((weighted_sum / total as f64) * 100.0).round().clamp(0.0, 100.0) as i32;
+        }
+        Ok(summary)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_batch_item_state(
+        &self,
+        batch_item_id: &str,
+        current_stage: BatchStage,
+        status: BatchItemStatus,
+        last_task_id: Option<Option<&str>>,
+        error_message: Option<Option<&str>>,
+        cut_approved_at: Option<&str>,
+        script_approved_at: Option<&str>,
+    ) -> AppResult<BatchItem> {
+        let now = now_iso8601();
+        {
+            let conn = self.db.lock()?;
+            conn.execute(
+                "UPDATE batch_items
+                 SET current_stage = ?1,
+                     status = ?2,
+                     last_task_id = CASE WHEN ?3 THEN ?4 ELSE last_task_id END,
+                     error_message = CASE WHEN ?5 THEN ?6 ELSE error_message END,
+                     cut_approved_at = COALESCE(?7, cut_approved_at),
+                     script_approved_at = COALESCE(?8, script_approved_at),
+                     updated_at = ?9
+                 WHERE id = ?10",
+                params![
+                    current_stage.as_str(),
+                    status.as_str(),
+                    last_task_id.is_some(),
+                    last_task_id.flatten(),
+                    error_message.is_some(),
+                    error_message.flatten(),
+                    cut_approved_at,
+                    script_approved_at,
+                    now,
+                    batch_item_id,
+                ],
+            )?;
+        }
+        self.get_batch_item(batch_item_id)
+    }
+
+    pub fn set_batch_item_cache_hit(&self, batch_item_id: &str, cache_key: Option<&str>) -> AppResult<()> {
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE batch_items
+             SET cache_hit = 1,
+                 cache_key = COALESCE(?1, cache_key),
+                 updated_at = ?2
+             WHERE id = ?3",
+            params![cache_key, now_iso8601(), batch_item_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn sync_batch_item_running_for_task(&self, task_id: &str) -> AppResult<()> {
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE batch_items
+             SET status = 'running', updated_at = ?1
+             WHERE last_task_id = ?2 AND status = 'queued'",
+            params![now_iso8601(), task_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_batch_item_failed_for_task(
+        &self,
+        task_id: &str,
+        error_message: &str,
+        cancelled: bool,
+    ) -> AppResult<Option<BatchItem>> {
+        let Some(item) = self.get_batch_item_by_task(task_id)? else {
+            return Ok(None);
+        };
+        if matches!(
+            item.status,
+            BatchItemStatus::Skipped | BatchItemStatus::Cancelled | BatchItemStatus::Completed
+        ) {
+            return Ok(Some(item));
+        }
+        let next_status = if cancelled {
+            BatchItemStatus::Cancelled
+        } else {
+            BatchItemStatus::Failed
+        };
+        let updated = self.update_batch_item_state(
+            &item.id,
+            item.current_stage,
+            next_status,
+            None,
+            Some(Some(error_message)),
+            None,
+            None,
+        )?;
+        Ok(Some(updated))
+    }
+
+    pub fn find_reusable_analyzed_material(
+        &self,
+        project_id: &str,
+        cache_key: &str,
+        target_material_id: Option<&str>,
+    ) -> AppResult<Option<String>> {
+        let conn = self.db.lock()?;
+        // First check if target material itself already has segments from a completed analyze task with same cache key
+        if let Some(target_mid) = target_material_id {
+            let own_ok: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM tasks t
+                     JOIN workbench_segments s ON s.material_id = t.material_id
+                     WHERE t.project_id = ?1 AND t.kind = 'analyze' AND t.status = 'completed'
+                       AND t.cache_key = ?2 AND t.material_id = ?3
+                     LIMIT 1",
+                    params![project_id, cache_key, target_mid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if own_ok.is_some() {
+                return Ok(Some(target_mid.to_string()));
+            }
+        }
+        // Otherwise look for any completed analyze task in the same project with identical cache_key and non-empty segments
+        let other_mid: Option<String> = conn
+            .query_row(
+                "SELECT t.material_id FROM tasks t
+                 WHERE t.project_id = ?1 AND t.kind = 'analyze' AND t.status = 'completed'
+                   AND t.cache_key = ?2 AND t.material_id IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM workbench_segments s WHERE s.material_id = t.material_id)
+                 ORDER BY t.finished_at DESC, t.updated_at DESC
+                 LIMIT 1",
+                params![project_id, cache_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(other_mid)
+    }
+
+    pub fn clone_segments_for_cache_reuse(
+        &self,
+        src_material_id: &str,
+        dst_material_id: &str,
+    ) -> AppResult<usize> {
+        let dst_mat = self.get_material(dst_material_id)?;
+        let src_segs = self.list_workbench_segments(src_material_id)?;
+        if src_segs.is_empty() {
+            return Err(AppError::validation("源缓存素材没有可复用的分段"));
+        }
+        let now = now_iso8601();
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM workbench_segments WHERE material_id = ?1",
+            params![dst_material_id],
+        )?;
+        for seg in &src_segs {
+            let new_id = format!("seg-{}", &Uuid::new_v4().simple().to_string()[..8]);
+            // Always reset status to 'keep' so human approval gate is NEVER bypassed (docs/09)
+            tx.execute(
+                "INSERT INTO workbench_segments
+                 (id, project_id, material_id, idx, timeline_order, track, title,
+                  start_sec, end_sec, src_in_sec, src_out_sec, thumbnail, audio_src,
+                  scene_summary, reason_type, reason, confidence, estimated_saved_sec,
+                  ai_suggested_delete, status, speed, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                         ?8, ?9, ?10, ?11, ?12, '',
+                         ?13, ?14, ?15, ?16, ?17,
+                         ?18, 'keep', 1.0, ?19, ?19)",
+                params![
+                    new_id,
+                    dst_mat.project_id,
+                    dst_material_id,
+                    seg.idx,
+                    seg.timeline_order,
+                    seg.track,
+                    seg.title,
+                    seg.start_sec,
+                    seg.end_sec,
+                    seg.src_in_sec,
+                    seg.src_out_sec,
+                    seg.thumbnail,
+                    seg.scene_summary,
+                    seg.reason_type.as_str(),
+                    seg.reason,
+                    seg.confidence,
+                    seg.estimated_saved_sec,
+                    if seg.ai_suggested_delete { 1 } else { 0 },
+                    now,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(src_segs.len())
+    }
+
+    pub fn find_reusable_voice_audio(
+        &self,
+        project_id: &str,
+        cache_key: &str,
+    ) -> AppResult<Option<String>> {
+        let conn = self.db.lock()?;
+        let payload_str: Option<String> = conn
+            .query_row(
+                "SELECT checkpoint_json FROM tasks
+                 WHERE project_id = ?1 AND kind = 'voice' AND status = 'completed'
+                   AND cache_key = ?2
+                 ORDER BY finished_at DESC, updated_at DESC
+                 LIMIT 1",
+                params![project_id, cache_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(raw) = payload_str {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let res = val.get("result").unwrap_or(&val);
+                if let Some(path) = res.get("path").and_then(|v| v.as_str()) {
+                    if std::path::Path::new(path).is_file() {
+                        return Ok(Some(path.to_string()));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn enqueue_batch_script_stage(
+        &self,
+        item: &BatchItem,
+        remaining_segment_ids: Vec<String>,
+        current_segment_id: &str,
+    ) -> AppResult<TaskRecord> {
+        let seg = self.get_workbench_segment(current_segment_id)?;
+        let model_label = self.resolve_model_label_for_kind(TaskKind::Script).map(|(n, _)| n);
+        let style_ver = self
+            .get_latest_published_style_profile(&item.project_id)
+            .ok()
+            .flatten()
+            .map(|p| p.version)
+            .unwrap_or(0);
+        // Script cache key is scoped to episode + material + segment so whole scripts are NEVER reused across episodes
+        let ck = fnv1a_128_hex(&format!(
+            "script|{}|{}|{}|{}|style={}",
+            item.episode_id,
+            item.material_id.as_deref().unwrap_or(""),
+            seg.id,
+            model_label.as_deref().unwrap_or(""),
+            style_ver
+        ));
+        let existing_draft = self
+            .list_scripts(&seg.material_id)?
+            .into_iter()
+            .find(|s| s.segment_id == seg.id)
+            .map(|s| s.text)
+            .unwrap_or_default();
+        let available = (seg.src_out_sec - seg.src_in_sec).max(0.5);
+        let task = self.create_task(CreateTaskInput {
+            project_id: item.project_id.clone(),
+            material_id: item.material_id.clone(),
+            kind: TaskKind::Script,
+            stage: Some("批量文案".to_string()),
+            model_used: model_label,
+            idempotency_key: Some(format!("batch-script:{}:{}:{}", item.id, seg.id, Uuid::new_v4().simple())),
+            payload: Some(serde_json::json!({
+                "batch": true,
+                "batchId": item.batch_id,
+                "batchItemId": item.id,
+                "episodeId": item.episode_id,
+                "episodeLabel": item.episode_label,
+                "projectLabel": item.category_id,
+                "segmentId": seg.id,
+                "segment": {
+                    "id": seg.id,
+                    "title": seg.title,
+                    "status": seg.status.as_str(),
+                    "sceneSummary": seg.scene_summary,
+                    "srcIn": seg.src_in_sec,
+                    "srcOut": seg.src_out_sec,
+                    "availableSec": available,
+                },
+                "draft": existing_draft,
+                "remainingSegmentIds": remaining_segment_ids,
+                "requiresApproval": item.requires_script_approval,
+                "failedOnlyRetry": true,
+                "cacheKey": ck,
+            })),
+            priority: Some(25),
+            estimated_cost: None,
+        })?;
+        let _ = self.set_task_cache_key(&task.id, &ck);
+        self.update_batch_item_state(
+            &item.id,
+            BatchStage::Script,
+            BatchItemStatus::Queued,
+            Some(Some(&task.id)),
+            Some(None),
+            None,
+            None,
+        )?;
+        Ok(task)
+    }
+
+    pub fn enqueue_batch_voice_stage(
+        &self,
+        item: &BatchItem,
+        remaining_segment_ids: Vec<String>,
+        current_segment_id: &str,
+    ) -> AppResult<Option<TaskRecord>> {
+        let seg = self.get_workbench_segment(current_segment_id)?;
+        let settings = self.get_settings()?;
+        let text = self
+            .list_scripts(&seg.material_id)?
+            .into_iter()
+            .find(|s| s.segment_id == seg.id)
+            .map(|s| s.text)
+            .unwrap_or_default();
+        if text.trim().is_empty() {
+            return Err(AppError::validation(format!(
+                "分段「{}」暂无解说文案，无法进入配音阶段",
+                seg.title
+            )));
+        }
+        let voice_id = settings.default_voice_preset_id.clone();
+        let ck = fnv1a_128_hex(&format!(
+            "voice|{}|{}|{}|{}",
+            voice_id,
+            settings.default_voice_speed,
+            settings.default_pause_level,
+            text.trim()
+        ));
+        // Reuse existing voice audio file on disk if identical voice params + text already generated
+        if let Ok(Some(cached_audio)) = self.find_reusable_voice_audio(&item.project_id, &ck) {
+            self.update_segment_audio_src(&seg.id, &cached_audio)?;
+            let _ = self.set_batch_item_cache_hit(&item.id, Some(&ck));
+            if let Some((next_id, rest)) = remaining_segment_ids.split_first() {
+                return self.enqueue_batch_voice_stage(item, rest.to_vec(), next_id);
+            }
+            return Ok(None);
+        }
+        let task = self.create_task(CreateTaskInput {
+            project_id: item.project_id.clone(),
+            material_id: item.material_id.clone(),
+            kind: TaskKind::Voice,
+            stage: Some("批量配音".to_string()),
+            model_used: Some(voice_id.clone()),
+            idempotency_key: Some(format!("batch-voice:{}:{}:{}", item.id, seg.id, Uuid::new_v4().simple())),
+            payload: Some(serde_json::json!({
+                "batch": true,
+                "batchId": item.batch_id,
+                "batchItemId": item.id,
+                "episodeId": item.episode_id,
+                "episodeLabel": item.episode_label,
+                "projectLabel": item.category_id,
+                "segmentId": seg.id,
+                "text": text,
+                "voiceId": voice_id,
+                "remainingSegmentIds": remaining_segment_ids,
+                "failedOnlyRetry": true,
+                "cacheKey": ck,
+            })),
+            priority: Some(25),
+            estimated_cost: None,
+        })?;
+        let _ = self.set_task_cache_key(&task.id, &ck);
+        self.update_batch_item_state(
+            &item.id,
+            BatchStage::Voice,
+            BatchItemStatus::Queued,
+            Some(Some(&task.id)),
+            Some(None),
+            None,
+            None,
+        )?;
+        Ok(Some(task))
+    }
+
+    pub fn enqueue_batch_subtitle_stage(&self, item: &BatchItem) -> AppResult<TaskRecord> {
+        let mat_id = item
+            .material_id
+            .as_deref()
+            .ok_or_else(|| AppError::validation("批量项缺少 materialId，无法生成字幕"))?;
+        let segs = self.list_workbench_segments(mat_id)?;
+        let scripts = self.list_scripts(mat_id)?;
+        let mut script_by_seg = std::collections::HashMap::new();
+        for s in scripts {
+            script_by_seg.entry(s.segment_id).or_insert(s.text);
+        }
+        let mut sub_segments = Vec::new();
+        for seg in segs.iter().filter(|s| s.is_kept && s.status == SegmentStatus::Keep) {
+            let text = script_by_seg.get(&seg.id).cloned().unwrap_or_default();
+            if text.trim().is_empty() {
+                continue;
+            }
+            sub_segments.push(serde_json::json!({
+                "id": seg.id,
+                "text": text,
+                "srcIn": seg.src_in_sec,
+                "srcOut": seg.src_out_sec,
+                "audioPath": seg.audio_src,
+            }));
+        }
+        let ck = fnv1a_128_hex(&format!(
+            "subtitle|{}|{}",
+            mat_id,
+            serde_json::to_string(&sub_segments).unwrap_or_default()
+        ));
+        let task = self.create_task(CreateTaskInput {
+            project_id: item.project_id.clone(),
+            material_id: Some(mat_id.to_string()),
+            kind: TaskKind::Subtitle,
+            stage: Some("批量字幕对齐".to_string()),
+            model_used: Some("ASR 强制对齐".to_string()),
+            idempotency_key: Some(format!("batch-subtitle:{}:{}", item.id, Uuid::new_v4().simple())),
+            payload: Some(serde_json::json!({
+                "batch": true,
+                "batchId": item.batch_id,
+                "batchItemId": item.id,
+                "episodeId": item.episode_id,
+                "episodeLabel": item.episode_label,
+                "projectLabel": item.category_id,
+                "segments": sub_segments,
+                "failedOnlyRetry": true,
+                "cacheKey": ck,
+            })),
+            priority: Some(25),
+            estimated_cost: None,
+        })?;
+        let _ = self.set_task_cache_key(&task.id, &ck);
+        self.update_batch_item_state(
+            &item.id,
+            BatchStage::Subtitle,
+            BatchItemStatus::Queued,
+            Some(Some(&task.id)),
+            Some(None),
+            None,
+            None,
+        )?;
+        Ok(task)
+    }
+
+    pub fn approve_batch_cut_plan(
+        &self,
+        batch_item_id: Option<&str>,
+        episode_id: Option<&str>,
+    ) -> AppResult<BatchItem> {
+        let item = self.resolve_batch_item(batch_item_id, episode_id)?;
+        if item.current_stage != BatchStage::AwaitingCutApproval
+            || item.status != BatchItemStatus::AwaitingApproval
+        {
+            return Err(AppError::invalid_transition(
+                "batch_item_cut_approval",
+                item.current_stage.as_str(),
+                BatchStage::Script.as_str(),
+            ));
+        }
+        let mat_id = item
+            .material_id
+            .as_deref()
+            .ok_or_else(|| AppError::validation("批量项缺少关联素材"))?;
+        let kept_ids: Vec<String> = self
+            .list_workbench_segments(mat_id)?
+            .into_iter()
+            .filter(|s| s.is_kept && s.status == SegmentStatus::Keep)
+            .map(|s| s.id)
+            .collect();
+        let Some((first_seg_id, rest)) = kept_ids.split_first() else {
+            return Err(AppError::validation("当前没有保留的片段，请至少保留 1 个片段后再审批删减方案"));
+        };
+        let now = now_iso8601();
+        self.update_batch_item_state(
+            &item.id,
+            BatchStage::Script,
+            BatchItemStatus::Queued,
+            None,
+            Some(None),
+            Some(&now),
+            None,
+        )?;
+        self.enqueue_batch_script_stage(&item, rest.to_vec(), first_seg_id)?;
+        self.get_batch_item(&item.id)
+    }
+
+    pub fn approve_batch_script(
+        &self,
+        batch_item_id: Option<&str>,
+        episode_id: Option<&str>,
+    ) -> AppResult<BatchItem> {
+        let item = self.resolve_batch_item(batch_item_id, episode_id)?;
+        if item.current_stage != BatchStage::AwaitingScriptApproval
+            || item.status != BatchItemStatus::AwaitingApproval
+        {
+            return Err(AppError::invalid_transition(
+                "batch_item_script_approval",
+                item.current_stage.as_str(),
+                BatchStage::Voice.as_str(),
+            ));
+        }
+        let mat_id = item
+            .material_id
+            .as_deref()
+            .ok_or_else(|| AppError::validation("批量项缺少关联素材"))?;
+        let kept_ids: Vec<String> = self
+            .list_workbench_segments(mat_id)?
+            .into_iter()
+            .filter(|s| s.is_kept && s.status == SegmentStatus::Keep)
+            .map(|s| s.id)
+            .collect();
+        let Some((first_seg_id, rest)) = kept_ids.split_first() else {
+            return Err(AppError::validation("当前没有保留的片段，无法进入配音阶段"));
+        };
+        let now = now_iso8601();
+        self.update_batch_item_state(
+            &item.id,
+            BatchStage::Voice,
+            BatchItemStatus::Queued,
+            None,
+            Some(None),
+            None,
+            Some(&now),
+        )?;
+        if self
+            .enqueue_batch_voice_stage(&item, rest.to_vec(), first_seg_id)?
+            .is_none()
+        {
+            // All voice segments hit cache — advance straight to subtitle stage.
+            self.enqueue_batch_subtitle_stage(&item)?;
+        }
+        self.get_batch_item(&item.id)
+    }
+
+    pub fn continue_batch_episode(
+        &self,
+        batch_item_id: Option<&str>,
+        episode_id: Option<&str>,
+    ) -> AppResult<BatchItem> {
+        let item = self.resolve_batch_item(batch_item_id, episode_id)?;
+        match (item.current_stage, item.status) {
+            (BatchStage::AwaitingCutApproval, BatchItemStatus::AwaitingApproval) => {
+                Err(AppError::validation("请先通过「确认删减方案」显式审批当前删减计划"))
+            }
+            (BatchStage::AwaitingScriptApproval, BatchItemStatus::AwaitingApproval) => {
+                Err(AppError::validation("请先通过「确认文案」显式审批当前解说稿"))
+            }
+            (_, BatchItemStatus::Paused) => {
+                if let Some(ref tid) = item.last_task_id {
+                    let _ = self.resume_task(tid)?;
+                }
+                self.update_batch_item_state(
+                    &item.id,
+                    item.current_stage,
+                    BatchItemStatus::Queued,
+                    None,
+                    Some(None),
+                    None,
+                    None,
+                )
+            }
+            _ => Ok(item),
+        }
+    }
+
+    pub fn pause_batch_item(&self, batch_item_id: &str) -> AppResult<BatchItem> {
+        let item = self.get_batch_item(batch_item_id)?;
+        if let Some(ref tid) = item.last_task_id {
+            let task = self.get_task(tid)?;
+            if task.status == TaskStatus::Queued {
+                let _ = self.pause_task(tid)?;
+                return self.update_batch_item_state(
+                    &item.id,
+                    item.current_stage,
+                    BatchItemStatus::Paused,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            } else if task.status == TaskStatus::Running {
+                return Err(AppError::new(
+                    crate::error::ErrorCode::InvalidTransition,
+                    "运行中步骤暂不支持原地暂停，请先取消后重试",
+                ));
+            }
+        }
+        Err(AppError::invalid_transition(
+            "batch_item",
+            item.status.as_str(),
+            "paused",
+        ))
+    }
+
+    pub fn cancel_batch_item(&self, batch_item_id: &str) -> AppResult<BatchItem> {
+        let item = self.get_batch_item(batch_item_id)?;
+        if let Some(ref tid) = item.last_task_id {
+            if let Ok(task) = self.get_task(tid) {
+                if matches!(task.status, TaskStatus::Queued | TaskStatus::Paused | TaskStatus::Running) {
+                    let _ = self.cancel_task(tid)?;
+                }
+            }
+        }
+        self.update_batch_item_state(
+            &item.id,
+            item.current_stage,
+            BatchItemStatus::Cancelled,
+            None,
+            Some(Some("用户已取消该集批量任务")),
+            None,
+            None,
+        )
+    }
+
+    pub fn skip_batch_item(&self, batch_item_id: &str) -> AppResult<BatchItem> {
+        let item = self.get_batch_item(batch_item_id)?;
+        if let Some(ref tid) = item.last_task_id {
+            if let Ok(task) = self.get_task(tid) {
+                if matches!(task.status, TaskStatus::Queued | TaskStatus::Paused | TaskStatus::Running) {
+                    let _ = self.cancel_task(tid)?;
+                }
+            }
+        }
+        self.update_batch_item_state(
+            &item.id,
+            item.current_stage,
+            BatchItemStatus::Skipped,
+            None,
+            Some(Some("用户已跳过该集")),
+            None,
+            None,
+        )
+    }
+
+    pub fn retry_batch_item(&self, batch_item_id: &str) -> AppResult<BatchItem> {
+        let item = self.get_batch_item(batch_item_id)?;
+        if !matches!(
+            item.status,
+            BatchItemStatus::Failed | BatchItemStatus::Cancelled | BatchItemStatus::Blocked
+        ) {
+            return Err(AppError::invalid_transition(
+                "batch_item_retry",
+                item.status.as_str(),
+                "queued",
+            ));
+        }
+        if let Some(ref tid) = item.last_task_id {
+            let task = self.get_task(tid)?;
+            if matches!(task.status, TaskStatus::Failed | TaskStatus::Cancelled) {
+                let new_task = self.retry_task(tid)?;
+                return self.update_batch_item_state(
+                    &item.id,
+                    item.current_stage,
+                    BatchItemStatus::Queued,
+                    Some(Some(&new_task.id)),
+                    Some(None),
+                    None,
+                    None,
+                );
+            }
+        }
+        // Fallback: if blocked before export task existed, let caller re-try subtitle->export
+        if (item.current_stage == BatchStage::Subtitle || item.current_stage == BatchStage::Blocked)
+            && item.script_approved_at.is_some()
+        {
+            let task = self.enqueue_batch_subtitle_stage(&item)?;
+            return self.update_batch_item_state(
+                &item.id,
+                BatchStage::Subtitle,
+                BatchItemStatus::Queued,
+                Some(Some(&task.id)),
+                Some(None),
+                None,
+                None,
+            );
+        }
+        Err(AppError::validation("没有可重试的失败步骤"))
     }
 
     // -----------------------------------------------------------------------
@@ -3169,6 +4176,15 @@ impl Repository {
         Ok(())
     }
 
+    pub fn set_task_cache_key(&self, task_id: &str, cache_key: &str) -> AppResult<()> {
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE tasks SET cache_key = ?1, updated_at = ?2 WHERE id = ?3",
+            params![cache_key, now_iso8601(), task_id],
+        )?;
+        Ok(())
+    }
+
     pub fn update_task_sidecar_cursor(&self, task_id: &str, cursor_seq: u64) -> AppResult<()> {
         let conn = self.db.lock()?;
         conn.execute(
@@ -4104,7 +5120,7 @@ impl Repository {
     }
 
     // -----------------------------------------------------------------------
-    // Style Profiles (NEW-03)
+    // Style Profiles (NEW-03 & docs/04 draft -> manual review -> publish)
     // -----------------------------------------------------------------------
 
     #[allow(clippy::too_many_arguments)]
@@ -4127,6 +5143,14 @@ impl Repository {
         let notes_json = serde_json::to_string(&notes)?;
         let fallback_json = serde_json::to_string(&fallback_codes)?;
         let source_json = serde_json::to_string(&source_videos)?;
+        let sample_count = features
+            .get("styleDimensions")
+            .and_then(|d| d.get("sampleCount"))
+            .and_then(|v| v.as_i64())
+            .filter(|c| *c > 0)
+            .unwrap_or(source_videos.len() as i64);
+        let manual_scores = StyleManualScores::default();
+        let manual_scores_json = serde_json::to_string(&manual_scores)?;
 
         let mut conn = self.db.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -4137,10 +5161,14 @@ impl Repository {
         )?;
         let next_ver = max_ver + 1;
 
+        // New training outputs are ALWAYS saved as `draft` and do NOT update `projects.style_version`
+        // until human review passes and `publish_style_profile` is explicitly invoked (docs/04).
         tx.execute(
             "INSERT INTO style_profiles
-             (id, project_id, version, scores_json, features_json, confidence, engine, notes_json, fallback_codes_json, source_videos_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             (id, project_id, version, scores_json, features_json, confidence, engine, notes_json, fallback_codes_json, source_videos_json, created_at,
+              status, manual_scores_json, reviewer, review_notes, reviewed_at, published_at, sample_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+                     'draft', ?12, '', '', NULL, NULL, ?13)",
             params![
                 id,
                 project_id,
@@ -4152,29 +5180,198 @@ impl Repository {
                 notes_json,
                 fallback_json,
                 source_json,
-                now
+                now,
+                manual_scores_json,
+                sample_count,
             ],
-        )?;
-        tx.execute(
-            "UPDATE projects SET style_version = ?1, updated_at = ?2 WHERE id = ?3",
-            params![next_ver, now, project_id],
         )?;
         tx.commit()?;
         drop(conn);
+
+        let publish_eligibility = evaluate_style_publish_eligibility(
+            &manual_scores,
+            &features,
+            sample_count,
+            source_videos.len(),
+        );
 
         Ok(StyleProfile {
             id,
             project_id: project_id.to_string(),
             version: next_ver,
+            status: StyleProfileStatus::Draft,
             scores,
+            manual_scores,
+            reviewer: String::new(),
+            review_notes: String::new(),
+            reviewed_at: None,
+            published_at: None,
+            sample_count,
             features,
             confidence,
             engine: engine.to_string(),
             notes,
             fallback_codes,
             source_videos,
+            publish_eligibility,
             created_at: now,
         })
+    }
+
+    pub fn get_style_profile(&self, profile_id: &str) -> AppResult<StyleProfile> {
+        let conn = self.db.lock()?;
+        let sql = format!("SELECT {STYLE_PROFILE_SELECT_COLS} FROM style_profiles WHERE id = ?1");
+        conn.query_row(&sql, params![profile_id], map_style_profile)
+            .optional()?
+            .ok_or_else(|| AppError::not_found("style_profile", profile_id))
+    }
+
+    pub fn save_style_profile_scores(
+        &self,
+        profile_id: &str,
+        scores: StyleManualScores,
+        reviewer: Option<&str>,
+        notes: Option<&str>,
+    ) -> AppResult<StyleProfile> {
+        let existing = self.get_style_profile(profile_id)?;
+        for (label, val) in [
+            ("节奏", scores.pacing),
+            ("口播", scores.narration),
+            ("字幕", scores.subtitle),
+            ("封面", scores.cover),
+            ("剪辑习惯", scores.editing),
+        ] {
+            if let Some(v) = val {
+                if !v.is_finite() || !(1.0..=5.0).contains(&v) {
+                    return Err(AppError::validation(format!(
+                        "维度「{label}」评分必须为 1–5 之间的数值（当前 {v}）"
+                    )));
+                }
+            }
+        }
+        let manual_scores_json = serde_json::to_string(&scores)?;
+        let reviewer_val = reviewer
+            .map(str::trim)
+            .unwrap_or(&existing.reviewer)
+            .to_string();
+        let notes_val = notes
+            .map(str::trim)
+            .unwrap_or(&existing.review_notes)
+            .to_string();
+        let now = now_iso8601();
+        {
+            let conn = self.db.lock()?;
+            conn.execute(
+                "UPDATE style_profiles
+                 SET manual_scores_json = ?1,
+                     reviewer = ?2,
+                     review_notes = ?3,
+                     reviewed_at = ?4
+                 WHERE id = ?5",
+                params![manual_scores_json, reviewer_val, notes_val, now, profile_id],
+            )?;
+        }
+        self.get_style_profile(profile_id)
+    }
+
+    pub fn publish_style_profile(&self, profile_id: &str) -> AppResult<StyleProfile> {
+        let profile = self.get_style_profile(profile_id)?;
+        let elig = &profile.publish_eligibility;
+        if !elig.can_publish {
+            return Err(AppError::validation(format!(
+                "风格档案 v{} 未满足发布条件：{}",
+                profile.version,
+                elig.blockers.join("；")
+            ))
+            .with_details(serde_json::json!({
+                "eligibility": elig,
+                "blockers": elig.blockers,
+            })));
+        }
+        let now = now_iso8601();
+        {
+            let mut conn = self.db.lock()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE style_profiles SET status = 'archived'
+                 WHERE project_id = ?1 AND status = 'published' AND id != ?2",
+                params![profile.project_id, profile.id],
+            )?;
+            tx.execute(
+                "UPDATE style_profiles SET status = 'published', published_at = ?1 WHERE id = ?2",
+                params![now, profile.id],
+            )?;
+            tx.execute(
+                "UPDATE projects SET style_version = ?1, updated_at = ?2 WHERE id = ?3",
+                params![profile.version, now, profile.project_id],
+            )?;
+            tx.commit()?;
+        }
+        self.get_style_profile(profile_id)
+    }
+
+    pub fn archive_style_profile(&self, profile_id: &str) -> AppResult<StyleProfile> {
+        let profile = self.get_style_profile(profile_id)?;
+        let now = now_iso8601();
+        {
+            let mut conn = self.db.lock()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE style_profiles SET status = 'archived' WHERE id = ?1",
+                params![profile.id],
+            )?;
+            if profile.status == StyleProfileStatus::Published {
+                let fallback_ver: i64 = tx
+                    .query_row(
+                        "SELECT COALESCE(MAX(version), 0) FROM style_profiles
+                         WHERE project_id = ?1 AND status = 'published'",
+                        params![profile.project_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(0);
+                tx.execute(
+                    "UPDATE projects SET style_version = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![fallback_ver, now, profile.project_id],
+                )?;
+            }
+            tx.commit()?;
+        }
+        self.get_style_profile(profile_id)
+    }
+
+    pub fn rollback_style_profile(&self, profile_id: &str) -> AppResult<StyleProfile> {
+        let profile = self.get_style_profile(profile_id)?;
+        if profile.published_at.is_none() && !profile.publish_eligibility.can_publish {
+            return Err(AppError::validation(format!(
+                "无法回滚到未曾发布且未通过人工评分门禁的草稿 v{}",
+                profile.version
+            ))
+            .with_details(serde_json::json!({
+                "eligibility": profile.publish_eligibility,
+                "blockers": profile.publish_eligibility.blockers,
+            })));
+        }
+        let now = now_iso8601();
+        {
+            let mut conn = self.db.lock()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE style_profiles SET status = 'archived'
+                 WHERE project_id = ?1 AND status = 'published' AND id != ?2",
+                params![profile.project_id, profile.id],
+            )?;
+            tx.execute(
+                "UPDATE style_profiles SET status = 'published', published_at = COALESCE(published_at, ?1)
+                 WHERE id = ?2",
+                params![now, profile.id],
+            )?;
+            tx.execute(
+                "UPDATE projects SET style_version = ?1, updated_at = ?2 WHERE id = ?3",
+                params![profile.version, now, profile.project_id],
+            )?;
+            tx.commit()?;
+        }
+        self.get_style_profile(profile_id)
     }
 
     pub fn list_style_profiles(&self, project_id: &str) -> AppResult<Vec<StyleProfile>> {
@@ -4194,6 +5391,24 @@ impl Repository {
         let conn = self.db.lock()?;
         let sql = format!(
             "SELECT {STYLE_PROFILE_SELECT_COLS} FROM style_profiles WHERE project_id = ?1 ORDER BY version DESC LIMIT 1"
+        );
+        let row = conn
+            .query_row(&sql, params![project_id], map_style_profile)
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Returns the active (latest `published`) style profile for a project.
+    /// Drafts and archived versions are strictly excluded from generation injection (docs/04).
+    pub fn get_latest_published_style_profile(
+        &self,
+        project_id: &str,
+    ) -> AppResult<Option<StyleProfile>> {
+        let conn = self.db.lock()?;
+        let sql = format!(
+            "SELECT {STYLE_PROFILE_SELECT_COLS} FROM style_profiles
+             WHERE project_id = ?1 AND status = 'published'
+             ORDER BY version DESC LIMIT 1"
         );
         let row = conn
             .query_row(&sql, params![project_id], map_style_profile)
@@ -4298,19 +5513,111 @@ fn map_style_profile(row: &Row<'_>) -> rusqlite::Result<StyleProfile> {
     let notes_str: String = row.get(7)?;
     let fallback_str: String = row.get(8)?;
     let source_str: String = row.get(9)?;
+    let status_str: String = row.get(11)?;
+    let manual_scores_str: String = row.get(12)?;
+    let reviewer: String = row.get(13)?;
+    let review_notes: String = row.get(14)?;
+    let reviewed_at: Option<String> = row.get(15)?;
+    let published_at: Option<String> = row.get(16)?;
+    let sample_count: i64 = row.get(17)?;
+    let features: serde_json::Value =
+        serde_json::from_str(&features_str).unwrap_or_else(|_| serde_json::json!({}));
+    let manual_scores: StyleManualScores =
+        serde_json::from_str(&manual_scores_str).unwrap_or_default();
+    let source_videos: Vec<String> = serde_json::from_str(&source_str).unwrap_or_default();
+    let publish_eligibility = evaluate_style_publish_eligibility(
+        &manual_scores,
+        &features,
+        sample_count,
+        source_videos.len(),
+    );
     Ok(StyleProfile {
         id: row.get(0)?,
         project_id: row.get(1)?,
         version: row.get(2)?,
+        status: StyleProfileStatus::from_str_lossy(&status_str),
         scores: serde_json::from_str(&scores_str).unwrap_or_else(|_| serde_json::json!({})),
-        features: serde_json::from_str(&features_str).unwrap_or_else(|_| serde_json::json!({})),
+        manual_scores,
+        reviewer,
+        review_notes,
+        reviewed_at,
+        published_at,
+        sample_count,
+        features,
         confidence: row.get(5)?,
         engine: row.get(6)?,
         notes: serde_json::from_str(&notes_str).unwrap_or_default(),
         fallback_codes: serde_json::from_str(&fallback_str).unwrap_or_default(),
-        source_videos: serde_json::from_str(&source_str).unwrap_or_default(),
+        source_videos,
+        publish_eligibility,
         created_at: row.get(10)?,
     })
+}
+
+fn map_batch_item(row: &Row<'_>) -> rusqlite::Result<BatchItem> {
+    let stage_str: String = row.get(8)?;
+    let status_str: String = row.get(9)?;
+    let cache_hit_int: i32 = row.get(12)?;
+    let req_script_int: i32 = row.get(16)?;
+    Ok(BatchItem {
+        id: row.get(0)?,
+        batch_id: row.get(1)?,
+        project_id: row.get(2)?,
+        category_id: row.get(3)?,
+        episode_id: row.get(4)?,
+        episode_label: row.get(5)?,
+        episode_title: row.get(6)?,
+        material_id: row.get(7)?,
+        current_stage: BatchStage::from_str_lossy(&stage_str),
+        status: BatchItemStatus::from_str_lossy(&status_str),
+        last_task_id: row.get(10)?,
+        cache_key: row.get(11)?,
+        cache_hit: cache_hit_int != 0,
+        error_message: row.get(13)?,
+        cut_approved_at: row.get(14)?,
+        script_approved_at: row.get(15)?,
+        requires_script_approval: req_script_int != 0,
+        estimated_cost: row.get(17)?,
+        created_at: row.get(18)?,
+        updated_at: row.get(19)?,
+    })
+}
+
+/// Deterministic 128-bit FNV-1a hex digest for cross-episode task cache keys (zero extra deps).
+pub fn fnv1a_128_hex(input: &str) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0xaf63dc4c8601ec8c;
+    for b in input.as_bytes() {
+        h1 ^= *b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= (*b as u64).wrapping_add(0x9e3779b9);
+        h2 = h2.wrapping_mul(0x100000001b3);
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+/// Computes a deterministic cache key for a material-level task matching model, params, and fingerprint/path.
+pub fn compute_material_cache_key(
+    kind: TaskKind,
+    model: &str,
+    mat: &Material,
+    params_sig: &str,
+) -> String {
+    let identity = mat
+        .raw_fingerprint
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| mat.published_fingerprint.as_deref().filter(|s| !s.trim().is_empty()))
+        .or_else(|| mat.fingerprint.as_deref().filter(|s| !s.trim().is_empty()))
+        .or_else(|| mat.file_path.as_deref().filter(|s| !s.trim().is_empty()))
+        .unwrap_or(&mat.id);
+    fnv1a_128_hex(&format!(
+        "v1|{}|{}|{}|{}",
+        kind.as_str(),
+        model.trim().to_ascii_lowercase(),
+        identity.trim(),
+        params_sig.trim()
+    ))
 }
 
 // ---------------------------------------------------------------------------

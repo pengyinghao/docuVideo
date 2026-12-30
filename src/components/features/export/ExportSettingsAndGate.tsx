@@ -61,6 +61,7 @@ interface ExportSettingsCardProps {
   publishStatus: PublishStatus
   exportSpeed: number
   exportVertical: boolean
+  exportBurnSubtitles: boolean
   fullFidelity: boolean
   bgmPath: string
   bgmVolume: number
@@ -81,6 +82,7 @@ interface ExportSettingsCardProps {
   onChangePublishStatus: (val: PublishStatus) => void
   onChangeExportSpeed: (val: number) => void
   onChangeExportVertical: (val: boolean) => void
+  onChangeExportBurnSubtitles: (val: boolean) => void
   onChangeFullFidelity: (val: boolean) => void
   onChangeBgmPath: (val: string) => void
   onChangeBgmVolume: (val: number) => void
@@ -106,6 +108,7 @@ export function ExportSettingsCard({
   publishStatus,
   exportSpeed,
   exportVertical,
+  exportBurnSubtitles,
   fullFidelity,
   bgmPath,
   bgmVolume,
@@ -126,6 +129,7 @@ export function ExportSettingsCard({
   onChangePublishStatus,
   onChangeExportSpeed,
   onChangeExportVertical,
+  onChangeExportBurnSubtitles,
   onChangeFullFidelity,
   onChangeBgmPath,
   onChangeBgmVolume,
@@ -590,6 +594,27 @@ export function ExportSettingsCard({
                 )}
               </div>
             )}
+          </div>
+
+          {/* Subtitle hard burn toggle */}
+          <div className="flex items-start justify-between gap-2 border-t border-[#ebf3ef] pt-2.5">
+            <div className="space-y-0.5">
+              <label
+                htmlFor="export-burn-subtitles-switch"
+                className="text-xs font-medium text-[#46616e]"
+              >
+                烧录字幕到画面（硬字幕，默认关）
+              </label>
+              <p className="text-[10px] text-[#7a929e]">
+                开启后将字幕直接渲染压制进 video.mp4 画面（硬字幕，不可关闭）；关闭时仅输出外挂 zh-Hans.srt（软字幕，推荐）。
+              </p>
+            </div>
+            <Switch
+              id="export-burn-subtitles-switch"
+              checked={exportBurnSubtitles}
+              onCheckedChange={(checked) => onChangeExportBurnSubtitles(Boolean(checked))}
+              aria-label="开启烧录字幕到画面（硬字幕）"
+            />
           </div>
 
           {/* Loudness normalization */}

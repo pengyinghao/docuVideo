@@ -172,8 +172,111 @@ pub fn queue_episodes(
             Some("已加入批量队列（待调度执行）".to_string()),
         );
     }
-    state.executor.trigger_dispatch();
+    if !tasks.is_empty() {
+        state.executor.trigger_dispatch();
+    }
     Ok(tasks)
+}
+
+#[tauri::command]
+pub fn list_batch_items(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+    category_id: Option<String>,
+    batch_id: Option<String>,
+) -> AppResult<Vec<crate::models::BatchItem>> {
+    state.repo.list_batch_items(
+        project_id.as_deref(),
+        category_id.as_deref(),
+        batch_id.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn get_batch_summary(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+    category_id: Option<String>,
+    batch_id: Option<String>,
+) -> AppResult<crate::models::BatchSummary> {
+    state.repo.get_batch_summary(
+        project_id.as_deref(),
+        category_id.as_deref(),
+        batch_id.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn approve_batch_cut_plan(
+    state: State<'_, AppState>,
+    batch_item_id: Option<String>,
+    episode_id: Option<String>,
+) -> AppResult<crate::models::BatchItem> {
+    let item = state
+        .repo
+        .approve_batch_cut_plan(batch_item_id.as_deref(), episode_id.as_deref())?;
+    state.executor.trigger_dispatch();
+    Ok(item)
+}
+
+#[tauri::command]
+pub fn approve_batch_script(
+    state: State<'_, AppState>,
+    batch_item_id: Option<String>,
+    episode_id: Option<String>,
+) -> AppResult<crate::models::BatchItem> {
+    let item = state
+        .repo
+        .approve_batch_script(batch_item_id.as_deref(), episode_id.as_deref())?;
+    state.executor.trigger_dispatch();
+    Ok(item)
+}
+
+#[tauri::command]
+pub fn continue_batch_episode(
+    state: State<'_, AppState>,
+    batch_item_id: Option<String>,
+    episode_id: Option<String>,
+) -> AppResult<crate::models::BatchItem> {
+    let item = state
+        .repo
+        .continue_batch_episode(batch_item_id.as_deref(), episode_id.as_deref())?;
+    state.executor.trigger_dispatch();
+    Ok(item)
+}
+
+#[tauri::command]
+pub fn pause_batch_item(
+    state: State<'_, AppState>,
+    batch_item_id: String,
+) -> AppResult<crate::models::BatchItem> {
+    state.repo.pause_batch_item(&batch_item_id)
+}
+
+#[tauri::command]
+pub fn cancel_batch_item(
+    state: State<'_, AppState>,
+    batch_item_id: String,
+) -> AppResult<crate::models::BatchItem> {
+    state.repo.cancel_batch_item(&batch_item_id)
+}
+
+#[tauri::command]
+pub fn skip_batch_item(
+    state: State<'_, AppState>,
+    batch_item_id: String,
+) -> AppResult<crate::models::BatchItem> {
+    state.repo.skip_batch_item(&batch_item_id)
+}
+
+#[tauri::command]
+pub fn retry_batch_item(
+    state: State<'_, AppState>,
+    batch_item_id: String,
+) -> AppResult<crate::models::BatchItem> {
+    let item = state.repo.retry_batch_item(&batch_item_id)?;
+    state.executor.trigger_dispatch();
+    Ok(item)
 }
 
 // ---------------------------------------------------------------------------
@@ -358,7 +461,44 @@ pub fn get_latest_style_profile(
     state: State<'_, AppState>,
     project_id: String,
 ) -> AppResult<Option<StyleProfile>> {
-    state.repo.get_latest_style_profile(&project_id)
+    state.repo.get_latest_published_style_profile(&project_id)
+}
+
+#[tauri::command]
+pub fn save_style_profile_scores(
+    state: State<'_, AppState>,
+    profile_id: String,
+    scores: crate::models::StyleManualScores,
+    reviewer: Option<String>,
+    notes: Option<String>,
+) -> AppResult<StyleProfile> {
+    state
+        .repo
+        .save_style_profile_scores(&profile_id, scores, reviewer.as_deref(), notes.as_deref())
+}
+
+#[tauri::command]
+pub fn publish_style_profile(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> AppResult<StyleProfile> {
+    state.repo.publish_style_profile(&profile_id)
+}
+
+#[tauri::command]
+pub fn archive_style_profile(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> AppResult<StyleProfile> {
+    state.repo.archive_style_profile(&profile_id)
+}
+
+#[tauri::command]
+pub fn rollback_style_profile(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> AppResult<StyleProfile> {
+    state.repo.rollback_style_profile(&profile_id)
 }
 
 #[tauri::command]
@@ -469,7 +609,7 @@ pub async fn generate_segment_voice(
     let seg = state.repo.get_workbench_segment(&segment_id)?;
     let style_profile = state
         .repo
-        .get_latest_style_profile(&seg.project_id)
+        .get_latest_published_style_profile(&seg.project_id)
         .ok()
         .flatten();
     let style_ctx = crate::executor::build_style_context(style_profile.as_ref(), "", None);

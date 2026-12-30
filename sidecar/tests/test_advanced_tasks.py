@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -228,3 +229,84 @@ def test_subtitle_alignment_uses_speed_in_output_time(media):
         "sourceStart": 2,
     })
     assert [(cue["start"], cue["end"]) for cue in result["cues"]] == [(0.5, 1.5)]
+
+
+def test_full_fidelity_preview_and_export_keep_source_timeline(media, source, tmp_path, segments, rights):
+    from docuvideo_sidecar.server import operations
+
+    tasks = operations(media)
+    edited = [segments[0] | {"order": 3, "speed": 0.5}, segments[1],
+              segments[2] | {"order": 1, "speed": 2}]
+    request = {"originalDurationSec": 4, "segments": edited,
+               "sourceTimes": [0.5, 1.5, 2.5], "outputTimes": [0.5, 1.5, 2.5]}
+    normal = tasks["edl.preview"](request, None, None)
+    assert normal["outputDuration"] == 3 and normal["removedDuration"] == 1
+    assert [clip["srcIn"] for clip in normal["clips"]] == [2, 0]
+
+    preview = tasks["edl.preview"](request | {"fullFidelity": True}, None, None)
+    assert preview["fullFidelity"] and preview["outputDuration"] == 4
+    assert preview["removedDuration"] == 0 and len(preview["clips"]) == 1
+    assert [item["mappedTime"] for item in preview["sourceToOutput"]] == request["sourceTimes"]
+    assert [item["mappedTime"] for item in preview["outputToSource"]] == request["outputTimes"]
+
+    payload = _export_payload(source, edited, rights | {"localSourceAudioApproved": True}, tmp_path)
+    payload["edl"]["fullFidelity"] = True
+    media.ffmpeg(["-f", "lavfi", "-i", "sine=frequency=620:d=0.4", str(tmp_path / "bed.wav")])
+
+    def frames(video):
+        return media.ffmpeg([*media.local_input(video), "-vf", "scale=80:48,format=gray",
+                             "-f", "rawvideo", "pipe:1"])
+
+    reference = frames(source)
+    exported = []
+    frame_bytes = 80 * 48
+    for burn in (False, True):
+        result = tasks["export"](payload | {"revision": 1 + burn,
+                                          "render": {"burnSubtitles": burn, "sourceVolume": 1}}, None, None)
+        path = Path(result["packagePath"])
+        meta = result["metadata"]
+        assert meta == json.loads((path / "meta.json").read_text())
+        assert meta["sourceDuration"] == meta["outputDuration"] == meta["renderedDuration"] == 4
+        assert meta["removedDuration"] == 0 and meta["removedSegmentCount"] == 0
+        assert meta["render"]["frameCount"] == 100
+        assert (meta["render"]["width"], meta["render"]["height"]) == (160, 96)
+        assert meta["render"]["loudnessNorm"]["applied"]
+        assert meta["quality"]["subtitleSync"]["maxErrorMs"] == 0
+        assert "00:00:01,200 --> 00:00:02,800" in (path / "zh-Hans.srt").read_text()
+        readability = meta["quality"]["subtitleReadability"]
+        assert readability["status"] == "pass" and readability["warnings"] == []
+        assert readability["cueCount"] == 1
+        picture = frames(path / "video.mp4")
+        assert len(picture) == len(reference) == 100 * frame_bytes
+        # Compare the visible image of every frame, including both former cut boundaries.
+        errors = [sum(abs(a - b) for a, b in zip(picture[i:i+frame_bytes], reference[i:i+frame_bytes]))
+                  / frame_bytes for i in range(0, len(reference), frame_bytes)]
+        assert max(errors) < (7 if burn else 2)
+        assert min(media.peaks(path / "video.mp4", 40)) > 0
+        measured = media.run([
+            media.config.ffmpeg, "-nostdin", *media.local_input(path / "video.mp4"),
+            "-vn", "-af", "loudnorm=print_format=json", "-f", "null", "-",
+        ], stderr_output=True).decode()
+        levels = json.loads(re.findall(r"\{[^{}]+\}", measured)[-1])
+        lufs, peak = float(levels["input_i"]), float(levels["input_tp"])
+        assert lufs == pytest.approx(-14, abs=0.5) and peak <= -1.5
+        exported.append((picture, readability))
+        print(f"full-fidelity burn={burn}: 4.0 s, 100 frames, max luma MAE {max(errors):.3f}, "
+              f"{lufs:.2f} LUFS, {peak:.2f} dBTP, readability={readability['status']}")
+
+    assert exported[0][1] == exported[1][1]
+    start, end = 45 * frame_bytes, 55 * frame_bytes
+    assert sum(abs(a - b) for a, b in zip(exported[0][0][start:end], exported[1][0][start:end])) > 5_000
+
+    combined = tasks["export"](payload | {"revision": 3, "render": {
+        "speed": 2, "vertical": True, "timing": "beforeSpeed", "bgmPath": str(tmp_path / "bed.wav"),
+    }, "rights": rights | {"bgmApproved": True}}, None, None)
+    meta = combined["metadata"]
+    assert meta["sourceDuration"] == 4 and meta["outputDuration"] == meta["renderedDuration"] == 2
+    assert meta["clips"][0]["speed"] == 2 and meta["removedDuration"] == 0
+    assert (meta["render"]["width"], meta["render"]["height"], meta["render"]["frameCount"]) == (1080, 1920, 50)
+    assert meta["bgm"]["rights"]["bgmApproved"]
+    path = Path(combined["packagePath"])
+    assert "00:00:00,600 --> 00:00:01,400" in (path / "zh-Hans.srt").read_text()
+    assert min(media.peaks(path / "video.mp4", 20)) > 0
+    print("full-fidelity + speed=2 + vertical + approved BGM: 2.0 s, 50 frames, 1080x1920")

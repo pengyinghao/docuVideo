@@ -1,12 +1,17 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  evaluateStylePublishEligibilityClient,
   formatAppError,
   formatBytes,
   formatExportResolutionLabel,
   formatSpeedLabel,
   formatYtQualityLabel,
+  getBatchItemAvailableActions,
   isModelMissingError,
+  mapApprovalStateLabel,
+  mapBatchItemStatusLabel,
+  mapBatchStageLabel,
   mapChaptersToSnapshotInputs,
   mapEpisodeFromRust,
   mapMaterialFromRust,
@@ -816,5 +821,188 @@ describe('tauriMappers entity conversions', () => {
       new Set()
     )
     assert.equal(cand.thumbnail, '')
+  })
+
+  it('round-trips exportBurnSubtitles setting cleanly (default false)', () => {
+    const baseRust: RustAppSettings = {
+      localInferenceUrl: 'http://127.0.0.1:8766',
+      localServicePort: 8765,
+      models: [],
+      cloudApiEnabled: false,
+      defaultVoicePresetId: 'voice-docu-male',
+      defaultVoiceSpeed: 1,
+      defaultPauseLevel: 50,
+      defaultEmotionLevel: 50,
+      outputDir: '~/Movies/DocuVideo',
+      cacheDir: '~/Caches/DocuVideo',
+      sidecarBinaryPath: null,
+      ffmpegBinaryPath: null,
+      maxHeavyConcurrency: 1,
+      ytQuality: '1080p',
+      ytManualFallback: true,
+      exportResolution: '1920x1080',
+      rightsGateEnabled: true,
+      episodeBudgetLimit: 1.5,
+      monthlyBudgetLimit: 50,
+      exportBurnSubtitles: false,
+    }
+    const baseUi: AppSettings = {
+      voiceProfile: '',
+      voiceSpeed: '1.0×（正常）',
+      defaultVoiceId: 'voice-docu-male',
+      defaultPauseLevel: 50,
+      defaultEmotionLevel: 50,
+      episodeBudgetLimit: 1.5,
+      monthlyBudgetLimit: 50,
+      monthlyBudgetUsed: 0,
+      apiConfigured: false,
+      cloudApiEnabled: false,
+      deviceProfile: 'Apple Silicon',
+      localServiceRunning: true,
+      localServicePort: 8765,
+      localModels: [],
+      ytQuality: '1080p',
+      ytConcurrency: '1 路（本地单槽约束）',
+      ytManualFallback: true,
+      exportResolution: '1920 × 1080（跟随源视频 16:9）',
+      rightsGateEnabled: true,
+      cacheGb: 0,
+      cachePercent: 0,
+      modelCacheGb: 0,
+    }
+    const uiDefault = mapSettingsFromRust(baseRust, baseUi)
+    assert.equal(uiDefault.exportBurnSubtitles, false)
+    const backTrue = mapSettingsToRust({ ...uiDefault, exportBurnSubtitles: true }, baseRust)
+    assert.equal(backTrue.exportBurnSubtitles, true)
+    const uiTrue = mapSettingsFromRust(backTrue, baseUi)
+    assert.equal(uiTrue.exportBurnSubtitles, true)
+  })
+
+  it('maps batch orchestration stages, statuses, approval states, and available actions', () => {
+    assert.equal(mapBatchStageLabel('awaiting-cut-approval'), '待审批删减')
+    assert.equal(mapBatchStageLabel('awaiting-script-approval'), '待审批文案')
+    assert.equal(mapBatchStageLabel('done'), '已完成')
+    assert.equal(mapBatchItemStatusLabel('awaiting_approval'), '待人工审批')
+    assert.equal(mapApprovalStateLabel('awaiting_cut'), '待确认删减方案')
+    assert.equal(mapApprovalStateLabel('awaiting_script'), '待确认解说文案')
+
+    const baseItem = {
+      id: 'bi-1',
+      batchId: 'batch-1',
+      projectId: 'proj-1',
+      categoryId: 'cat-1',
+      episodeId: 'ep-1',
+      episodeLabel: 'E01',
+      episodeTitle: 'Title',
+      materialId: 'mat-1',
+      lastTaskId: 't-1',
+      cacheKey: null,
+      cacheHit: false,
+      errorMessage: null,
+      cutApprovedAt: null,
+      scriptApprovedAt: null,
+      requiresScriptApproval: true,
+      estimatedCost: 0,
+      createdAt: '',
+      updatedAt: '',
+    }
+    const cutActions = getBatchItemAvailableActions({
+      ...baseItem,
+      currentStage: 'awaiting-cut-approval',
+      status: 'awaiting_approval',
+    })
+    assert.equal(cutActions.canApproveCut, true)
+    assert.equal(cutActions.canApproveScript, false)
+    assert.equal(cutActions.canPause, false)
+    assert.equal(cutActions.canSkip, true)
+
+    const failedActions = getBatchItemAvailableActions({
+      ...baseItem,
+      currentStage: 'voice',
+      status: 'failed',
+    })
+    assert.equal(failedActions.canRetry, true)
+    assert.equal(failedActions.canApproveCut, false)
+    assert.equal(failedActions.canCancel, true)
+
+    const doneActions = getBatchItemAvailableActions({
+      ...baseItem,
+      currentStage: 'done',
+      status: 'completed',
+    })
+    assert.equal(doneActions.canRetry, false)
+    assert.equal(doneActions.canSkip, false)
+    assert.equal(doneActions.canCancel, false)
+  })
+
+  it('evaluates style profile publish eligibility strictly matching docs/04', () => {
+    const baseProfile = {
+      id: 'style-1',
+      projectId: 'proj-1',
+      version: 1,
+      status: 'draft' as const,
+      scores: {},
+      features: {
+        videos: [
+          { durationSec: 40 },
+          { durationSec: 55 },
+          { durationSec: 75 },
+        ],
+      },
+      confidence: 0.8,
+      engine: 'ffmpeg-heuristic',
+      notes: [],
+      fallbackCodes: [],
+      sourceVideos: ['a.mp4', 'b.mp4', 'c.mp4'],
+      sampleCount: 3,
+      createdAt: '',
+    }
+
+    // Passing case (avg = 4.2, min = 3)
+    const ok = evaluateStylePublishEligibilityClient(
+      { pacing: 5, narration: 4, subtitle: 4, cover: 5, editing: 3 },
+      baseProfile
+    )
+    assert.equal(ok.canPublish, true)
+    assert.equal(ok.averageScore, 4.2)
+    assert.equal(ok.minScore, 3)
+    assert.equal(ok.blockers.length, 0)
+
+    // Min < 3 blocks even when avg = 4.2
+    const minLow = evaluateStylePublishEligibilityClient(
+      { pacing: 5, narration: 5, subtitle: 5, cover: 4, editing: 2 },
+      baseProfile
+    )
+    assert.equal(minLow.canPublish, false)
+    assert.ok(minLow.blockers.some((b) => b.includes('≥ 3')))
+
+    // Avg < 4 blocks
+    const avgLow = evaluateStylePublishEligibilityClient(
+      { pacing: 4, narration: 4, subtitle: 4, cover: 4, editing: 3 },
+      baseProfile
+    )
+    assert.equal(avgLow.canPublish, false)
+    assert.ok(avgLow.blockers.some((b) => b.includes('≥ 4.0')))
+
+    // Insufficient sample count (< 3) blocks
+    const fewSamples = evaluateStylePublishEligibilityClient(
+      { pacing: 5, narration: 5, subtitle: 5, cover: 5, editing: 5 },
+      { ...baseProfile, sampleCount: 2, sourceVideos: ['a.mp4', 'b.mp4'] }
+    )
+    assert.equal(fewSamples.canPublish, false)
+    assert.ok(fewSamples.blockers.some((b) => b.includes('样本数量不足')))
+
+    // Sample duration outside 30-90s blocks
+    const shortDur = evaluateStylePublishEligibilityClient(
+      { pacing: 5, narration: 5, subtitle: 5, cover: 5, editing: 5 },
+      {
+        ...baseProfile,
+        features: {
+          videos: [{ durationSec: 12 }, { durationSec: 45 }, { durationSec: 60 }],
+        },
+      }
+    )
+    assert.equal(shortDur.canPublish, false)
+    assert.ok(shortDur.blockers.some((b) => b.includes('30–90s')))
   })
 })

@@ -15,7 +15,7 @@ use crate::file_picker::{
 use crate::models::{
     CreateTaskInput, ExportOptionsInput, ExportRecord, ExportResultCallback,
     MaterialResultCallback, MaterialStatus, PublishMetadataInput, RightsStatus, ScriptLine,
-    StyleProfile, StyleProgressEvent, TaskCompleteCallback, TaskFailCallback, TaskKind,
+    SegmentStatus, StyleProfile, StyleProgressEvent, TaskCompleteCallback, TaskFailCallback, TaskKind,
     TaskProgressCallback, TaskRecord, TaskStatus, UpdateMaterialStatusInput, VoicePreset,
     YoutubeCandidate,
 };
@@ -526,7 +526,7 @@ impl TaskExecutor {
                         .unwrap_or(false);
         let style_profile = self
                     .repo
-                    .get_latest_style_profile(&task.project_id)
+                    .get_latest_published_style_profile(&task.project_id)
                     .ok()
                     .flatten();
                 let seg_dur = segment_val
@@ -586,7 +586,7 @@ impl TaskExecutor {
                     ));
                 let style_profile = self
                     .repo
-                    .get_latest_style_profile(&task.project_id)
+                    .get_latest_published_style_profile(&task.project_id)
                     .ok()
                     .flatten();
                 let style_ctx = build_style_context(style_profile.as_ref(), "", None);
@@ -756,7 +756,7 @@ impl TaskExecutor {
                         "width": default_w,
                         "height": default_h,
                         "vertical": settings.export_vertical || default_vert,
-                        "burnSubtitles": false,
+                        "burnSubtitles": settings.export_burn_subtitles,
                     })
                 });
 
@@ -873,6 +873,9 @@ impl TaskExecutor {
             }
         };
 
+        // Mark batch item running when its task begins execution.
+        let _ = self.repo.sync_batch_item_running_for_task(&task.id);
+
         // Mark material crawling when a crawl task begins execution.
         if task.kind == TaskKind::Crawl {
             if let Some(ref mat_id) = task.material_id {
@@ -978,6 +981,9 @@ impl TaskExecutor {
                         actual_cost: None,
                     },
                 );
+                let _ = self
+                    .repo
+                    .mark_batch_item_failed_for_task(&task.id, &format!("{code_str}: {}", err.message), false);
                 Err(err)
             }
         }
@@ -1089,7 +1095,7 @@ impl TaskExecutor {
 
         let style_profile = self
             .repo
-            .get_latest_style_profile(&seg.project_id)
+            .get_latest_published_style_profile(&seg.project_id)
             .ok()
             .flatten();
         let seg_dur = (seg.src_out_sec - seg.src_in_sec).max(0.5);
@@ -1176,7 +1182,7 @@ impl TaskExecutor {
 
         let style_profile = self
             .repo
-            .get_latest_style_profile(&seg.project_id)
+            .get_latest_published_style_profile(&seg.project_id)
             .ok()
             .flatten();
         let seg_dur = (seg.src_out_sec - seg.src_in_sec).max(0.5);
@@ -2008,13 +2014,8 @@ impl TaskExecutor {
         render_map
             .entry("crf".to_string())
             .or_insert_with(|| serde_json::json!(x264_crf));
-        if let Some(b) = opts.burn_subtitles {
-            render_map.insert("burnSubtitles".to_string(), serde_json::json!(b));
-        } else {
-            render_map
-                .entry("burnSubtitles".to_string())
-                .or_insert_with(|| serde_json::json!(false));
-        }
+        let burn_subtitles = opts.burn_subtitles.unwrap_or(settings.export_burn_subtitles);
+        render_map.insert("burnSubtitles".to_string(), serde_json::json!(burn_subtitles));
         if let Some(ref bgm_abs) = imported_bgm_path {
             render_map.insert("bgmPath".to_string(), serde_json::json!(bgm_abs));
             render_map.insert("bgmVolume".to_string(), serde_json::json!(bgm_volume));
@@ -2096,6 +2097,7 @@ impl TaskExecutor {
                 "packageName": pkg_name,
                 "speed": speed,
                 "vertical": vertical,
+                "burnSubtitles": burn_subtitles,
                 "timing": timing,
                 "bgmPath": imported_bgm_path,
                 "bgmVolume": bgm_volume,
@@ -2587,6 +2589,313 @@ impl TaskExecutor {
             }
             TaskKind::Subtitle => {}
         }
+        let _ = self.advance_batch_item_after_task(task, result);
+        Ok(())
+    }
+
+    fn advance_batch_item_after_task(
+        &self,
+        task: &TaskRecord,
+        result: &serde_json::Value,
+    ) -> AppResult<()> {
+        use crate::models::{BatchItemStatus, BatchStage};
+
+        let Some(item) = self.repo.get_batch_item_by_task(&task.id)? else {
+            return Ok(());
+        };
+        if matches!(
+            item.status,
+            BatchItemStatus::Skipped | BatchItemStatus::Cancelled | BatchItemStatus::Completed
+        ) {
+            return Ok(());
+        }
+
+        match task.kind {
+            TaskKind::Analyze | TaskKind::Suggest | TaskKind::Prune => {
+                // Hard gate: never auto-advance past human cut-plan approval (docs/09).
+                self.repo.update_batch_item_state(
+                    &item.id,
+                    BatchStage::AwaitingCutApproval,
+                    BatchItemStatus::AwaitingApproval,
+                    None,
+                    Some(None),
+                    None,
+                    None,
+                )?;
+            }
+            TaskKind::Script => {
+                let remaining: Vec<String> = task
+                    .payload
+                    .get("remainingSegmentIds")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some((next_seg, rest)) = remaining.split_first() {
+                    if let Err(err) =
+                        self.repo
+                            .enqueue_batch_script_stage(&item, rest.to_vec(), next_seg)
+                    {
+                        let _ = self.repo.update_batch_item_state(
+                            &item.id,
+                            BatchStage::Script,
+                            BatchItemStatus::Failed,
+                            None,
+                            Some(Some(&err.message)),
+                            None,
+                            None,
+                        );
+                    }
+                } else if item.requires_script_approval {
+                    // Hard gate: stop at awaiting-script-approval before voice/subtitle/export.
+                    self.repo.update_batch_item_state(
+                        &item.id,
+                        BatchStage::AwaitingScriptApproval,
+                        BatchItemStatus::AwaitingApproval,
+                        None,
+                        Some(None),
+                        None,
+                        None,
+                    )?;
+                } else if let Some(mat_id) = item.material_id.as_deref() {
+                    let kept_ids: Vec<String> = self
+                        .repo
+                        .list_workbench_segments(mat_id)?
+                        .into_iter()
+                        .filter(|s| s.is_kept && s.status == SegmentStatus::Keep)
+                        .map(|s| s.id)
+                        .collect();
+                    if let Some((first_seg, rest)) = kept_ids.split_first() {
+                        if let Ok(None) = self
+                            .repo
+                            .enqueue_batch_voice_stage(&item, rest.to_vec(), first_seg)
+                        {
+                            let _ = self.repo.enqueue_batch_subtitle_stage(&item);
+                        }
+                    }
+                }
+            }
+            TaskKind::Voice => {
+                let remaining: Vec<String> = task
+                    .payload
+                    .get("remainingSegmentIds")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some((next_seg, rest)) = remaining.split_first() {
+                    match self
+                        .repo
+                        .enqueue_batch_voice_stage(&item, rest.to_vec(), next_seg)
+                    {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            let _ = self.repo.enqueue_batch_subtitle_stage(&item);
+                        }
+                        Err(err) => {
+                            let _ = self.repo.update_batch_item_state(
+                                &item.id,
+                                BatchStage::Voice,
+                                BatchItemStatus::Failed,
+                                None,
+                                Some(Some(&err.message)),
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                } else if let Err(err) = self.repo.enqueue_batch_subtitle_stage(&item) {
+                    let _ = self.repo.update_batch_item_state(
+                        &item.id,
+                        BatchStage::Subtitle,
+                        BatchItemStatus::Failed,
+                        None,
+                        Some(Some(&err.message)),
+                        None,
+                        None,
+                    );
+                }
+            }
+            TaskKind::Subtitle => {
+                let Some(mat_id) = item.material_id.as_deref() else {
+                    let _ = self.repo.update_batch_item_state(
+                        &item.id,
+                        BatchStage::Blocked,
+                        BatchItemStatus::Blocked,
+                        None,
+                        Some(Some("缺少关联素材，无法进入导出")),
+                        None,
+                        None,
+                    );
+                    return Ok(());
+                };
+                let sync_quality = result
+                    .get("syncReview")
+                    .or_else(|| result.get("subtitleSync"))
+                    .cloned()
+                    .map(|sync| {
+                        let sync_ok = sync
+                            .get("maxErrorMs")
+                            .and_then(|v| v.as_f64())
+                            .map(|e| e.is_finite() && (0.0..=300.0).contains(&e))
+                            .unwrap_or(false)
+                            && sync.get("crossSegment").and_then(|v| v.as_bool()) == Some(false)
+                            && sync.get("overlap").and_then(|v| v.as_bool()) == Some(false);
+                        serde_json::json!({
+                            "approved": sync_ok,
+                            "subtitleSync": sync,
+                        })
+                    });
+                let cues = result
+                    .get("cues")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!([]));
+                let settings = self.repo.get_settings().unwrap_or_default();
+                let mat = self.repo.get_material(mat_id)?;
+                if settings.rights_gate_enabled
+                    && matches!(
+                        mat.rights_status,
+                        RightsStatus::Unknown | RightsStatus::Restricted
+                    )
+                {
+                    let _ = self.repo.update_batch_item_state(
+                        &item.id,
+                        BatchStage::Blocked,
+                        BatchItemStatus::Blocked,
+                        None,
+                        Some(Some("RIGHTS_BLOCKED：素材权利状态为 unknown/restricted，已阻断批量导出")),
+                        None,
+                        None,
+                    );
+                    return Ok(());
+                }
+                let gates = match self.validate_export_gates(
+                    &item.project_id,
+                    mat_id,
+                    sync_quality,
+                    Some(item.cut_approved_at.is_some()),
+                    None,
+                    Some(true),
+                ) {
+                    Ok(g) => g,
+                    Err(err) => {
+                        let _ = self.repo.update_batch_item_state(
+                            &item.id,
+                            BatchStage::Blocked,
+                            BatchItemStatus::Blocked,
+                            None,
+                            Some(Some(&err.message)),
+                            None,
+                            None,
+                        );
+                        return Ok(());
+                    }
+                };
+                let base_dir = expand_home_path(&settings.output_dir)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| self.data_dir.join("exports").display().to_string());
+                let (default_w, default_h, default_vert) =
+                    parse_export_resolution(&settings.export_resolution);
+                let render = serde_json::json!({
+                    "sourceVolume": 0.0,
+                    "narrationVolume": 1.0,
+                    "fadeSec": 0.1,
+                    "speed": settings.export_speed,
+                    "vertical": settings.export_vertical || default_vert,
+                    "width": default_w,
+                    "height": default_h,
+                    "timing": "output",
+                    "loudnessNorm": settings.export_loudness_norm,
+                    "bgmDucking": settings.export_bgm_ducking,
+                    "encoder": settings.export_encoder,
+                    "burnSubtitles": settings.export_burn_subtitles,
+                });
+                let project = self.repo.get_project(&item.project_id)?;
+                let ep_num = self
+                    .repo
+                    .get_episode(&item.episode_id)
+                    .map(|e| e.episode_number.max(1))
+                    .unwrap_or(1);
+                let pkg_name = format!(
+                    "{}-{}-E{:03}-batch",
+                    sanitize_path_component(&project.name),
+                    sanitize_path_component(&item.batch_id),
+                    ep_num
+                );
+                let package_dir = format!("{}/{pkg_name}", base_dir.trim_end_matches('/'));
+                let export = self.repo.create_export_record(
+                    &item.project_id,
+                    mat_id,
+                    None,
+                    &package_dir,
+                    None,
+                    serde_json::json!({
+                        "batchId": item.batch_id,
+                        "batchItemId": item.id,
+                        "burnSubtitles": settings.export_burn_subtitles,
+                        "fullFidelity": settings.full_fidelity,
+                    }),
+                )?;
+                let export_task = self.tasks.enqueue(CreateTaskInput {
+                    project_id: item.project_id.clone(),
+                    material_id: Some(mat_id.to_string()),
+                    kind: TaskKind::Export,
+                    stage: Some("批量导出".to_string()),
+                    model_used: Some("FFmpeg".to_string()),
+                    idempotency_key: Some(format!("batch-export:{}:{}", item.id, Uuid::new_v4().simple())),
+                    payload: Some(serde_json::json!({
+                        "batch": true,
+                        "batchId": item.batch_id,
+                        "batchItemId": item.id,
+                        "episodeId": item.episode_id,
+                        "episodeLabel": item.episode_label,
+                        "projectLabel": item.category_id,
+                        "exportId": export.id,
+                        "outputDir": base_dir,
+                        "revision": 1,
+                        "fullFidelity": settings.full_fidelity,
+                        "planConfirmed": gates.plan_confirmed,
+                        "budgetApproved": gates.budget_approved,
+                        "qualityApproved": true,
+                        "budgetSnapshot": gates.budget_snapshot,
+                        "quality": gates.quality,
+                        "render": render,
+                        "cues": cues,
+                        "failedOnlyRetry": true,
+                    })),
+                    priority: Some(30),
+                    estimated_cost: None,
+                })?;
+                let _ = self.repo.bind_export_task(&export.id, &export_task.id);
+                self.repo.update_batch_item_state(
+                    &item.id,
+                    BatchStage::Export,
+                    BatchItemStatus::Queued,
+                    Some(Some(&export_task.id)),
+                    Some(None),
+                    None,
+                    None,
+                )?;
+            }
+            TaskKind::Export | TaskKind::Render => {
+                self.repo.update_batch_item_state(
+                    &item.id,
+                    BatchStage::Done,
+                    BatchItemStatus::Completed,
+                    None,
+                    Some(None),
+                    None,
+                    None,
+                )?;
+            }
+            TaskKind::Crawl => {}
+        }
         Ok(())
     }
 
@@ -2628,6 +2937,12 @@ impl TaskExecutor {
                 );
             }
         }
+        let err_msg = error
+            .map(|e| format!("{}: {}", e.code, e.message))
+            .unwrap_or_else(|| "任务执行失败".to_string());
+        let _ = self
+            .repo
+            .mark_batch_item_failed_for_task(&task.id, &err_msg, false);
     }
 }
 
@@ -3072,13 +3387,14 @@ fn apply_sidecar_event(
             let _ = tasks.apply_fail_callback(
                 &task.id,
                 TaskFailCallback {
-                    error_code: code,
-                    error_message: msg,
+                    error_code: code.clone(),
+                    error_message: msg.clone(),
                     stage: if evt.stage.is_empty() { None } else { Some(evt.stage.clone()) },
                     seq: Some(evt.seq),
                     actual_cost: None,
                 },
             );
+            let _ = _repo.mark_batch_item_failed_for_task(&task.id, &format!("{code}: {msg}"), false);
         }
         "cancelled" => {
             let _ = tasks.apply_progress_callback(
@@ -3093,6 +3409,7 @@ fn apply_sidecar_event(
                     payload: None,
                 },
             );
+            let _ = _repo.mark_batch_item_failed_for_task(&task.id, "任务已取消", true);
         }
         "running" | "queued" => {
             let _ = tasks.apply_progress_callback(
@@ -3299,7 +3616,7 @@ pub fn fnv1a_64_hex(input: &str) -> String {
     format!("{hash:016x}")
 }
 
-/// Derived script & voice generation defaults computed from the project's latest `StyleProfile`.
+/// Derived script & voice generation defaults computed from the project's latest **published** `StyleProfile`.
 #[derive(Debug, Clone)]
 pub struct StyleGenerationContext {
     pub authorized_notes: String,
@@ -3308,20 +3625,28 @@ pub struct StyleGenerationContext {
     pub pause_sec: f64,
     pub voice_speed_default: Option<f64>,
     pub voice_pause_ms_default: Option<i32>,
+    pub fallback_notice: Option<String>,
 }
 
-/// Maps a project's latest `StyleProfile` (if any) into concrete script/voice payload defaults
-/// plus a structured `styleProfile` object and readable `authorizedNotes` summary.
+/// Maps a project's latest **published** `StyleProfile` (if any) into concrete script/voice payload
+/// defaults plus a structured `styleProfile` object and readable `authorizedNotes` summary.
+/// Draft and archived profiles are NEVER injected (docs/04).
 pub fn build_style_context(
     profile: Option<&StyleProfile>,
     base_notes: &str,
     seg_duration: Option<f64>,
 ) -> StyleGenerationContext {
     let base_trimmed = base_notes.trim();
-    let Some(p) = profile else {
+    let published = profile.filter(|p| p.status == crate::models::StyleProfileStatus::Published);
+    let Some(p) = published else {
         let pause_sec = match seg_duration {
             Some(dur) if dur.is_finite() && dur > 0.0 => 0.3_f64.min((dur * 0.4).max(0.0)),
             _ => 0.3,
+        };
+        let fallback_notice = if profile.is_some() {
+            Some("当前风格档案仍为草稿/已归档（未发布），已忽略并使用默认参数".to_string())
+        } else {
+            Some("项目暂无已发布风格档案，已使用默认参数".to_string())
         };
         return StyleGenerationContext {
             authorized_notes: base_trimmed.to_string(),
@@ -3330,6 +3655,7 @@ pub fn build_style_context(
             pause_sec,
             voice_speed_default: None,
             voice_pause_ms_default: None,
+            fallback_notice,
         };
     };
 
@@ -3435,6 +3761,7 @@ pub fn build_style_context(
         pause_sec,
         voice_speed_default,
         voice_pause_ms_default,
+        fallback_notice: None,
     }
 }
 

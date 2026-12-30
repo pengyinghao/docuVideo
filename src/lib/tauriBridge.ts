@@ -8,6 +8,8 @@ import {
   type AddMaterialInput,
   type AppInfo,
   type BackupRecord,
+  type BatchItem,
+  type BatchSummary,
   type BudgetState,
   type BudgetSummary,
   type CallbackEndpointInfo,
@@ -61,6 +63,7 @@ import {
   type SidecarStatusInfo,
   type SplitSegmentResult,
   type StorageSummary,
+  type StyleManualScores,
   type StyleProfile,
   type StyleProgressEvent,
   type TaskProgressEvent,
@@ -142,6 +145,36 @@ export const tauriApi = {
     tauriInvoke('preview_batch_queue', { input }),
   queueEpisodes: (input: QueueEpisodesInput): Promise<TaskRecord[]> =>
     tauriInvoke('queue_episodes', { input }),
+  listBatchItems: (params?: {
+    projectId?: string
+    categoryId?: string
+    batchId?: string
+  }): Promise<BatchItem[]> => tauriInvoke('list_batch_items', params ?? {}),
+  getBatchSummary: (params?: {
+    projectId?: string
+    categoryId?: string
+    batchId?: string
+  }): Promise<BatchSummary> => tauriInvoke('get_batch_summary', params ?? {}),
+  approveBatchCutPlan: (params: {
+    batchItemId?: string
+    episodeId?: string
+  }): Promise<BatchItem> => tauriInvoke('approve_batch_cut_plan', params),
+  approveBatchScript: (params: {
+    batchItemId?: string
+    episodeId?: string
+  }): Promise<BatchItem> => tauriInvoke('approve_batch_script', params),
+  continueBatchEpisode: (params: {
+    batchItemId?: string
+    episodeId?: string
+  }): Promise<BatchItem> => tauriInvoke('continue_batch_episode', params),
+  pauseBatchItem: (batchItemId: string): Promise<BatchItem> =>
+    tauriInvoke('pause_batch_item', { batchItemId }),
+  cancelBatchItem: (batchItemId: string): Promise<BatchItem> =>
+    tauriInvoke('cancel_batch_item', { batchItemId }),
+  skipBatchItem: (batchItemId: string): Promise<BatchItem> =>
+    tauriInvoke('skip_batch_item', { batchItemId }),
+  retryBatchItem: (batchItemId: string): Promise<BatchItem> =>
+    tauriInvoke('retry_batch_item', { batchItemId }),
 
   // Materials
   listMaterials: (projectId?: string, status?: MaterialStatus): Promise<Material[]> =>
@@ -202,6 +235,18 @@ export const tauriApi = {
     tauriInvoke('list_style_profiles', { projectId }),
   getLatestStyleProfile: (projectId: string): Promise<StyleProfile | null> =>
     tauriInvoke('get_latest_style_profile', { projectId }),
+  saveStyleProfileScores: (params: {
+    profileId: string
+    scores: StyleManualScores
+    reviewer?: string
+    notes?: string
+  }): Promise<StyleProfile> => tauriInvoke('save_style_profile_scores', params),
+  publishStyleProfile: (profileId: string): Promise<StyleProfile> =>
+    tauriInvoke('publish_style_profile', { profileId }),
+  archiveStyleProfile: (profileId: string): Promise<StyleProfile> =>
+    tauriInvoke('archive_style_profile', { profileId }),
+  rollbackStyleProfile: (profileId: string): Promise<StyleProfile> =>
+    tauriInvoke('rollback_style_profile', { profileId }),
 
   // Workbench & Dynamic EDL
   listWorkbenchSegments: (materialId: string): Promise<WorkbenchSummary> =>

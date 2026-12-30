@@ -19,13 +19,25 @@ import { CategoryBanner } from '@/components/features/videos/CategoryBanner'
 import { EpisodeToolbar } from '@/components/features/videos/EpisodeToolbar'
 import { EpisodeTable } from '@/components/features/videos/EpisodeTable'
 import { CreateEpisodeDialog } from '@/components/features/videos/CreateEpisodeDialog'
-import type { BatchEpisodeCheck } from '@/lib/tauriBindings'
+import { BatchProgressPanel } from '@/components/features/videos/BatchProgressPanel'
+import { mapApprovalStateLabel, mapBatchStageLabel } from '@/lib/tauriMappers'
+import type { BatchEpisodeCheck, BatchItem, BatchSummary } from '@/lib/tauriBindings'
 import type { CategoryItem, EpisodeItem, EpisodeStatus, PageId } from '@/types/app'
 
 interface CategoryVideosPageProps {
   category: CategoryItem | null
   categories: CategoryItem[]
   episodes: EpisodeItem[]
+  batchItems?: BatchItem[]
+  batchSummary?: BatchSummary | null
+  onRefreshBatchItems?: () => void
+  onApproveBatchCutPlan?: (batchItemId: string) => Promise<void> | void
+  onApproveBatchScript?: (batchItemId: string) => Promise<void> | void
+  onPauseBatchItem?: (batchItemId: string) => Promise<void> | void
+  onContinueBatchItem?: (batchItemId: string) => Promise<void> | void
+  onRetryBatchItem?: (batchItemId: string) => Promise<void> | void
+  onSkipBatchItem?: (batchItemId: string) => Promise<void> | void
+  onCancelBatchItem?: (batchItemId: string) => Promise<void> | void
   onCreateEpisode: (title: string, description: string) => Promise<boolean> | boolean | void
   onUpdateEpisode?: (
     episodeId: string,
@@ -49,6 +61,16 @@ export function CategoryVideosPage({
   category,
   categories,
   episodes,
+  batchItems = [],
+  batchSummary = null,
+  onRefreshBatchItems,
+  onApproveBatchCutPlan,
+  onApproveBatchScript,
+  onPauseBatchItem,
+  onContinueBatchItem,
+  onRetryBatchItem,
+  onSkipBatchItem,
+  onCancelBatchItem,
   onCreateEpisode,
   onUpdateEpisode,
   onDeleteEpisode,
@@ -197,6 +219,32 @@ export function CategoryVideosPage({
         }}
       />
 
+      {batchItems.length > 0 &&
+        onApproveBatchCutPlan &&
+        onApproveBatchScript &&
+        onPauseBatchItem &&
+        onContinueBatchItem &&
+        onRetryBatchItem &&
+        onSkipBatchItem &&
+        onCancelBatchItem && (
+          <BatchProgressPanel
+            items={batchItems}
+            summary={batchSummary}
+            onRefresh={onRefreshBatchItems}
+            onApproveCutPlan={onApproveBatchCutPlan}
+            onApproveScript={onApproveBatchScript}
+            onPause={onPauseBatchItem}
+            onContinue={onContinueBatchItem}
+            onRetry={onRetryBatchItem}
+            onSkip={onSkipBatchItem}
+            onCancel={onCancelBatchItem}
+            onOpenEpisode={(episodeId, page) => {
+              const found = episodes.find((e) => e.id === episodeId)
+              if (found) onOpenEpisode(found, page)
+            }}
+          />
+        )}
+
       <EpisodeTable
         episodes={filtered}
         selectedIds={selectedIds}
@@ -318,7 +366,11 @@ export function CategoryVideosPage({
                     </div>
                     <div className="mt-0.5 text-[11px] opacity-85">
                       {item.ready
-                        ? `素材就绪（${item.materialStatus ?? 'ready'}） · 预计预留 $${item.estimatedCost.toFixed(2)}`
+                        ? `素材就绪（${item.materialStatus ?? 'ready'}） · 预计预留 $${item.estimatedCost.toFixed(2)}${
+                            item.currentStage ? ` · 阶段：${mapBatchStageLabel(item.currentStage)}` : ''
+                          }${
+                            item.approvalState ? ` · ${mapApprovalStateLabel(item.approvalState)}` : ''
+                          }${item.cacheHitAvailable ? ' · 可复用分析缓存' : ''}`
                         : `阻断：${item.blockReason ?? '前置条件不满足'}`}
                     </div>
                   </div>

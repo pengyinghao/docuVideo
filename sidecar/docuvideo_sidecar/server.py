@@ -17,7 +17,7 @@ from .lifecycle import clean_task_scratch, service_lifetime
 from .media.edl import from_request, output_to_source, source_to_output
 from .media.ffmpeg import Media
 from .models import change_model, delete_model, download_model, list_models, verify_model
-from .pipeline.cache import ByteCache
+from .pipeline.cache import DiskCache
 from .pipeline.export import export_package
 from .pipeline.ingest import Ingest
 from .pipeline.providers import CloudProvider, LocalHTTPProvider, RoutedProvider
@@ -41,8 +41,8 @@ def operations(media, cloud=None):
     piper = PiperProvider(config, media)
     tts = LocalTTSProvider(config.tts_url)
     kokoro = KokoroProvider(config, media)
-    asr_cache = ByteCache(8 * 1024 * 1024)
-    alignment_cache = ByteCache(4 * 1024 * 1024)
+    asr_cache = DiskCache(config, "asr")
+    alignment_cache = DiskCache(config, "alignment")
     asr = FasterWhisperProvider(config.whisper_path, config.asr_model, config.asr_python,
                                 cache=asr_cache, models_dir=config.models_dir)
     subtitle_asr = FasterWhisperProvider(config.whisper_path, config.asr_model, config.asr_python,
@@ -375,6 +375,7 @@ def main():
     config = replace(config, port=config.port if args.port is None else args.port)
     config.work_dir.mkdir(parents=True, exist_ok=True)
     clean_task_scratch(config.work_dir, config.task_scratch_retention_hours)
+    DiskCache(config, "startup").cleanup()
     with SidecarServer(config) as server, service_lifetime(server, parent_pid=parent_pid):
         print(f"docuvideo-sidecar listening on http://127.0.0.1:{server.server_port}", flush=True)
         try:

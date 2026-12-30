@@ -15,7 +15,7 @@ import {
 import { Badge, Button, Card, Progress } from '@/components/ui'
 import { ConfidenceRing, StyleRadarChart } from '@/components/charts'
 import { PageBanner } from '@/components/shared/PageBanner'
-import { mapStyleProfileToRadar } from '@/lib/tauriMappers'
+import { mapStyleProfileToRadar, STYLE_STATUS_LABELS } from '@/lib/tauriMappers'
 import type { StyleProfile, StyleProgressEvent } from '@/lib/tauriBindings'
 import type { ReferenceVideo } from '@/types/app'
 
@@ -63,7 +63,7 @@ export function StyleTrainingPage({
   onViewLatestResult,
   onSelectHistoryProfile,
   onGoSettings,
-  onApplyToProject,
+  onApplyToProject: _onApplyToProject,
 }: StyleTrainingPageProps) {
   const [sampleText, setSampleText] = React.useState('')
 
@@ -94,9 +94,23 @@ export function StyleTrainingPage({
               {projectName} <span className="mx-1.5 font-normal text-[#8aa3ad]">|</span> 风格分析训练
             </h1>
             {latestProfile ? (
-              <Badge variant="default" className="text-xs tabular-nums">
-                v{latestProfile.version}
-              </Badge>
+              <>
+                <Badge variant="default" className="text-xs tabular-nums">
+                  v{latestProfile.version}
+                </Badge>
+                <Badge
+                  variant={
+                    (latestProfile.status ?? 'draft') === 'published'
+                      ? 'default'
+                      : (latestProfile.status ?? 'draft') === 'archived'
+                        ? 'neutral'
+                        : 'warning'
+                  }
+                  className="text-xs"
+                >
+                  {STYLE_STATUS_LABELS[latestProfile.status ?? 'draft']}
+                </Badge>
+              </>
             ) : (
               <Badge variant="neutral" className="text-xs">
                 尚未训练
@@ -310,8 +324,17 @@ export function StyleTrainingPage({
             <div className="flex items-center justify-between">
               <div className="text-base font-bold text-[#173342]">当前风格档案</div>
               {latestProfile && (
-                <Badge variant="default" className="text-[10px]">
-                  已落库
+                <Badge
+                  variant={
+                    (latestProfile.status ?? 'draft') === 'published'
+                      ? 'default'
+                      : (latestProfile.status ?? 'draft') === 'archived'
+                        ? 'neutral'
+                        : 'warning'
+                  }
+                  className="text-[10px]"
+                >
+                  {STYLE_STATUS_LABELS[latestProfile.status ?? 'draft']}
                 </Badge>
               )}
             </div>
@@ -368,11 +391,24 @@ export function StyleTrainingPage({
                         : 'border-[#e3efe9] bg-[#f9fdfb] hover:border-[#b7dfd2]'
                     }`}
                   >
-                    <div>
+                    <div className="flex items-center gap-1.5">
                       <span className="font-semibold text-[#173342]">v{prof.version}</span>
-                      <span className="ml-2 text-[10px] text-[#5a7280]">
-                        {prof.engine.includes('faster-whisper') ? 'ASR+启发式' : '离线启发式'}
-                      </span>
+                      <Badge
+                        variant={
+                          (prof.status ?? 'draft') === 'published'
+                            ? 'default'
+                            : (prof.status ?? 'draft') === 'archived'
+                              ? 'neutral'
+                              : 'warning'
+                        }
+                        className="px-1.5 py-0 text-[9px]"
+                      >
+                        {prof.status === 'published'
+                          ? '已发布'
+                          : prof.status === 'archived'
+                            ? '归档'
+                            : '草稿'}
+                      </Badge>
                     </div>
                     <span className="font-mono text-[11px] font-semibold text-[#0b6b5c] tabular-nums">
                       {Math.round(prof.confidence * 100)}%
@@ -407,12 +443,12 @@ export function StyleTrainingPage({
           <Button
             variant="secondary"
             size="lg"
-            onClick={onApplyToProject}
+            onClick={onViewLatestResult}
             disabled={!latestProfile}
             className="min-w-[144px]"
           >
             <Check className="h-4 w-4" />
-            应用到项目
+            {(latestProfile?.status ?? 'draft') === 'published' ? '查看已发布版本' : '人工评分并发布'}
           </Button>
         </div>
       </Card>

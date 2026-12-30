@@ -1,5 +1,6 @@
 import { Pencil, Play, Trash2 } from 'lucide-react'
 import { Badge, Button, Card } from '@/components/ui'
+import { MediaThumb } from '@/components/shared/MediaThumb'
 import type { CategoryItem } from '@/types/app'
 
 interface CategoryCardProps {
@@ -13,12 +14,12 @@ export function CategoryCard({ category, onEnter, onEdit, onDelete }: CategoryCa
   return (
     <Card className="group flex min-w-0 flex-col overflow-hidden p-3 transition-[transform,box-shadow,border-color] duration-200 hover:-translate-y-0.5 hover:border-[#9fd8c9] hover:shadow-[0_14px_34px_rgba(14,159,138,0.1)]">
       <div className="relative aspect-[16/10] w-full overflow-hidden rounded-[14px] bg-[#e8f4ef]">
-        <img
+        <MediaThumb
           src={category.cover}
           alt={category.name}
-          loading="lazy"
-          decoding="async"
+          fallbackLabel="暂无封面"
           className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+          iconClassName="h-7 w-7 opacity-60"
         />
         <Badge variant="dark" className="absolute left-2.5 top-2.5 gap-1 px-2.5 py-1 text-[12px]">
           <Play className="h-3 w-3 fill-current" />

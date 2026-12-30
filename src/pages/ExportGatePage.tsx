@@ -29,6 +29,7 @@ interface ExportGatePageProps {
   collectionName?: string
   episodeLabel?: string
   episodeTitle?: string
+  fallbackThumbnail?: string
   materialRightsStatus?: 'unknown' | 'cc' | 'authorized' | 'restricted'
   chapters: WorkbenchChapter[]
   scripts: WorkbenchScriptLine[]
@@ -78,6 +79,7 @@ export function ExportGatePage({
   collectionName,
   episodeLabel,
   episodeTitle,
+  fallbackThumbnail,
   materialRightsStatus = 'cc',
   chapters,
   scripts,
@@ -125,7 +127,7 @@ export function ExportGatePage({
       : [projectName, ...(episodeLabel ? [episodeLabel] : [])]
   )
   const [coverPath, setCoverPath] = React.useState(
-    latestExport?.coverPath || '/demo/frames/ch-1.jpg'
+    latestExport?.coverPath || ''
   )
   const [aiDisclosure, setAiDisclosure] = React.useState(
     latestExport?.aiDisclosure ?? true
@@ -266,7 +268,7 @@ export function ExportGatePage({
           <ExportPreviewCard
             projectName={projectName}
             episodeLabel={episodeLabel}
-            thumbnail={chapters[0]?.thumbnail}
+            thumbnail={coverPath.trim() || chapters[0]?.thumbnail || fallbackThumbnail}
             keptTotalSec={cutStats.keptTotalSec}
             exportSpeed={exportSpeed}
             exportVertical={exportVertical}
@@ -397,7 +399,7 @@ export function ExportGatePage({
                       {rec.packagePath}
                     </div>
                     <div className="text-[10px] text-[#7a929e]">
-                      {rec.format} · 封面：{rec.coverPath || '默认'} · 标签：
+                      {rec.format} · 封面：{rec.coverPath || '未设置'} · 标签：
                       {rec.tags?.join(' / ') || '无'} · {rec.createdAt}
                     </div>
                   </div>

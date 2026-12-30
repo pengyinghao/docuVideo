@@ -10,6 +10,7 @@ import {
   type BackupRecord,
   type BudgetState,
   type BudgetSummary,
+  type CallbackEndpointInfo,
   type Category,
   type ClearTempCacheResult,
   type CliQuotasResponse,
@@ -372,6 +373,12 @@ export const tauriApi = {
   startSidecar: (): Promise<SidecarStatusInfo> => tauriInvoke('start_sidecar'),
   stopSidecar: (): Promise<SidecarStatusInfo> => tauriInvoke('stop_sidecar'),
   checkSidecarHealth: (): Promise<SidecarHealth> => tauriInvoke('check_sidecar_health'),
+  /**
+   * Diagnostic/inspection helper returning only the loopback callback base URL and port
+   * (strictly omits the internal callback token per RV-02 / D03).
+   */
+  getCallbackEndpoint: (): Promise<CallbackEndpointInfo | null> =>
+    tauriInvoke('get_callback_endpoint'),
 
   // Unified Model Directory & Model Lifecycle
   getModelsDir: (): Promise<ModelsDirInfo> => tauriInvoke('get_models_dir'),

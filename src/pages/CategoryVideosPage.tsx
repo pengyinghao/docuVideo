@@ -22,7 +22,7 @@ import { CreateEpisodeDialog } from '@/components/features/videos/CreateEpisodeD
 import type { CategoryItem, EpisodeItem, EpisodeStatus, PageId } from '@/types/app'
 
 interface CategoryVideosPageProps {
-  category: CategoryItem
+  category: CategoryItem | null
   categories: CategoryItem[]
   episodes: EpisodeItem[]
   onCreateEpisode: (title: string, description: string) => Promise<boolean> | boolean | void
@@ -126,6 +126,14 @@ export function CategoryVideosPage({
     } finally {
       setDeleting(false)
     }
+  }
+
+  if (!category) {
+    return (
+      <div className="mx-auto max-w-[1440px] rounded-2xl border border-dashed border-[#cde2d8] bg-white/80 px-6 py-16 text-center text-sm text-[#617981]">
+        暂无选中的分类，请先返回分类总览创建或选择一个分类。
+      </div>
+    )
   }
 
   return (

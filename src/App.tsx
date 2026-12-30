@@ -2,6 +2,7 @@ import * as React from 'react'
 import { AlertTriangle, Download, X } from 'lucide-react'
 import { Button, TooltipProvider } from '@/components/ui'
 import { AppShell } from '@/components/layout/AppShell'
+import { DesktopRequiredScreen } from '@/components/layout/DesktopRequiredScreen'
 import { useAppStore } from '@/hooks/useAppStore'
 
 const CategoriesOverviewPage = React.lazy(() =>
@@ -43,6 +44,10 @@ function PageFallback() {
 export function App() {
   const store = useAppStore()
 
+  if (!store.isTauri) {
+    return <DesktopRequiredScreen />
+  }
+
   return (
     <TooltipProvider>
       <AppShell
@@ -74,7 +79,7 @@ export function App() {
         )}
         {store.isTauri && store.bootstrapError && (
           <div className="mx-auto mb-3 max-w-[1440px] rounded-xl border border-[#f2c6c6] bg-[#fff5f5] px-4 py-2 text-xs font-medium text-[#b33838]">
-            {store.bootstrapError}（当前已保留回退展示数据，未中断界面渲染）
+            {store.bootstrapError}
           </div>
         )}
         {store.isTauri &&
@@ -149,7 +154,7 @@ export function App() {
 
         {store.activePage === 'style-training' && (
           <StyleTrainingPage
-            projectName={store.activeProject.name}
+            projectName={store.activeProject?.name ?? '未选择项目'}
             isTauri={store.isTauri}
             selectedVideoPaths={store.selectedRefVideoPaths}
             referenceVideos={store.referenceVideos}
@@ -226,18 +231,23 @@ export function App() {
 
         {store.activePage === 'workbench' && (
           <WorkbenchPage
-            projectName={store.activeProject.name}
-            categoryName={store.activeCategory.name}
+            projectName={store.activeProject?.name ?? '未选择项目'}
+            categoryName={store.activeCategory?.name ?? '未选择分类'}
             episodeTitle={store.activeEpisode?.title ?? store.activeMaterial?.title}
+            thumbnail={
+              store.activeMaterial?.thumbnail ||
+              store.activeEpisode?.thumbnail ||
+              undefined
+            }
             materialId={store.activeMaterial?.id}
             videoSrc={store.activeMaterial?.filePath || undefined}
             sourceDurationSec={store.activeMaterial?.durationSec || undefined}
             isDemoMedia={
-              !store.activeMaterial?.filePath ||
-              store.activeMaterial.filePath.startsWith('/demo/')
+              Boolean(store.activeMaterial?.filePath) &&
+              store.activeMaterial!.filePath!.startsWith('/demo/')
             }
             styleVersion={
-              store.selectedStyleProfile?.version ?? store.activeProject.styleVersion
+              store.selectedStyleProfile?.version ?? store.activeProject?.styleVersion
             }
             defaultVoiceId={store.settings.defaultVoiceId}
             defaultVoiceSpeed={store.settings.voiceSpeed ? parseFloat(store.settings.voiceSpeed) || 1.0 : 1.0}
@@ -280,10 +290,15 @@ export function App() {
 
         {store.activePage === 'export' && (
           <ExportGatePage
-            projectName={store.activeProject.name}
-            collectionName={store.activeCategory.name}
+            projectName={store.activeProject?.name ?? '未选择项目'}
+            collectionName={store.activeCategory?.name}
             episodeLabel={store.activeEpisode?.numberLabel}
             episodeTitle={store.activeEpisode?.title}
+            fallbackThumbnail={
+              store.activeMaterial?.thumbnail ||
+              store.activeEpisode?.thumbnail ||
+              undefined
+            }
             materialRightsStatus={store.activeMaterialRightsStatus}
             chapters={store.chapters}
             scripts={store.workbenchScripts}
@@ -320,7 +335,7 @@ export function App() {
         {store.activePage === 'tasks' && (
           <TaskCenterPage
             tasks={store.batchTasks}
-            budgetUsed={store.budgetSummary?.monthlyUsed ?? store.activeProject.budgetUsed}
+            budgetUsed={store.budgetSummary?.monthlyUsed ?? store.activeProject?.budgetUsed ?? 0}
             budgetLimit={store.budgetSummary?.monthlyBudgetLimit ?? store.settings.monthlyBudgetLimit}
             cloudApiEnabled={store.settings.cloudApiEnabled}
             modelStatus={store.isTauri ? store.modelStatus : null}

@@ -12,6 +12,7 @@ import {
   RefreshCw,
 } from 'lucide-react'
 import { Badge, Button, Card, Progress } from '@/components/ui'
+import { MediaThumb } from '@/components/shared/MediaThumb'
 import type { BatchTaskItem, BatchTaskStage } from '@/types/app'
 
 interface BatchQueueTableProps {
@@ -173,10 +174,11 @@ export function BatchQueueTable({
                 <tr key={task.id} className="transition-colors hover:bg-[#f7fcfa]">
                   <td className="py-3.5 pl-5 pr-3">
                     <div className="flex items-start gap-3">
-                      <img loading="lazy" decoding="async"
+                      <MediaThumb
                         src={task.thumbnail}
                         alt={task.episodeLabel}
                         className="h-11 w-16 shrink-0 rounded-xl object-cover ring-1 ring-[#ddebe4]"
+                        iconClassName="h-4 w-4 opacity-65"
                       />
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">

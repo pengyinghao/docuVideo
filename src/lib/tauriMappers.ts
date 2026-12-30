@@ -228,7 +228,7 @@ export function mapProjectFromRust(p: Project): ProjectAccount {
     id: p.id,
     name: p.name,
     group: p.isFavorite || p.groupName === 'favorite' ? 'favorite' : 'recent',
-    avatar: p.avatar || '/images/cat-docu.webp',
+    avatar: p.avatar || '',
     budgetUsed: p.budgetUsed,
     budgetLimit: p.budgetLimit,
     styleVersion: p.styleVersion ?? 0,
@@ -249,7 +249,7 @@ export function mapCategoryFromRust(c: Category): CategoryItem {
     styleVersion: c.styleVersion || 'v1.0',
     totalViews: '未统计',
     avgCompletion: '未统计',
-    cover: c.cover || '/images/cat-docu.webp',
+    cover: c.cover || '',
   }
 }
 
@@ -266,7 +266,7 @@ export function mapEpisodeFromRust(e: Episode): EpisodeItem {
     metricLabel: e.metricLabel || '未统计',
     metricTrend: e.metricTrend === 'up' ? 'up' : 'flat',
     sparkline: e.sparkline ?? [],
-    thumbnail: e.thumbnail || '/images/cat-docu.webp',
+    thumbnail: e.thumbnail || '',
     materialId: e.materialId ?? undefined,
     coverPath: e.coverPath || undefined,
     publishTitle: e.publishTitle || undefined,
@@ -309,7 +309,7 @@ export function mapMaterialFromRust(m: Material): CrawlTaskItem {
     status,
     progress: m.progress,
     stepIndex,
-    thumbnail: m.thumbnail || '/images/yt-truck.webp',
+    thumbnail: m.thumbnail || '',
     duration: m.durationSec > 0 ? formatDurationMmSs(m.durationSec) : undefined,
     viewsLabel,
     rightsStatus: rightsStatusToFrontend(m.rightsStatus),
@@ -375,7 +375,7 @@ export function mapSegmentsFromRust(
       timelineStart,
       speed,
       status: isKeep ? 'keep' : 'delete',
-      thumbnail: seg.thumbnail || '/demo/frames/ch-1.jpg',
+      thumbnail: seg.thumbnail || '',
       sceneSummary: seg.sceneSummary,
       reasonType: reasonTypeToFrontend(seg.reasonType),
       reason: seg.reason,
@@ -491,7 +491,7 @@ export function mapTaskFromRust(t: TaskRecord): BatchTaskItem {
     typeof payload.projectLabel === 'string' ? payload.projectLabel : t.projectId
   const memoryGb = typeof payload.memoryGb === 'number' ? payload.memoryGb : 0
   const thumbnail =
-    typeof payload.thumbnail === 'string' ? payload.thumbnail : '/images/ep-26.webp'
+    typeof payload.thumbnail === 'string' ? payload.thumbnail : ''
   const cost = typeof t.actualCost === 'number' ? t.actualCost : 0
 
   return {
@@ -816,7 +816,7 @@ export function mapYoutubeCandidateToItem(
       : '未在当前项目素材池中发现重复记录',
     summary: `来源：${cand.webpageUrl}`,
     sourceUrl: cand.webpageUrl,
-    thumbnail: cand.thumbnail || '/images/yt-truck.webp',
+    thumbnail: cand.thumbnail || '',
     addedToPool: isDuplicate,
     isDemo: false,
   }

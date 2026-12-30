@@ -162,22 +162,20 @@ export function ExportSpecCard({
       </div>
 
       <div
-        className={`relative hidden shrink-0 overflow-hidden rounded-2xl bg-[#10222c] sm:block ${
+        className={`relative hidden shrink-0 overflow-hidden rounded-2xl border border-[#22434f] bg-gradient-to-br from-[#10222c] via-[#15303d] to-[#0f242c] sm:flex sm:flex-col sm:items-center sm:justify-center sm:gap-1.5 ${
           isVertical ? 'h-[112px] w-[72px]' : 'h-[100px] w-[164px]'
         }`}
+        aria-label={`默认导出比例预览 ${isVertical ? '9:16 竖屏' : '16:9 横屏'}`}
       >
-        <img
-          loading="lazy"
-          decoding="async"
-          src="/images/cat-docu.webp"
-          alt="默认导出比例预览"
-          className="h-full w-full object-cover"
+        <div
+          className="pointer-events-none absolute inset-2 rounded-lg border border-dashed border-white/20"
+          aria-hidden="true"
         />
-        <span className="absolute right-2 top-2 rounded bg-black/65 px-1.5 py-0.5 text-[10px] font-bold text-white tabular-nums">
-          {isVertical ? '9:16' : '16:9'}
+        <span className="flex h-8 w-8 items-center justify-center rounded-full bg-white/12 text-white/85 ring-1 ring-white/20">
+          <Play className="h-3.5 w-3.5 fill-current pl-0.5" />
         </span>
-        <span className="absolute left-1/2 top-1/2 flex h-9 w-9 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-white/85 text-[#173342] shadow-sm">
-          <Play className="h-4 w-4 fill-current pl-0.5" />
+        <span className="rounded bg-black/45 px-1.5 py-0.5 text-[10px] font-bold text-[#a9e8da] tabular-nums">
+          {isVertical ? '9:16 · 1080×1920' : '16:9 · 1920×1080'}
         </span>
       </div>
     </Card>

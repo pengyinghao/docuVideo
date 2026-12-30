@@ -1,6 +1,7 @@
 import * as React from 'react'
 import { AlertTriangle, CheckCircle2, Maximize2, Pause, Play, Scissors, Settings, Volume2 } from 'lucide-react'
 import { Badge, Card } from '@/components/ui'
+import { MediaThumb } from '@/components/shared/MediaThumb'
 import { EXPORT_QUALITY_PRESET_MAP, type ExportQualityPreset } from '@/lib/tauriMappers'
 import { formatMmSs } from '@/lib/workbench'
 
@@ -21,7 +22,6 @@ export function ExportPreviewCard({
 }) {
   const [playing, setPlaying] = React.useState(false)
   const outputSec = exportSpeed > 0 ? keptTotalSec / exportSpeed : keptTotalSec
-  const previewSrc = thumbnail || '/demo/frames/ch-1.jpg'
 
   return (
     <Card className="p-5">
@@ -44,10 +44,13 @@ export function ExportPreviewCard({
         </div>
       </div>
       <div className="relative overflow-hidden rounded-2xl bg-[#10222c]">
-        <img
-          src={previewSrc}
+        <MediaThumb
+          src={thumbnail}
           alt={`${projectName} 成片预览`}
+          fallbackLabel="暂无封面"
           className="aspect-video w-full object-cover"
+          placeholderClassName="from-[#132934] to-[#0d1c24] text-white/55"
+          iconClassName="h-8 w-8 opacity-60"
         />
         <div className="pointer-events-none absolute inset-0 bg-gradient-to-r from-black/55 via-black/15 to-transparent p-5">
           <div

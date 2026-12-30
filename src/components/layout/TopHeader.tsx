@@ -23,11 +23,11 @@ interface TopHeaderProps {
   activePage: PageId
   onNavigate: (page: PageId) => void
   projects: ProjectAccount[]
-  activeProject: ProjectAccount
+  activeProject: ProjectAccount | null
   onSelectProject: (projectId: string) => void
   onOpenCreateProject: () => void
   categories: CategoryItem[]
-  activeCategory: CategoryItem
+  activeCategory: CategoryItem | null
   onSelectCategory: (categoryId: string) => void
   activeEpisodeLabel?: string
   selectedStyleVersion?: number
@@ -68,7 +68,7 @@ export function TopHeader({
             <DropdownMenuTrigger className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-full border border-[#d7e8e0] bg-white px-3.5 text-sm font-medium text-[#173342] outline-none transition-[border-color,background-color,box-shadow] hover:border-[#26b8a0] hover:bg-[#f7fcfa] focus-visible:border-[#0e9f8a] focus-visible:shadow-[0_0_0_2px_rgba(14,159,138,0.12)]">
               <FolderKanban className="h-4 w-4 text-[#0e9f8a]" />
               <span>
-                {activeCategory.name} {activeCategory.episodeCount}集
+                {activeCategory ? `${activeCategory.name} ${activeCategory.episodeCount}集` : '暂无分类'}
               </span>
               <ChevronDown className="h-3.5 w-3.5 text-[#617981]" />
             </DropdownMenuTrigger>

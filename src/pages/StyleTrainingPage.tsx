@@ -102,9 +102,9 @@ export function StyleTrainingPage({
                 尚未训练
               </Badge>
             )}
-            {!isTauri && (
+            {isTauri ? null : (
               <Badge variant="warning" className="text-[10px]">
-                浏览器演示模式
+                需桌面环境运行
               </Badge>
             )}
           </div>
@@ -228,7 +228,7 @@ export function StyleTrainingPage({
                 >
                   <div className="min-w-0">
                     <div className="truncate font-semibold text-[#173342]">{v.title}</div>
-                    <div className="text-[10px] text-[#7a929e]">{v.duration} · 演示样本</div>
+                    <div className="text-[10px] text-[#7a929e]">{v.duration}</div>
                   </div>
                   <input
                     type="checkbox"

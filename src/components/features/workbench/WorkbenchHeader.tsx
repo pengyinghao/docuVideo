@@ -1,6 +1,7 @@
 import * as React from 'react'
 import { CheckCircle2, Eye, Pencil, Rocket } from 'lucide-react'
 import { Badge, Button, Card, Input } from '@/components/ui'
+import { MediaThumb } from '@/components/shared/MediaThumb'
 import { formatMmSs } from '@/lib/workbench'
 
 interface WorkbenchHeaderProps {
@@ -8,6 +9,7 @@ interface WorkbenchHeaderProps {
   projectName: string
   styleLabel: string
   styleVersion?: number
+  thumbnail?: string
   sourceTotalSec: number
   keptTotalSec: number
   compressionRatio: number
@@ -23,6 +25,7 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
   projectName,
   styleLabel,
   styleVersion,
+  thumbnail,
   sourceTotalSec,
   keptTotalSec,
   compressionRatio,
@@ -37,10 +40,11 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
   return (
     <Card className="flex flex-wrap items-center justify-between gap-3 px-4 py-2">
       <div className="flex items-center gap-3.5">
-        <img
-          src="/images/train-banner.webp"
+        <MediaThumb
+          src={thumbnail}
           alt={title}
           className="h-9 w-16 rounded-lg object-cover ring-1 ring-[#ddebe4]"
+          iconClassName="h-4 w-4"
         />
         <div>
           <div className="flex flex-wrap items-center gap-2">

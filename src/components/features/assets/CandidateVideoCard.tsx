@@ -12,6 +12,7 @@ import {
   Tv,
 } from 'lucide-react'
 import { Badge, Button, Card } from '@/components/ui'
+import { MediaThumb } from '@/components/shared/MediaThumb'
 import type { CandidateVideoItem } from '@/types/app'
 
 interface CandidateVideoCardProps {
@@ -115,12 +116,12 @@ export function CandidateVideoCard({
               className="flex flex-col gap-4 rounded-2xl border border-[#e5f1eb] bg-[#fbfefd] p-3.5 md:flex-row md:items-center"
             >
               <div className="relative aspect-video w-full shrink-0 overflow-hidden rounded-xl bg-[#162730] md:w-[228px]">
-                <img
-                  loading="lazy"
-                  decoding="async"
+                <MediaThumb
                   src={item.thumbnail}
                   alt={item.title}
                   className="h-full w-full object-cover"
+                  placeholderClassName="from-[#172f3b] to-[#10222c] text-white/45"
+                  iconClassName="h-7 w-7"
                 />
                 <span className="absolute bottom-2 right-2 rounded-md bg-black/75 px-2 py-0.5 text-[11px] font-semibold text-white tabular-nums">
                   {item.duration}

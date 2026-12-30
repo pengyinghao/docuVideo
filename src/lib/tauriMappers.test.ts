@@ -635,4 +635,133 @@ describe('tauriMappers entity conversions', () => {
     assert.equal(back.exportQualityPreset, 'fast')
     assert.equal(back.dataRetentionDays, 0)
   })
+
+  it('keeps empty media fields blank instead of falling back to static demo images', () => {
+    const proj = mapProjectFromRust({
+      id: 'proj-empty',
+      name: 'Empty',
+      groupName: 'recent',
+      avatar: '',
+      isFavorite: false,
+      budgetUsed: 0,
+      budgetLimit: 1.5,
+      createdAt: '',
+      updatedAt: '',
+    })
+    assert.equal(proj.avatar, '')
+
+    const ep = mapEpisodeFromRust({
+      id: 'ep-empty',
+      projectId: 'proj-empty',
+      categoryId: 'cat-empty',
+      episodeNumber: 1,
+      numberLabel: '第1集',
+      title: 'Empty',
+      description: '',
+      status: 'pending',
+      duration: '00:00',
+      publishedAt: '',
+      metricLabel: '',
+      metricTrend: 'flat',
+      sparkline: [],
+      thumbnail: '',
+      materialId: null,
+      coverPath: '',
+      publishTitle: '',
+      publishTags: [],
+      aiDisclosure: false,
+      aiDisclosureText: '',
+      publishStatus: 'draft',
+      createdAt: '',
+      updatedAt: '',
+    })
+    assert.equal(ep.thumbnail, '')
+
+    const mat = mapMaterialFromRust({
+      id: 'mat-empty',
+      projectId: 'proj-empty',
+      categoryId: null,
+      episodeId: null,
+      sourceUrl: '',
+      title: 'Empty',
+      durationSec: 0,
+      thumbnail: '',
+      status: 'ready',
+      progress: 100,
+      errorMessage: null,
+      rightsStatus: 'unknown',
+      fingerprint: null,
+      filePath: null,
+      metadata: {},
+      createdAt: '',
+      updatedAt: '',
+    })
+    assert.equal(mat.thumbnail, '')
+
+    const segs = mapSegmentsFromRust([
+      {
+        id: 'seg-empty',
+        projectId: 'proj-empty',
+        materialId: 'mat-empty',
+        idx: 1,
+        timelineOrder: 1,
+        track: 'video',
+        title: 'S1',
+        startSec: 0,
+        endSec: 5,
+        srcInSec: 0,
+        srcOutSec: 5,
+        timeRange: '00:00-00:05',
+        durationSec: 5,
+        thumbnail: '',
+        audioSrc: '',
+        sceneSummary: '',
+        reasonType: 'keep',
+        reason: '',
+        confidence: 90,
+        estimatedSavedSec: 0,
+        aiSuggestedDelete: false,
+        isKept: true,
+        status: 'keep',
+        createdAt: '',
+        updatedAt: '',
+      },
+    ])
+    assert.equal(segs[0].thumbnail, '')
+
+    const task = mapTaskFromRust({
+      id: 'task-empty',
+      projectId: 'proj-empty',
+      materialId: null,
+      kind: 'analyze',
+      status: 'queued',
+      stage: '排队',
+      progress: 0,
+      modelUsed: null,
+      errorCode: null,
+      errorMessage: null,
+      attempt: 0,
+      idempotencyKey: null,
+      startedAt: null,
+      finishedAt: null,
+      payload: {},
+      createdAt: '',
+      updatedAt: '',
+    })
+    assert.equal(task.thumbnail, '')
+
+    const cand = mapYoutubeCandidateToItem(
+      {
+        id: 'vid-empty',
+        title: 'No Thumb',
+        durationSec: null,
+        thumbnail: '',
+        uploader: null,
+        webpageUrl: 'https://www.youtube.com/watch?v=vid-empty',
+        rightsStatus: 'unknown',
+      },
+      new Set()
+    )
+    assert.equal(cand.thumbnail, '')
+  })
 })

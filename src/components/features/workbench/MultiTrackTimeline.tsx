@@ -20,6 +20,7 @@ import {
   VolumeX,
 } from 'lucide-react'
 import { Badge, Button, Card, Slider } from '@/components/ui'
+import { MediaThumb } from '@/components/shared/MediaThumb'
 import { LiveTimecode } from '@/components/features/workbench/LiveTimecode'
 import { WaveformCanvas } from '@/components/features/workbench/WaveformCanvas'
 import {
@@ -28,7 +29,7 @@ import {
   getClipDuration,
   type KeepClipSlice,
 } from '@/lib/edl'
-import { DEMO_AUDIO_SRC, DEMO_PEAKS_SRC, resolveMediaSrc } from '@/lib/media'
+import { DEMO_AUDIO_SRC, DEMO_PEAKS_SRC } from '@/lib/media'
 import type { TimelineClock } from '@/lib/timelinePlayback'
 import { loadAudioPeaks, slicePeaksForRange, type AudioPeaksData } from '@/lib/waveform'
 import { formatMmSs } from '@/lib/workbench'
@@ -736,20 +737,13 @@ export const MultiTrackTimeline = React.memo(function MultiTrackTimeline({
                             title={`${ch.title}（源 ${ch.range} · ${clip.duration.toFixed(1)}s${Math.abs(clip.speed - 1) > 0.01 ? ` · ${clip.speed}×` : ''}）— 拖左右边缘裁边，拖主体重排`}
                           >
                             {/* Background thumbnail tile */}
-                            <img
-                              loading="lazy"
-                              decoding="async"
-                              src={resolveMediaSrc(ch.thumbnail) || '/demo/frames/ch-1.jpg'}
-                              onError={(e) => {
-                                const img = e.currentTarget
-                                if (!img.dataset.fallback) {
-                                  img.dataset.fallback = '1'
-                                  img.src = '/demo/frames/ch-1.jpg'
-                                }
-                              }}
+                            <MediaThumb
+                              src={ch.thumbnail}
                               alt=""
                               draggable={false}
                               className="pointer-events-none h-full w-full object-cover opacity-85"
+                              placeholderClassName="from-[#1e3c47] to-[#152d36] text-white/35"
+                              iconClassName="h-4 w-4"
                             />
                             <div className="pointer-events-none absolute inset-0 bg-gradient-to-r from-black/75 via-black/45 to-black/65" />
 

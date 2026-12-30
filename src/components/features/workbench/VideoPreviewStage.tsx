@@ -18,7 +18,7 @@ import {
   SelectValue,
   Slider,
 } from '@/components/ui'
-import { DEMO_VIDEO_SRC, resolveMediaSrc } from '@/lib/media'
+import { resolveMediaSrc } from '@/lib/media'
 import { formatPreciseTimecode } from '@/lib/edl'
 import type { TimelineClock } from '@/lib/timelinePlayback'
 import { LiveTimecode } from '@/components/features/workbench/LiveTimecode'
@@ -63,7 +63,7 @@ export const VideoPreviewStage = React.memo(function VideoPreviewStage({
   activeVideoSlot = 'A',
   narrationRef,
   narrationBRef,
-  videoSrc = DEMO_VIDEO_SRC,
+  videoSrc = '',
   isDemoMedia = false,
   subtitle,
   sceneSummary,
@@ -87,7 +87,7 @@ export const VideoPreviewStage = React.memo(function VideoPreviewStage({
 }: VideoPreviewStageProps) {
   const isPortraitCrop = aspectRatio === '9:16'
   const stageRef = React.useRef<HTMLDivElement | null>(null)
-  const resolvedVideoSrc = resolveMediaSrc(videoSrc)
+  const resolvedVideoSrc = videoSrc ? resolveMediaSrc(videoSrc) : ''
 
   const handleFullscreen = () => {
     const el = stageRef.current
@@ -116,24 +116,30 @@ export const VideoPreviewStage = React.memo(function VideoPreviewStage({
                 : 'aspect-video max-h-[178px] w-full'
             }`}
           >
-            <video
-              ref={videoRef}
-              src={resolvedVideoSrc}
-              playsInline
-              preload="auto"
-              onClick={onTogglePlay}
-              data-player-slot="A"
-              aria-hidden={activeVideoSlot !== 'A'}
-              style={{
-                zIndex: activeVideoSlot === 'A' ? 2 : 1,
-                pointerEvents: activeVideoSlot === 'A' ? 'auto' : 'none',
-              }}
-              className={`absolute inset-0 h-full w-full cursor-pointer bg-[#0d1c24] object-cover ${
-                isPortraitCrop ? 'scale-105' : ''
-              }`}
-            />
+            {resolvedVideoSrc ? (
+              <video
+                ref={videoRef}
+                src={resolvedVideoSrc}
+                playsInline
+                preload="auto"
+                onClick={onTogglePlay}
+                data-player-slot="A"
+                aria-hidden={activeVideoSlot !== 'A'}
+                style={{
+                  zIndex: activeVideoSlot === 'A' ? 2 : 1,
+                  pointerEvents: activeVideoSlot === 'A' ? 'auto' : 'none',
+                }}
+                className={`absolute inset-0 h-full w-full cursor-pointer bg-[#0d1c24] object-cover ${
+                  isPortraitCrop ? 'scale-105' : ''
+                }`}
+              />
+            ) : (
+              <div className="flex h-full w-full items-center justify-center bg-[#0d1c24] text-xs text-white/60">
+                暂无视频源，请先在素材中心导入或选择素材
+              </div>
+            )}
 
-            {videoBRef && (
+            {videoBRef && resolvedVideoSrc && (
               <video
                 ref={videoBRef}
                 src={resolvedVideoSrc}

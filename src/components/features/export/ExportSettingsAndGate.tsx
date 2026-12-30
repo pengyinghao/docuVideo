@@ -36,7 +36,7 @@ import {
   Slider,
   Switch,
 } from '@/components/ui'
-import { resolveMediaSrc } from '@/lib/media'
+import { MediaThumb } from '@/components/shared/MediaThumb'
 import {
   EXPORT_QUALITY_PRESET_MAP,
   normalizeExportQualityPreset,
@@ -282,7 +282,7 @@ export function ExportSettingsCard({
               id="export-cover-path"
               value={coverPath}
               onChange={(e) => onChangeCoverPath(e.target.value)}
-              placeholder="/demo/frames/ch-1.jpg"
+              placeholder="本地封面路径 / 选择图片"
               className="flex-1 font-mono text-xs"
             />
             <input
@@ -303,12 +303,11 @@ export function ExportSettingsCard({
           </div>
           {(coverPreviewUrl || coverPath) && (
             <div className="flex items-center gap-2 rounded-lg bg-[#f5fbf8] p-2">
-              <img
-                src={coverPreviewUrl ?? resolveMediaSrc(coverPath)}
+              <MediaThumb
+                src={coverPreviewUrl ?? coverPath}
                 alt="封面预览"
-                loading="lazy"
-                decoding="async"
                 className="h-10 w-16 rounded object-cover ring-1 ring-[#ddebe4]"
+                iconClassName="h-4 w-4"
               />
               <span className="truncate font-mono text-[11px] text-[#617981]">
                 {coverPreviewUrl && !coverPath.startsWith('/Users') && !coverPath.startsWith('/Volumes')

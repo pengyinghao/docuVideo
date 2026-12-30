@@ -1,5 +1,6 @@
 import { CheckCircle2, FolderOpen, Play } from 'lucide-react'
 import { PageBanner } from '@/components/shared/PageBanner'
+import { MediaThumb } from '@/components/shared/MediaThumb'
 import type { CategoryItem } from '@/types/app'
 
 export function CategoryBanner({ category }: { category: CategoryItem }) {
@@ -8,10 +9,11 @@ export function CategoryBanner({ category }: { category: CategoryItem }) {
   return (
     <PageBanner>
       <div className="flex items-center gap-4">
-        <img loading="lazy" decoding="async"
+        <MediaThumb
           src={category.cover}
           alt={category.name}
           className="h-[72px] w-[124px] rounded-[14px] object-cover ring-2 ring-white/90"
+          iconClassName="h-6 w-6 opacity-60"
         />
         <div>
           <h1 className="text-[28px] font-bold leading-tight tracking-tight text-[#173342]">

@@ -10,11 +10,11 @@ interface AppShellProps {
   activePage: PageId
   onNavigate: (page: PageId) => void
   projects: ProjectAccount[]
-  activeProject: ProjectAccount
+  activeProject: ProjectAccount | null
   onSelectProject: (projectId: string) => void
   onCreateProject: (name: string) => void
   categories: CategoryItem[]
-  activeCategory: CategoryItem
+  activeCategory: CategoryItem | null
   onSelectCategory: (categoryId: string) => void
   activeEpisodeLabel?: string
   selectedStyleVersion?: number

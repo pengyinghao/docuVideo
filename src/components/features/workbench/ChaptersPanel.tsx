@@ -1,8 +1,8 @@
 import * as React from 'react'
 import { CheckCheck, CheckCircle2, Plus, RotateCcw, Scissors, Trash2 } from 'lucide-react'
 import { Badge, Button, Card } from '@/components/ui'
+import { MediaThumb } from '@/components/shared/MediaThumb'
 import { getClipDuration, getClipSpeed, SEGMENT_SPEED_PRESETS } from '@/lib/edl'
-import { resolveMediaSrc } from '@/lib/media'
 import { CUT_REASON_META, formatMmSs } from '@/lib/workbench'
 import type { WorkbenchChapter } from '@/types/app'
 
@@ -91,7 +91,6 @@ export const ChaptersPanel = React.memo(function ChaptersPanel({
           const meta = CUT_REASON_META[ch.reasonType]
           const segSec = getClipDuration(ch)
           const clipSpeed = getClipSpeed(ch)
-          const thumbSrc = resolveMediaSrc(ch.thumbnail)
           return (
             <div
               key={ch.id}
@@ -106,19 +105,11 @@ export const ChaptersPanel = React.memo(function ChaptersPanel({
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2">
-                  <img
-                    loading="lazy"
-                    decoding="async"
-                    src={thumbSrc || '/demo/frames/ch-1.jpg'}
-                    onError={(e) => {
-                      const img = e.currentTarget
-                      if (!img.dataset.fallback) {
-                        img.dataset.fallback = '1'
-                        img.src = '/demo/frames/ch-1.jpg'
-                      }
-                    }}
+                  <MediaThumb
+                    src={ch.thumbnail}
                     alt={ch.title}
                     className="h-9 w-12 shrink-0 rounded-lg bg-[#dfece6] object-cover ring-1 ring-black/5"
+                    iconClassName="h-3.5 w-3.5"
                   />
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-1">

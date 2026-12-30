@@ -17,47 +17,6 @@ import type { ExternalAgentInfo } from '@/lib/tauriBindings'
 import { tauriApi } from '@/lib/tauriBridge'
 import { formatAppError } from '@/lib/tauriMappers'
 
-const DEMO_AGENTS: ExternalAgentInfo[] = [
-  {
-    id: 'codex',
-    enabled: false,
-    executablePath: null,
-    homeDir: null,
-    model: null,
-    extraArgs: [],
-    detectedVersion: 'codex-cli 0.180.0 (演示)',
-    loginStatus: 'logged_in',
-    loginIdentity: 'ChatGPT (演示)',
-    lastCheckedAt: null,
-    lastMessage: '浏览器预览模式演示数据；请在 Tauri 桌面端执行真实检测。',
-    updatedAt: '',
-    defaultExecutablePath: '/Users/demo/Library/pnpm/bin/codex',
-    defaultHomeDir: '/Users/demo/.codex',
-    effectiveExecutablePath: '/Users/demo/Library/pnpm/bin/codex',
-    executableFound: true,
-    suggestedLoginCommand: 'codex login',
-  },
-  {
-    id: 'agy',
-    enabled: false,
-    executablePath: null,
-    homeDir: null,
-    model: null,
-    extraArgs: [],
-    detectedVersion: '1.6.4 (演示)',
-    loginStatus: 'logged_out',
-    loginIdentity: null,
-    lastCheckedAt: null,
-    lastMessage: '浏览器预览模式演示数据；请在 Tauri 桌面端执行真实检测。',
-    updatedAt: '',
-    defaultExecutablePath: '/Users/demo/.local/bin/agy',
-    defaultHomeDir: null,
-    effectiveExecutablePath: '/Users/demo/.local/bin/agy',
-    executableFound: true,
-    suggestedLoginCommand: 'agy login',
-  },
-]
-
 interface AgentDraft {
   enabled: boolean
   executablePath: string
@@ -102,12 +61,8 @@ export function ExternalAgentsSection({
   onRefreshQuotas?: () => void
   onNotify?: (message: string, tone?: 'success' | 'info' | 'warning' | 'error') => void
 }) {
-  const [agents, setAgents] = React.useState<ExternalAgentInfo[]>(isTauri ? [] : DEMO_AGENTS)
-  const [drafts, setDrafts] = React.useState<Record<string, AgentDraft>>(() =>
-    isTauri
-      ? {}
-      : Object.fromEntries(DEMO_AGENTS.map((a) => [a.id, toDraft(a)]))
-  )
+  const [agents, setAgents] = React.useState<ExternalAgentInfo[]>([])
+  const [drafts, setDrafts] = React.useState<Record<string, AgentDraft>>({})
   const [loading, setLoading] = React.useState(isTauri)
   const [savingId, setSavingId] = React.useState<string | null>(null)
   const [checkingId, setCheckingId] = React.useState<string | null>(null)
@@ -116,8 +71,8 @@ export function ExternalAgentsSection({
 
   const loadAgents = React.useCallback(async () => {
     if (!isTauri) {
-      setAgents(DEMO_AGENTS)
-      setDrafts(Object.fromEntries(DEMO_AGENTS.map((a) => [a.id, toDraft(a)])))
+      setAgents([])
+      setDrafts({})
       setLoading(false)
       return
     }

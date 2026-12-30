@@ -13,6 +13,7 @@ interface WorkbenchPageProps {
   projectName: string
   categoryName: string
   episodeTitle?: string
+  thumbnail?: string
   materialId?: string
   videoSrc?: string
   sourceDurationSec?: number
@@ -87,6 +88,7 @@ export function WorkbenchPage({
   projectName,
   categoryName,
   episodeTitle,
+  thumbnail,
   materialId,
   videoSrc,
   sourceDurationSec,
@@ -235,6 +237,7 @@ export function WorkbenchPage({
         projectName={projectName}
         styleLabel={categoryName}
         styleVersion={styleVersion}
+        thumbnail={thumbnail || chapters[0]?.thumbnail}
         sourceTotalSec={edlTotals.sourceTotalSec}
         keptTotalSec={edlTotals.keptTotalSec}
         compressionRatio={edlTotals.compressionRatio}

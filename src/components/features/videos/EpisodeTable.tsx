@@ -24,6 +24,7 @@ import {
   SelectValue,
 } from '@/components/ui'
 import { Sparkline } from '@/components/charts'
+import { MediaThumb } from '@/components/shared/MediaThumb'
 import type { EpisodeItem, EpisodeStatus, PageId } from '@/types/app'
 
 const STATUS_META: Record<
@@ -113,12 +114,11 @@ export function EpisodeTable({
                   </td>
                   <td className="py-4 pr-4">
                     <div className="flex items-center gap-3.5">
-                      <img
+                      <MediaThumb
                         src={ep.thumbnail}
                         alt={ep.title}
-                        loading="lazy"
-                        decoding="async"
                         className="h-14 w-24 shrink-0 rounded-xl object-cover ring-1 ring-[#ddebe4]"
+                        iconClassName="h-5 w-5 opacity-65"
                       />
                       <div className="min-w-0">
                         <div className="truncate text-[15px] font-semibold text-[#173342]">

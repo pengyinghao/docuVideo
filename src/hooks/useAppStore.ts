@@ -1,19 +1,5 @@
 import * as React from 'react'
-import {
-  INITIAL_BATCH_TASKS,
-  INITIAL_CANDIDATE_VIDEOS,
-  INITIAL_CATEGORIES,
-  INITIAL_CHAPTERS,
-  INITIAL_CRAWL_TASKS,
-  INITIAL_EPISODES,
-  INITIAL_PROJECTS,
-  INITIAL_REFERENCE_VIDEOS,
-  INITIAL_SETTINGS,
-  INITIAL_VOICEOVER_SEGMENTS,
-  INITIAL_WORKBENCH_SCRIPTS,
-  DEMO_LOCAL_MODELS,
-  VOICE_PRESETS,
-} from '@/data/mockData'
+import { createDefaultSettings } from '@/lib/defaults'
 import { formatHashRoute, parseHashRoute } from '@/lib/hashRoute'
 import {
   mapTimelineToSource,
@@ -111,12 +97,10 @@ export function useAppStore() {
   const [appInfo, setAppInfo] = React.useState<AppInfo | null>(null)
   const [deviceInfo, setDeviceInfo] = React.useState<DeviceInfo | null>(null)
   const [activeMaterialId, setActiveMaterialId] = React.useState<string | null>(
-    initialRoute.materialId ?? (isTauri ? null : 'mat-batie-27')
+    initialRoute.materialId ?? null
   )
   const [materialsVersion, setMaterialsVersion] = React.useState(0)
-  const [voicePresets, setVoicePresets] = React.useState<VoicePresetItem[]>(
-    isTauri ? [] : VOICE_PRESETS
-  )
+  const [voicePresets, setVoicePresets] = React.useState<VoicePresetItem[]>([])
   const [exportsList, setExportsList] = React.useState<ExportRecord[]>([])
   const [budgetSummary, setBudgetSummary] = React.useState<BudgetSummary | null>(null)
   const [exportQuality, setExportQuality] = React.useState<ExportQualityReport | null>(null)
@@ -124,12 +108,12 @@ export function useAppStore() {
   const [sidecarHealth, setSidecarHealth] = React.useState<SidecarHealth | null>(null)
   const [sidecarLogs, setSidecarLogs] = React.useState<SidecarLogEvent[]>([])
 
-  // Real model lifecycle state (browser mode uses DEMO_LOCAL_MODELS fallback)
-  const [models, setModels] = React.useState<LocalModelItem[]>(DEMO_LOCAL_MODELS)
+  // Real model lifecycle state (loaded from Rust `list_models` / `get_models_dir`)
+  const [models, setModels] = React.useState<LocalModelItem[]>([])
   const [modelsDirInfo, setModelsDirInfo] = React.useState<ModelsDirInfo | null>(null)
   const [modelStatus, setModelStatus] = React.useState<ModelStatusSummary | null>(null)
   const [modelProgressMap, setModelProgressMap] = React.useState<Record<string, ModelProgressEvent>>({})
-  const [sidecarAvailable, setSidecarAvailable] = React.useState<boolean>(!isTauri)
+  const [sidecarAvailable, setSidecarAvailable] = React.useState<boolean>(false)
   const [modelsMessage, setModelsMessage] = React.useState<string | null>(null)
   const [modelsLoading, setModelsLoading] = React.useState<boolean>(false)
   const [downloadingAll, setDownloadingAll] = React.useState<boolean>(false)
@@ -139,23 +123,20 @@ export function useAppStore() {
   modelsRef.current = models
 
   const [activePage, setActivePageState] = React.useState<PageId>(initialRoute.page)
-  const [projects, setProjects] = React.useState<ProjectAccount[]>(INITIAL_PROJECTS)
+  const [projects, setProjects] = React.useState<ProjectAccount[]>([])
   const [activeProjectId, setActiveProjectId] = React.useState<string>(
-    initialRoute.projectId ?? INITIAL_PROJECTS[0].id
+    initialRoute.projectId ?? ''
   )
-  const [categories, setCategories] = React.useState<CategoryItem[]>(INITIAL_CATEGORIES)
+  const [categories, setCategories] = React.useState<CategoryItem[]>([])
   const [activeCategoryId, setActiveCategoryId] = React.useState<string>(
-    initialRoute.categoryId ?? 'cat-truck'
+    initialRoute.categoryId ?? ''
   )
-  const [episodes, setEpisodes] = React.useState<EpisodeItem[]>(INITIAL_EPISODES)
+  const [episodes, setEpisodes] = React.useState<EpisodeItem[]>([])
   const [activeEpisodeId, setActiveEpisodeId] = React.useState<string | null>(
     initialRoute.episodeId ?? null
   )
-  const [referenceVideos, setReferenceVideos] =
-    React.useState<ReferenceVideo[]>(INITIAL_REFERENCE_VIDEOS)
-  const [candidateVideos, setCandidateVideos] = React.useState<CandidateVideoItem[]>(
-    isTauri ? [] : INITIAL_CANDIDATE_VIDEOS.map((c) => ({ ...c, isDemo: true }))
-  )
+  const [referenceVideos, setReferenceVideos] = React.useState<ReferenceVideo[]>([])
+  const [candidateVideos, setCandidateVideos] = React.useState<CandidateVideoItem[]>([])
   const [isSearchingCandidates, setIsSearchingCandidates] = React.useState(false)
   const [isParsingUrl, setIsParsingUrl] = React.useState(false)
   const [candidateError, setCandidateError] = React.useState<string | null>(null)
@@ -169,64 +150,17 @@ export function useAppStore() {
   const [styleProgress, setStyleProgress] = React.useState<StyleProgressEvent | null>(null)
   const [styleError, setStyleError] = React.useState<string | null>(null)
   const [styleErrorCode, setStyleErrorCode] = React.useState<string | null>(null)
-  const [crawlTasks, setCrawlTasks] = React.useState<CrawlTaskItem[]>(INITIAL_CRAWL_TASKS)
-  const [chapters, setChapters] = React.useState<WorkbenchChapter[]>(() =>
-    recomputeEdl(INITIAL_CHAPTERS)
-  )
+  const [crawlTasks, setCrawlTasks] = React.useState<CrawlTaskItem[]>([])
+  const [chapters, setChapters] = React.useState<WorkbenchChapter[]>([])
   const [edlPast, setEdlPast] = React.useState<WorkbenchChapter[][]>([])
   const [edlFuture, setEdlFuture] = React.useState<WorkbenchChapter[][]>([])
   const chaptersRef = React.useRef(chapters)
   chaptersRef.current = chapters
-  const [workbenchScripts, setWorkbenchScripts] =
-    React.useState<WorkbenchScriptLine[]>(INITIAL_WORKBENCH_SCRIPTS)
-  const [voiceSegments, setVoiceSegments] =
-    React.useState<VoiceoverSegment[]>(INITIAL_VOICEOVER_SEGMENTS)
-  const [batchTasks, setBatchTasks] = React.useState<BatchTaskItem[]>(
-    isTauri ? [] : INITIAL_BATCH_TASKS.map((t) => ({ ...t, isDemo: true }))
-  )
-  const [settings, setSettings] = React.useState<AppSettings>(INITIAL_SETTINGS)
-  const [cliQuotas, setCliQuotas] = React.useState<CliQuotasResponse | null>(() =>
-    isTauri
-      ? null
-      : {
-          codex: {
-            status: 'ok',
-            plan: 'plus',
-            email: null,
-            groups: [
-              {
-                name: 'Codex',
-                buckets: [
-                  {
-                    id: 'demo-codex-5h',
-                    name: '5h',
-                    window: '5h',
-                    remainingPercent: 93,
-                    resetTime: String(Math.floor(Date.now() / 1000) + 3 * 3600),
-                  },
-                  {
-                    id: 'demo-codex-week',
-                    name: '本周',
-                    window: '本周',
-                    remainingPercent: 59,
-                    resetTime: String(Math.floor(Date.now() / 1000) + 5 * 86400),
-                  },
-                ],
-              },
-            ],
-            fetchedAt: new Date().toISOString(),
-            message: '浏览器预览模式演示数据；请在 Tauri 桌面端实时查询本机 Codex CLI。',
-          },
-          gemini: {
-            status: 'unauthenticated',
-            plan: null,
-            email: null,
-            groups: [],
-            fetchedAt: new Date().toISOString(),
-            message: '浏览器预览模式演示状态（AGY 未登录）；桌面端将实时调用 agy usage --json。',
-          },
-        }
-  )
+  const [workbenchScripts, setWorkbenchScripts] = React.useState<WorkbenchScriptLine[]>([])
+  const [voiceSegments, setVoiceSegments] = React.useState<VoiceoverSegment[]>([])
+  const [batchTasks, setBatchTasks] = React.useState<BatchTaskItem[]>([])
+  const [settings, setSettings] = React.useState<AppSettings>(() => createDefaultSettings())
+  const [cliQuotas, setCliQuotas] = React.useState<CliQuotasResponse | null>(null)
   const [quotasLoading, setQuotasLoading] = React.useState(false)
   const [toast, setToast] = React.useState<ToastNotice | null>(null)
   const routeRef = React.useRef(initialRoute)
@@ -861,12 +795,12 @@ export function useAppStore() {
     }
   }, [applyModelsResponse, isTauri, loadProjectScopedData, notify, refreshModels])
 
-  const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? INITIAL_PROJECTS[0]
-  const activeCategory = categories.find((c) => c.id === activeCategoryId) ?? categories[0] ?? INITIAL_CATEGORIES[0]
+  const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? null
+  const activeCategory = categories.find((c) => c.id === activeCategoryId) ?? categories[0] ?? null
 
   const categoryEpisodes = React.useMemo(
-    () => episodes.filter((ep) => ep.categoryId === activeCategory.id),
-    [episodes, activeCategory.id]
+    () => (activeCategory ? episodes.filter((ep) => ep.categoryId === activeCategory.id) : []),
+    [episodes, activeCategory]
   )
 
   const selectProject = (id: string) => {
@@ -887,7 +821,7 @@ export function useAppStore() {
         id: `proj-${Date.now()}`,
         name,
         group: 'recent',
-        avatar: '/images/cat-docu.webp',
+        avatar: '',
         budgetUsed: 0,
         budgetLimit: settings.episodeBudgetLimit,
       }
@@ -956,7 +890,7 @@ export function useAppStore() {
         styleVersion: 'v1.0',
         totalViews: '0',
         avgCompletion: '--',
-        cover: '/images/cat-docu.webp',
+        cover: '',
       }
       setCategories((prev) => [...prev, created])
       notify(`已新建分类「${cleanName}」`)
@@ -1261,7 +1195,7 @@ export function useAppStore() {
       tier: 'high',
       tierLabel: `${score}分 · 待分析纳入`,
       included: true,
-      thumbnail: '/images/train-banner.webp',
+      thumbnail: '',
       reason: '用户本地上传参考样本，待本地模型完成镜头节奏与构图评分。',
     }
     setReferenceVideos((prev) => [created, ...prev])
@@ -1406,7 +1340,7 @@ export function useAppStore() {
           dedupHint: '去重检测通过（演示数据）',
           summary: `根据关键词「${trimmed}」检索到的演示候选。`,
           sourceUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(trimmed)}`,
-          thumbnail: '/images/yt-truck.webp',
+          thumbnail: '',
           addedToPool: false,
           isDemo: true,
         }
@@ -1469,7 +1403,7 @@ export function useAppStore() {
           dedupHint: '演示数据 · 仅拉取视频画面',
           summary: `来源链接：${trimmed}`,
           sourceUrl: trimmed,
-          thumbnail: '/images/train-banner.webp',
+          thumbnail: '',
           addedToPool: false,
           isDemo: true,
         }
@@ -2239,7 +2173,7 @@ export function useAppStore() {
         durationSec: 4.1,
         tone: '温暖治愈',
         originalityPassed: true,
-        thumbnail: '/images/vlog-4.webp',
+        thumbnail: '',
       },
     ])
     notify('已添加新的文案分段')
@@ -2941,7 +2875,7 @@ export function useAppStore() {
       | 'cc'
       | 'restricted'
       | undefined) ??
-    'cc'
+    'unknown'
 
   return {
     isTauri,

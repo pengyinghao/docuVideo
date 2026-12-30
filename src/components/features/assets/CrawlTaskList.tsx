@@ -23,6 +23,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui'
+import { MediaThumb } from '@/components/shared/MediaThumb'
 import type { CategoryItem, CrawlTaskItem, CrawlTaskStatus } from '@/types/app'
 
 interface CrawlTaskListProps {
@@ -77,16 +78,10 @@ export function CrawlTaskList({
 }: CrawlTaskListProps) {
   const [filter, setFilter] = React.useState<'all' | CrawlTaskStatus>('all')
 
-  const collectionOptions = React.useMemo(() => {
-    if (categories.length > 0) {
-      return categories.map((c) => ({ id: c.id, name: c.name }))
-    }
-    return [
-      { id: 'cat-truck', name: '巴铁维修' },
-      { id: 'cat-docu', name: '纪录片' },
-      { id: 'cat-africa', name: '非洲道路' },
-    ]
-  }, [categories])
+  const collectionOptions = React.useMemo(
+    () => categories.map((c) => ({ id: c.id, name: c.name })),
+    [categories]
+  )
 
   const filtered = React.useMemo(
     () => (filter === 'all' ? tasks : tasks.filter((t) => t.status === filter)),
@@ -160,12 +155,11 @@ export function CrawlTaskList({
               }`}
             >
               <div className="flex min-w-[260px] items-center gap-3.5">
-                <img
+                <MediaThumb
                   src={task.thumbnail}
                   alt={task.title}
-                  loading="lazy"
-                  decoding="async"
                   className="h-12 w-20 shrink-0 rounded-xl object-cover ring-1 ring-[#ddebe4]"
+                  iconClassName="h-4 w-4"
                 />
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">

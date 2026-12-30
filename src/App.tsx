@@ -236,9 +236,7 @@ export function App() {
             onStartPoolCrawl={store.startPoolCrawl}
             onRetryCrawl={store.retryCrawl}
             onSendToWorkbench={(task) => {
-              store.markCrawlTaskUsed(task.id)
-              store.notify(`已基于「${task.title}」创建解说工作台`)
-              store.setActivePage('workbench')
+              void store.openWorkbenchMaterial(task.id)
             }}
             onManualUpload={store.manualUploadCrawl}
             onImportLocal={store.importNewLocalMaterial}
@@ -284,6 +282,25 @@ export function App() {
               Boolean(store.activeMaterial?.filePath) &&
               store.activeMaterial!.filePath!.startsWith('/demo/')
             }
+            workbenchMaterials={store.workbenchMaterials}
+            addablePoolMaterials={store.addablePoolMaterials}
+            isWorkbenchLoading={store.isWorkbenchLoading}
+            workbenchLoadError={store.workbenchLoadError}
+            analyzeError={store.activeWorkbenchAnalyzeError}
+            analyzeProgress={
+              store.batchTasks.find(
+                (t) =>
+                  t.materialId === store.activeMaterialId &&
+                  t.stage === 'vision' &&
+                  (t.status === 'vision' || t.status === 'queued')
+              )?.progress ?? null
+            }
+            onSelectMaterial={(id) => void store.openWorkbenchMaterial(id)}
+            onAddMaterials={store.addMaterialsToWorkbench}
+            onGetMaterialRelatedCounts={store.getMaterialRelatedCounts}
+            onDeleteMaterial={store.deleteMaterial}
+            onImportLocal={() => void store.importNewLocalMaterial()}
+            onGoPool={() => store.setActivePage('style-training', 'pool')}
             styleVersion={
               store.styleProfiles.find((p) => p.status === 'published')?.version ??
               store.activeProject?.styleVersion
@@ -314,7 +331,10 @@ export function App() {
             onGenerateSegmentVoice={store.generateSegmentVoiceTask}
             onReanalyze={store.triggerWorkbenchAnalyze}
             isAnalyzing={store.batchTasks.some(
-              (t) => t.stage === 'vision' && (t.status === 'vision' || t.status === 'queued')
+              (t) =>
+                t.materialId === store.activeMaterialId &&
+                t.stage === 'vision' &&
+                (t.status === 'vision' || t.status === 'queued')
             )}
             onUndo={store.undoEdl}
             onRedo={store.redoEdl}

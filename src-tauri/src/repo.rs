@@ -5860,6 +5860,112 @@ impl Repository {
         Ok(items)
     }
 
+    pub fn list_all_style_profiles(&self) -> AppResult<Vec<StyleProfile>> {
+        let conn = self.db.lock()?;
+        let sql = format!(
+            "SELECT {STYLE_PROFILE_SELECT_COLS} FROM style_profiles ORDER BY project_id ASC, version DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut items = Vec::new();
+        for row in stmt.query_map([], map_style_profile)? {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    pub fn update_style_profile_source_videos(
+        &self,
+        profile_id: &str,
+        source_videos: &[String],
+    ) -> AppResult<()> {
+        let json = serde_json::to_string(source_videos)
+            .map_err(|e| AppError::internal(format!("Failed to serialize source_videos: {e}")))?;
+        let count = source_videos.len() as i64;
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE style_profiles SET source_videos_json = ?1, sample_count = ?2 WHERE id = ?3",
+            params![json, count, profile_id],
+        )?;
+        Ok(())
+    }
+
+    /// Removes any matching paths from `style_profiles.source_videos_json` (optionally scoped to `project_id`),
+    /// returning how many profile rows were updated.
+    pub fn remove_paths_from_style_profiles(
+        &self,
+        project_id: Option<&str>,
+        paths_to_remove: &[String],
+    ) -> AppResult<usize> {
+        let targets: std::collections::HashSet<String> = paths_to_remove
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let target_canons: std::collections::HashSet<String> = targets
+            .iter()
+            .filter_map(|p| std::fs::canonicalize(p).ok().map(|c| c.display().to_string()))
+            .collect();
+
+        let profiles = match project_id {
+            Some(pid) => self.list_style_profiles(pid)?,
+            None => self.list_all_style_profiles()?,
+        };
+        let mut updated = 0usize;
+        for prof in profiles {
+            let filtered: Vec<String> = prof
+                .source_videos
+                .iter()
+                .filter(|raw| {
+                    let trimmed = raw.trim();
+                    if targets.contains(trimmed) {
+                        return false;
+                    }
+                    if let Ok(canon) = std::fs::canonicalize(trimmed) {
+                        if target_canons.contains(&canon.display().to_string()) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .cloned()
+                .collect();
+            if filtered.len() != prof.source_videos.len() {
+                self.update_style_profile_source_videos(&prof.id, &filtered)?;
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
+
+    pub fn is_file_path_referenced_by_any_style_profile(
+        &self,
+        file_path: &str,
+    ) -> AppResult<bool> {
+        let target = file_path.trim();
+        let target_canon = std::fs::canonicalize(target)
+            .ok()
+            .map(|c| c.display().to_string());
+        for prof in self.list_all_style_profiles()? {
+            for raw in prof.source_videos {
+                let trimmed = raw.trim();
+                if trimmed == target {
+                    return Ok(true);
+                }
+                if let Some(ref tc) = target_canon {
+                    if let Ok(canon) = std::fs::canonicalize(trimmed) {
+                        if &canon.display().to_string() == tc {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub fn get_latest_style_profile(&self, project_id: &str) -> AppResult<Option<StyleProfile>> {
         let conn = self.db.lock()?;
         let sql = format!(

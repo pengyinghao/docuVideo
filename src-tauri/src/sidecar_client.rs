@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::model_manager::ModelsListResponse;
+use crate::models::CandidatePreviewResult;
 use crate::repo::validate_loopback_http_url;
 use crate::sidecar::{SidecarHealth, SidecarManager};
 
@@ -85,6 +86,7 @@ pub struct SidecarClient {
     base_url: String,
     token: String,
     http: reqwest::Client,
+    preview_http: reqwest::Client,
     stream_http: reqwest::Client,
 }
 
@@ -100,6 +102,13 @@ impl SidecarClient {
             .build()
             .map_err(|e| AppError::internal(format!("Failed to build sidecar HTTP client: {e}")))?;
 
+        let preview_http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| AppError::internal(format!("Failed to build sidecar preview HTTP client: {e}")))?;
+
         let stream_http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .no_proxy()
@@ -111,6 +120,7 @@ impl SidecarClient {
             base_url: base,
             token: token.into(),
             http,
+            preview_http,
             stream_http,
         })
     }
@@ -166,6 +176,82 @@ impl SidecarClient {
         resp.json::<ModelsListResponse>()
             .await
             .map_err(|e| AppError::sidecar_unavailable(format!("Invalid /models JSON: {e}")))
+    }
+
+    pub async fn resolve_preview(
+        &self,
+        video_id: Option<&str>,
+        url: Option<&str>,
+        max_height: Option<u32>,
+    ) -> AppResult<CandidatePreviewResult> {
+        let vid = video_id.map(str::trim).filter(|s| !s.is_empty());
+        let src = url.map(str::trim).filter(|s| !s.is_empty());
+        if vid.is_none() && src.is_none() {
+            return Err(AppError::new(
+                ErrorCode::BadRequest,
+                "需要提供视频 ID 或视频链接才能解析播放地址",
+            ));
+        }
+        let endpoint = format!("{}/preview", self.base_url);
+        let mut body = serde_json::Map::new();
+        // Prefer the canonical 11-char videoId when available so playlist/extra query params in
+        // sourceUrl (e.g. `&list=...`) never cause the sidecar's single-video URL validator to reject.
+        let valid_vid = vid.filter(|v| {
+            v.len() == 11
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        });
+        if let Some(v) = valid_vid {
+            body.insert("videoId".to_string(), serde_json::json!(v));
+        } else {
+            if let Some(v) = vid {
+                body.insert("videoId".to_string(), serde_json::json!(v));
+            }
+            if let Some(u) = src {
+                body.insert("url".to_string(), serde_json::json!(u));
+            }
+        }
+        if let Some(h) = max_height {
+            body.insert("maxHeight".to_string(), serde_json::json!(h));
+        }
+        let resp = self
+            .preview_http
+            .post(&endpoint)
+            .header(SIDECAR_TOKEN_HEADER, &self.token)
+            .header("Content-Type", "application/json")
+            .json(&serde_json::Value::Object(body))
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    AppError::new(
+                        ErrorCode::ProcessTimeout,
+                        format!("解析视频播放流超时：{e}"),
+                    )
+                } else {
+                    AppError::sidecar_unavailable(format!("无法连接视频预览接口 /preview：{e}"))
+                }
+            })?;
+
+        if !resp.status().is_success() {
+            return Err(parse_http_error(resp).await);
+        }
+
+        let parsed = resp
+            .json::<CandidatePreviewResult>()
+            .await
+            .map_err(|e| AppError::sidecar_unavailable(format!("无效的 /preview 响应：{e}")))?;
+        let trimmed_stream = parsed.stream_url.trim();
+        if !trimmed_stream.starts_with("https://") {
+            return Err(AppError::new(
+                ErrorCode::IngestFailed,
+                "预览服务返回了无效的视频流地址（仅允许 HTTPS）",
+            ));
+        }
+        Ok(CandidatePreviewResult {
+            stream_url: trimmed_stream.to_string(),
+            ..parsed
+        })
     }
 
     pub async fn submit_task(

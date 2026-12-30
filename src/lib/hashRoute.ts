@@ -57,7 +57,7 @@ export function parseHashRoute(rawHash: string): RouteState {
     projectId: params.get('project') || undefined,
     categoryId: params.get('category') || undefined,
     episodeId: params.get('episode') || undefined,
-    materialId: params.get('material') || undefined,
+    materialId: params.get('material') || params.get('materialId') || undefined,
     tab,
   }
 }

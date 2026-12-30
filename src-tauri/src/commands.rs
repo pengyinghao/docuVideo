@@ -506,6 +506,29 @@ pub async fn cancel_similar_youtube_search(
         .await
 }
 
+#[tauri::command]
+pub async fn resolve_candidate_preview(
+    state: State<'_, AppState>,
+    video_id: Option<String>,
+    source_url: Option<String>,
+    max_height: Option<u32>,
+) -> AppResult<crate::models::CandidatePreviewResult> {
+    state
+        .executor
+        .resolve_candidate_preview(video_id.as_deref(), source_url.as_deref(), max_height)
+        .await
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> AppResult<()> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err(crate::error::AppError::validation("仅允许在浏览器打开 http/https 链接"));
+    }
+    open::that_detached(trimmed)
+        .map_err(|e| crate::error::AppError::io(format!("无法打开外部浏览器：{e}")))
+}
+
 // ---------------------------------------------------------------------------
 // Native File Picker (rfd) — shared by reference video, BGM, and cover selection
 // ---------------------------------------------------------------------------
@@ -1389,6 +1412,7 @@ pub fn spawn_post_start_reconcile(exec: crate::executor::TaskExecutor) {
                 if client.health(1000).await.is_ok() {
                     let _ = exec.reconcile_running_tasks().await;
                     let _ = exec.sync_voices_from_sidecar().await;
+                    let _ = exec.backfill_missing_material_thumbnails().await;
                     let _ = exec.run_dispatch_cycle().await;
                     break;
                 }

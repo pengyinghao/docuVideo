@@ -5207,8 +5207,11 @@ async fn test_search_similar_youtube_with_stub_sidecar() {
     let vid4 = src_dir.join("seed_four.mp4");
     let vid5 = src_dir.join("seed_five.mp4");
     let vid6 = src_dir.join("seed_six.mp4");
-    for v in [&vid1, &vid2, &vid_style, &vid3, &vid4, &vid5, &vid6] {
-        std::fs::write(v, b"fake-video-bytes-for-stub").unwrap();
+    for (idx, v) in [&vid1, &vid2, &vid_style, &vid3, &vid4, &vid5, &vid6]
+        .into_iter()
+        .enumerate()
+    {
+        std::fs::write(v, format!("fake-video-bytes-for-stub-{idx}")).unwrap();
     }
     let bad_ext = src_dir.join("notes.txt");
     std::fs::write(&bad_ext, b"not a video").unwrap();
@@ -6581,4 +6584,515 @@ async fn test_search_similar_youtube_auto_collects_over_5_and_skipped_seeds() {
     assert!(res.used_seed_summary.as_deref().unwrap_or("").contains("跳过 1"));
 
     stub.abort();
+}
+
+#[test]
+fn test_sha256_and_managed_media_path_helpers() {
+    use docuvideo_lib::executor::{compute_file_sha256_hex, is_managed_media_path};
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("abc.bin");
+    std::fs::write(&f, b"abc").unwrap();
+    assert_eq!(
+        compute_file_sha256_hex(&f).as_deref(),
+        Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    );
+
+    let proj_media = tmp.path().join("projects").join("proj-batie").join("media");
+    let proj_imports = tmp.path().join("projects").join("proj-batie").join("imports");
+    let legacy_refs = tmp.path().join("imports").join("references");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&proj_media).unwrap();
+    std::fs::create_dir_all(&proj_imports).unwrap();
+    std::fs::create_dir_all(&legacy_refs).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let p1 = proj_media.join("a.mp4");
+    let p2 = proj_imports.join("b.mp4");
+    let p3 = legacy_refs.join("c.mp4");
+    let p4 = outside.join("d.mp4");
+    std::fs::write(&p1, b"1").unwrap();
+    std::fs::write(&p2, b"2").unwrap();
+    std::fs::write(&p3, b"3").unwrap();
+    std::fs::write(&p4, b"4").unwrap();
+
+    assert!(is_managed_media_path(tmp.path(), &std::fs::canonicalize(&p1).unwrap()));
+    assert!(is_managed_media_path(tmp.path(), &std::fs::canonicalize(&p2).unwrap()));
+    assert!(is_managed_media_path(tmp.path(), &std::fs::canonicalize(&p3).unwrap()));
+    assert!(!is_managed_media_path(tmp.path(), &std::fs::canonicalize(&p4).unwrap()));
+}
+
+#[tokio::test]
+async fn test_reconcile_legacy_refs_and_delete_material_cleans_profile_and_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::open_in_dir(tmp.path()).unwrap();
+    seed_demo_data(&db).unwrap();
+    let repo = Repository::new(db);
+    let tasks = TaskService::new(repo.clone(), Arc::new(RecordingEmitter::new()));
+    let exec = TaskExecutor::new(repo.clone(), tasks, tmp.path().to_path_buf(), "tok".to_string());
+
+    let proj_media = tmp.path().join("projects").join("proj-batie").join("media");
+    let refs_dir = tmp.path().join("imports").join("references");
+    std::fs::create_dir_all(&proj_media).unwrap();
+    std::fs::create_dir_all(&refs_dir).unwrap();
+
+    let mat_file = proj_media.join("mat-local-001.mp4");
+    let dup_ref_file = refs_dir.join("mat-local-001-copy.mp4");
+    let unique_ref_file = refs_dir.join("legacy-unique.mp4");
+    std::fs::write(&mat_file, b"identical-video-bytes-001").unwrap();
+    std::fs::write(&dup_ref_file, b"identical-video-bytes-001").unwrap();
+    std::fs::write(&unique_ref_file, b"unique-legacy-video-bytes-999").unwrap();
+
+    let mat = repo
+        .add_material_to_pool(AddMaterialInput {
+            project_id: "proj-batie".to_string(),
+            category_id: None,
+            episode_id: None,
+            source_url: "local://mat-001".to_string(),
+            title: "项目原视频1".to_string(),
+            duration_sec: Some(42.0),
+            thumbnail: None,
+            status: Some(MaterialStatus::Ready),
+            rights_status: Some(RightsStatus::Authorized),
+            file_path: Some(mat_file.display().to_string()),
+            metadata: None,
+        })
+        .unwrap();
+
+    // Save a style profile pointing to both the duplicate copy and the unique legacy reference
+    let prof = repo
+        .save_style_profile(
+            "proj-batie",
+            serde_json::json!({"pacing": 70}),
+            serde_json::json!({"sampleCount": 2}),
+            0.7,
+            "heuristic",
+            vec![],
+            vec![],
+            vec![
+                dup_ref_file.display().to_string(),
+                unique_ref_file.display().to_string(),
+            ],
+        )
+        .unwrap();
+
+    // 1. Reconcile rewrites duplicate copy -> material real path, deletes duplicate file,
+    //    and promotes unique legacy reference to a real ready material.
+    let report = exec.reconcile_legacy_style_references(None).unwrap();
+    assert_eq!(report.rewritten_profiles_count, 1);
+    assert_eq!(report.deduplicated_refs_count, 1);
+    assert_eq!(report.created_materials_count, 1);
+    assert!(!dup_ref_file.exists(), "duplicate reference copy must be deleted");
+    assert!(mat_file.exists(), "real project material file must stay intact");
+    assert!(unique_ref_file.exists(), "unique legacy ref file must stay intact");
+
+    let updated_prof = repo.get_style_profile(&prof.id).unwrap();
+    assert_eq!(
+        updated_prof.source_videos,
+        vec![
+            mat_file.display().to_string(),
+            unique_ref_file.display().to_string(),
+        ]
+    );
+
+    let mats_after = repo.list_materials(Some("proj-batie"), None).unwrap();
+    let promoted = mats_after
+        .iter()
+        .find(|m| m.file_path.as_deref() == Some(unique_ref_file.to_str().unwrap()))
+        .expect("unique legacy ref should be promoted to materials");
+    assert_eq!(promoted.status, MaterialStatus::Ready);
+    assert!(promoted.fingerprint.as_deref().unwrap_or("").starts_with("sha256:"));
+
+    // 2. Idempotency: second run is a complete no-op
+    let report2 = exec.reconcile_legacy_style_references(None).unwrap();
+    assert_eq!(report2.rewritten_profiles_count, 0);
+    assert_eq!(report2.created_materials_count, 0);
+    assert!(report2.deleted_duplicate_files.is_empty());
+
+    // 3. Re-introduce an orphaned duplicate copy in imports/references/ and delete material:
+    //    delete_material MUST remove the project media file, the orphaned duplicate, AND clean profile refs.
+    let orphan_dup = refs_dir.join("orphan-dup.mp4");
+    std::fs::write(&orphan_dup, b"identical-video-bytes-001").unwrap();
+    let del_res = exec.delete_material(&mat.id, true, false).await.unwrap();
+    assert!(!mat_file.exists(), "projects/<proj>/media file must be deleted");
+    assert!(!orphan_dup.exists(), "same-content orphan reference file must be deleted");
+    assert!(del_res.deleted_files.len() >= 2);
+    let prof_after_del = repo.get_style_profile(&prof.id).unwrap();
+    assert_eq!(prof_after_del.source_videos, vec![unique_ref_file.display().to_string()]);
+}
+
+#[tokio::test]
+async fn test_search_similar_youtube_deduplicates_identical_content_paths() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::open_in_dir(tmp.path()).unwrap();
+    seed_demo_data(&db).unwrap();
+    let repo = Repository::new(db);
+    let tasks = TaskService::new(repo.clone(), Arc::new(RecordingEmitter::new()));
+
+    let proj_media = tmp.path().join("projects").join("proj-batie").join("media");
+    let refs_dir = tmp.path().join("imports").join("references");
+    std::fs::create_dir_all(&proj_media).unwrap();
+    std::fs::create_dir_all(&refs_dir).unwrap();
+    let f1 = proj_media.join("real.mp4");
+    let f2 = refs_dir.join("dup.mp4");
+    let f3 = proj_media.join("other.mp4");
+    std::fs::write(&f1, b"same-content-abc").unwrap();
+    std::fs::write(&f2, b"same-content-abc").unwrap();
+    std::fs::write(&f3, b"different-content-xyz").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let received_counts = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+    let rc_clone = received_counts.clone();
+    let stub = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let rc_clone = rc_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("POST /tasks") {
+                    if let Some(idx) = req.find("\r\n\r\n") {
+                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&req[idx + 4..]) {
+                            let cnt = json
+                                .get("payload")
+                                .and_then(|p| p.get("referencePaths"))
+                                .and_then(|r| r.as_array())
+                                .map(|a| a.len())
+                                .unwrap_or(0);
+                            rc_clone.lock().unwrap().push(cnt);
+                        }
+                    }
+                    let resp = serde_json::json!({
+                        "taskId": "dedup-task",
+                        "kind": "ingest.findSimilar",
+                        "status": "queued",
+                        "stage": "queued",
+                        "progress": 0,
+                        "seq": 0
+                    })
+                    .to_string();
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                resp.len(),
+                                resp
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                } else if first_line.starts_with("GET /tasks/") {
+                    let evt = serde_json::json!({
+                        "taskId": "dedup-task",
+                        "seq": 1,
+                        "status": "completed",
+                        "stage": "done",
+                        "progress": 100,
+                        "result": { "candidates": [], "queries": [], "method": "heuristic", "notes": [] }
+                    })
+                    .to_string()
+                        + "\n";
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\n\r\n{}",
+                                evt.len(),
+                                evt
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    let exec = TaskExecutor::new(repo, tasks, tmp.path().to_path_buf(), "tok".to_string())
+        .with_base_url(base_url);
+    let _ = exec
+        .search_similar_youtube(
+            Some(&[
+                f1.display().to_string(),
+                f2.display().to_string(),
+                f3.display().to_string(),
+            ]),
+            None,
+            None,
+            None,
+            None,
+            Some("proj-batie"),
+            Some(false),
+            Some(5),
+            None,
+            Some(false),
+            Some(true),
+            Some(false),
+            Some("dedup-task"),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+    // f1 and f2 have identical bytes so only 2 distinct seeds are sent to sidecar
+    assert_eq!(received_counts.lock().unwrap().clone(), vec![2]);
+    stub.abort();
+}
+
+#[tokio::test]
+async fn test_resolve_candidate_preview_happy_path_and_errors() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::open_in_dir(tmp.path()).unwrap();
+    seed_demo_data(&db).unwrap();
+    let repo = Repository::new(db);
+    let tasks = TaskService::new(repo.clone(), Arc::new(RecordingEmitter::new()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let stub = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = req.find("\r\n\r\n").map(|i| &req[i + 4..]).unwrap_or("");
+                if body.contains("BAD_HTTP") {
+                    let resp = serde_json::json!({
+                        "videoId": "BAD_HTTP",
+                        "streamUrl": "http://insecure.example/video.mp4"
+                    })
+                    .to_string();
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                resp.len(),
+                                resp
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                } else if body.contains("UNAVAIL") {
+                    let resp = serde_json::json!({
+                        "code": "INGEST_UNAVAILABLE",
+                        "message": "Video is private"
+                    })
+                    .to_string();
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                resp.len(),
+                                resp
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                } else {
+                    let resp = serde_json::json!({
+                        "videoId": "dQw4w9WgXcQ",
+                        "streamUrl": "https://rr1---sn-test.googlevideo.com/videoplayback?itag=22",
+                        "durationSec": 212.0,
+                        "formatId": "22",
+                        "height": 720,
+                        "ext": "mp4"
+                    })
+                    .to_string();
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                resp.len(),
+                                resp
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    let exec = TaskExecutor::new(repo, tasks, tmp.path().to_path_buf(), "tok".to_string())
+        .with_base_url(base_url);
+
+    let ok = exec
+        .resolve_candidate_preview(Some("dQw4w9WgXcQ"), Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), Some(720))
+        .await
+        .unwrap();
+    assert_eq!(ok.video_id, "dQw4w9WgXcQ");
+    assert_eq!(ok.height, Some(720));
+    assert!(ok.stream_url.starts_with("https://"));
+
+    let insecure_err = exec
+        .resolve_candidate_preview(Some("BAD_HTTP"), None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(insecure_err.code, ErrorCode::IngestFailed);
+
+    let unavail_err = exec
+        .resolve_candidate_preview(Some("UNAVAIL"), None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(unavail_err.code, ErrorCode::IngestUnavailable);
+
+    let empty_err = exec
+        .resolve_candidate_preview(None, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(empty_err.code, ErrorCode::BadRequest);
+
+    stub.abort();
+}
+
+#[test]
+fn test_multiple_used_materials_have_isolated_workbench_segments_and_scripts() {
+    use docuvideo_lib::state_machine::validate_material_transition;
+
+    // State machine must allow ready->used, used->used, and used->ready without global uniqueness.
+    validate_material_transition(MaterialStatus::Ready, MaterialStatus::Used).unwrap();
+    validate_material_transition(MaterialStatus::Used, MaterialStatus::Used).unwrap();
+    validate_material_transition(MaterialStatus::Used, MaterialStatus::Ready).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::open_in_dir(tmp.path()).unwrap();
+    let repo = Repository::new(db);
+
+    let project = repo
+        .create_project(CreateProjectInput {
+            name: "多视频工作台测试".to_string(),
+            group_name: None,
+            avatar: None,
+            is_favorite: None,
+            budget_limit: None,
+        })
+        .unwrap();
+
+    let mat_a = repo
+        .add_material_to_pool(AddMaterialInput {
+            project_id: project.id.clone(),
+            category_id: None,
+            episode_id: None,
+            source_url: "".to_string(),
+            title: "视频 A".to_string(),
+            duration_sec: Some(60.0),
+            thumbnail: None,
+            status: Some(MaterialStatus::Ready),
+            rights_status: Some(RightsStatus::Authorized),
+            file_path: Some("/tmp/multi-a.mp4".to_string()),
+            metadata: None,
+        })
+        .unwrap();
+    let mat_b = repo
+        .add_material_to_pool(AddMaterialInput {
+            project_id: project.id.clone(),
+            category_id: None,
+            episode_id: None,
+            source_url: "".to_string(),
+            title: "视频 B".to_string(),
+            duration_sec: Some(90.0),
+            thumbnail: None,
+            status: Some(MaterialStatus::Ready),
+            rights_status: Some(RightsStatus::Authorized),
+            file_path: Some("/tmp/multi-b.mp4".to_string()),
+            metadata: None,
+        })
+        .unwrap();
+
+    // Both enter workbench (ready -> used), and re-opening used -> used is allowed.
+    let mat_a = repo
+        .update_material_status(UpdateMaterialStatusInput {
+            material_id: mat_a.id.clone(),
+            status: MaterialStatus::Used,
+            progress: Some(100),
+            error_message: None,
+        })
+        .unwrap();
+    let mat_b = repo
+        .update_material_status(UpdateMaterialStatusInput {
+            material_id: mat_b.id.clone(),
+            status: MaterialStatus::Used,
+            progress: Some(100),
+            error_message: None,
+        })
+        .unwrap();
+    let mat_a_again = repo
+        .update_material_status(UpdateMaterialStatusInput {
+            material_id: mat_a.id.clone(),
+            status: MaterialStatus::Used,
+            progress: Some(100),
+            error_message: None,
+        })
+        .unwrap();
+    assert_eq!(mat_a.status, MaterialStatus::Used);
+    assert_eq!(mat_b.status, MaterialStatus::Used);
+    assert_eq!(mat_a_again.status, MaterialStatus::Used);
+
+    let used_list = repo
+        .list_materials(Some(&project.id), Some(MaterialStatus::Used))
+        .unwrap();
+    assert_eq!(used_list.len(), 2);
+
+    // Populate independent segments and scripts for A and B.
+    let sum_a = repo
+        .apply_analysis_segments(
+            &mat_a.id,
+            &[
+                serde_json::json!({ "title": "A-段1", "srcIn": 0.0, "srcOut": 12.0, "sceneSummary": "A开场" }),
+                serde_json::json!({ "title": "A-段2", "srcIn": 12.0, "srcOut": 24.0, "sceneSummary": "A中段" }),
+            ],
+        )
+        .unwrap();
+    let sum_b = repo
+        .apply_analysis_segments(
+            &mat_b.id,
+            &[serde_json::json!({ "title": "B-段1", "srcIn": 0.0, "srcOut": 30.0, "sceneSummary": "B开场" })],
+        )
+        .unwrap();
+    assert_eq!(sum_a.segments.len(), 2);
+    assert_eq!(sum_b.segments.len(), 1);
+
+    repo.upsert_script_for_segment(&sum_a.segments[0].id, "视频 A 的独立文案")
+        .unwrap();
+    repo.upsert_script_for_segment(&sum_b.segments[0].id, "视频 B 的独立文案")
+        .unwrap();
+
+    let scripts_a = repo.list_scripts(&mat_a.id).unwrap();
+    let scripts_b = repo.list_scripts(&mat_b.id).unwrap();
+    assert_eq!(scripts_a.len(), 1);
+    assert_eq!(scripts_b.len(), 1);
+    assert_eq!(scripts_a[0].text, "视频 A 的独立文案");
+    assert_eq!(scripts_b[0].text, "视频 B 的独立文案");
+
+    // Moving A back to ready must NOT affect B's status, segments, or scripts.
+    let mat_a_ready = repo
+        .update_material_status(UpdateMaterialStatusInput {
+            material_id: mat_a.id.clone(),
+            status: MaterialStatus::Ready,
+            progress: Some(100),
+            error_message: None,
+        })
+        .unwrap();
+    assert_eq!(mat_a_ready.status, MaterialStatus::Ready);
+    assert_eq!(repo.get_material(&mat_b.id).unwrap().status, MaterialStatus::Used);
+    assert_eq!(repo.get_workbench_summary(&mat_b.id).unwrap().segments.len(), 1);
+    assert_eq!(repo.list_scripts(&mat_b.id).unwrap()[0].text, "视频 B 的独立文案");
 }

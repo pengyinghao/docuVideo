@@ -1,3 +1,4 @@
+import base64
 import json
 import shutil
 from threading import Event
@@ -75,10 +76,11 @@ def test_multiseed_model_search_and_rank(discovery, monkeypatch):
         model_calls.append(operation)
         if operation == QUERY_OPERATION:
             assert set(json.loads(message["content"])["seedIndices"]) == {0, 1}
-            assert len(images) == 6
+            assert len(images) == 4
             assert set(fields) == {"topics", "queries", "visualStyleNotes"}
             return {"topics": ["rivers"], "queries": QUERIES, "visualStyleNotes": "自然场景"}
-        assert len(images) == 4
+        assert len(images) == 3
+        assert payload["candidateContactSheet"] is True
         assert list(fields) == ["ranks"]
         return {"ranks": [{"id": row["id"], "score": 94 if row["id"] == SECOND else 61,
                            "reason": "相似的自然场景", "seedIndex": 1}
@@ -286,12 +288,12 @@ def test_candidate_and_visual_batch_caps(discovery, monkeypatch, count):
         _, message, images, _ = inference_prompt(operation, payload)
         if operation == QUERY_OPERATION:
             indices = json.loads(message["content"])["seedIndices"]
-            assert len(images) == (3 if count == 1 else 8)
+            assert len(images) == (3 if count == 1 else 4)
             assert set(indices) <= set(range(len(valid_paths)))
             assert indices[0] == 0 and max(indices) == len(valid_paths) - 1
             query_calls.append(indices)
             return {"topics": ["rivers"], "queries": QUERIES, "visualStyleNotes": "自然场景"}
-        assert len(payload["frames"]) <= 8
+        assert len(images) == payload["seedCount"] + 1 <= 5
         assert payload["seedCount"] == min(4, len(valid_paths))
         assert payload["frames"][payload["seedCount"] - 1]["seedIndex"] == len(valid_paths) - 1
         ranks.append(len(payload["candidates"]))
@@ -463,3 +465,59 @@ def test_speech_terms_avoid_overlapping_fragments():
     from docuvideo_sidecar.pipeline.similar import speech_terms
 
     assert speech_terms([{"text": "制动拉杆接回。制动拉杆接回。"}]) == ["制动拉杆", "接回"]
+
+
+@pytest.mark.parametrize(("elapsed", "timed_out", "expected_batches"), [
+    (12, False, [4, 4, 2]),
+    (64, False, [4]),
+    (12, True, [4, 4]),
+])
+def test_four_seed_ten_candidate_rank_budget(discovery, monkeypatch, elapsed, timed_out, expected_batches):
+    from docuvideo_sidecar.pipeline import similar
+
+    media, source, _ = discovery
+    jpeg = media.jpeg_at(source, 0, max_edge=320)
+    colors = [1.0] + [0.0] * 63
+    seeds = [({"durationSec": 4}, [similar.model_frame(0, jpeg, i)], [colors], False) for i in range(4)]
+    candidates = [{"id": f"video{i:06}", "title": "river", "durationSec": 4, "matchedQueries": ["river"]}
+                  for i in range(10)]
+    clock = [0]
+    monkeypatch.setattr(similar, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(similar, "thumbnail", lambda *_: (jpeg, colors))
+    calls, notes = [], []
+
+    def infer(model, operation, payload, cancel):
+        _, _, images, _ = inference_prompt(operation, payload)
+        batch = payload["candidates"]
+        assert operation == RANK_OPERATION and len(images) == 5
+        assert cancel.end - clock[0] == similar.RANK_TIMEOUT
+        calls.append(len(batch))
+        for index, encoded in enumerate(images):
+            path = source.parent / f"rank-inspect-{index}.jpg"
+            path.write_bytes(base64.b64decode(encoded))
+            info = json.loads(media.run([media.config.ffprobe, "-v", "error", "-show_streams",
+                                         "-of", "json", str(path)]))["streams"][0]
+            size = info["width"], info["height"]
+            assert max(size) <= 384
+            if index == 4:
+                assert size == (384, 384 if len(batch) > 2 else 192)
+        if timed_out and len(calls) == 2:
+            clock[0] += similar.RANK_TIMEOUT
+            check_cancel(cancel)
+        clock[0] += elapsed
+        return {"ranks": [{"id": row["id"], "score": 90, "reason": "River", "seedIndex": 3}
+                          for row in batch]}
+
+    monkeypatch.setattr(similar, "infer_with_cancel", infer)
+    result = similar.rank(media, candidates, ["river"], seeds, object(), True, source.parent, notes,
+                          lambda *_: None, similar.Deadline(None, 95), 10)
+    assert calls == expected_batches
+    first_ranks = 10 if len(calls) == 3 else 4
+    assert all(row["method"] == "vlm" and row["seedIndex"] == 3 for row in result[:first_ranks])
+    assert all(row["method"] == "heuristic" and row["confidence"] == "low" for row in result[first_ranks:])
+    if timed_out:
+        assert any("batch timed out" in note for note in notes)
+    elif first_ranks < 10:
+        assert any("reached its time budget" in note for note in notes)
+    else:
+        assert not notes

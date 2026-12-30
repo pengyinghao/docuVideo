@@ -133,7 +133,7 @@ def classify(stderr):
     message = stderr.lower()
     if "max-filesize" in message or "maximum file size" in message:
         return SidecarError("INGEST_SIZE_LIMIT", "Video exceeds the acquisition size limit")
-    if any(term in message for term in ("429", "rate limit", "too many requests")):
+    if re.search(r"\b429\b", message) or any(term in message for term in ("rate limit", "too many requests")):
         details = {"materialStatus": "waiting_upload"}
         retry_after = re.search(r"retry-after\s*[:=]\s*(\d+)", message)
         if retry_after:

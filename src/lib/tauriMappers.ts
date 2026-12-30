@@ -382,7 +382,7 @@ export function mapMaterialFromRust(m: Material): CrawlTaskItem {
     queued: '已加入素材池 · 等待抓取纯视频画面',
     crawling: '仅抓取视频画面流中（不获取源站字幕/文案）',
     'waiting-upload': m.errorMessage ?? '源站触发风控，等待本地手动上传视频文件',
-    ready: '纯画面已就绪，可创建解说工作台',
+    ready: '纯画面已就绪，可加入工作台制作',
     used: '已送入解说配音工作台制作中',
     discarded: '已标记废弃（终态不可恢复）',
     failed: m.errorMessage ? `抓取失败：${m.errorMessage}` : '抓取失败，请重试或手动上传',

@@ -2155,3 +2155,30 @@ pub struct ClearTaskHistoryResult {
     pub deleted_events_count: usize,
     pub skipped_budget_settled_count: usize,
 }
+
+/// Resolved progressive stream URL for previewing a YouTube candidate (via sidecar `POST /preview`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidatePreviewResult {
+    pub video_id: String,
+    pub stream_url: String,
+    #[serde(default)]
+    pub duration_sec: Option<f64>,
+    #[serde(default)]
+    pub format_id: Option<String>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub ext: Option<String>,
+}
+
+/// Summary of idempotent reconciliation of legacy `<data_dir>/imports/references/` entries.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyRefReconcileReport {
+    pub rewritten_profiles_count: usize,
+    pub deduplicated_refs_count: usize,
+    pub created_materials_count: usize,
+    pub deleted_duplicate_files: Vec<String>,
+    pub skipped_missing_count: usize,
+}

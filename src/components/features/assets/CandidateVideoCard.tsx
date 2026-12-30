@@ -1,11 +1,15 @@
+import * as React from 'react'
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Eye,
   Flame,
   Info,
   Loader2,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -39,6 +43,7 @@ interface CandidateVideoCardProps {
   onSwitchToPool: () => void
   onResetSimilar?: () => void
   onShowCreatedCandidates?: () => void
+  onPreviewCandidate?: (candidate: CandidateVideoItem) => void
 }
 
 function rightsBadge(status: CandidateVideoItem['rightsStatus']) {
@@ -107,7 +112,10 @@ export function CandidateVideoCard({
   onSwitchToPool,
   onResetSimilar,
   onShowCreatedCandidates,
+  onPreviewCandidate,
 }: CandidateVideoCardProps) {
+  const [showSeedDetails, setShowSeedDetails] = React.useState(false)
+  const [showTechDetails, setShowTechDetails] = React.useState(false)
   const isSimilarMode = mode === 'similar'
   const methodMeta = similarResult ? describeSimilarMethod(similarResult.method) : null
   const usedFallbackBanner = Boolean(similarResult?.usedFallback || methodMeta?.isHeuristic)
@@ -185,8 +193,51 @@ export function CandidateVideoCard({
             </div>
           )}
 
-          {seedReferences.length > 0 && (
-            <div className="space-y-1.5">
+          {/* Compact one-line summary; reference seed cards & technical notes are collapsed by default */}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#35515e]">
+            <div className="flex flex-wrap items-center gap-2">
+              {seedReferences.length > 0 && (
+                <span className="font-medium tabular-nums">
+                  参考 <strong>{seedReferences.length}</strong> 条项目视频
+                </span>
+              )}
+              {similarResult.queries.length > 0 && (
+                <span className="inline-flex items-center gap-1 text-[#5a7280] tabular-nums">
+                  <Tag className="h-3 w-3 text-[#0e9f8a]" />
+                  生成 <strong>{similarResult.queries.length}</strong> 个检索词
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {(seedReferences.length > 0 || similarResult.queries.length > 0) && (
+                <button
+                  type="button"
+                  onClick={() => setShowSeedDetails((v) => !v)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-[#0a7c6b] hover:bg-[#e6f7f1]"
+                >
+                  {showSeedDetails ? (
+                    <ChevronUp className="h-3 w-3" />
+                  ) : (
+                    <ChevronDown className="h-3 w-3" />
+                  )}
+                  {showSeedDetails ? '收起参考摘要' : '展开参考与检索词'}
+                </button>
+              )}
+              {similarResult.notes.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowTechDetails((v) => !v)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-[#5a7280] hover:bg-[#ebf3ef]"
+                >
+                  <Info className="h-3 w-3" />
+                  {showTechDetails ? '收起技术详情' : '技术详情'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {showSeedDetails && seedReferences.length > 0 && (
+            <div className="space-y-1.5 border-t border-[#e0efe8] pt-2.5">
               <div className="text-[11px] font-semibold text-[#46616e]">
                 本次参考种子（{seedReferences.length} 条）
               </div>
@@ -227,23 +278,7 @@ export function CandidateVideoCard({
             </div>
           )}
 
-          {similarResult.reference.framePaths &&
-            similarResult.reference.framePaths.length > 1 && (
-              <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
-                {similarResult.reference.framePaths.slice(0, 4).map((fp, i) => (
-                  <MediaThumb
-                    key={`${fp}-${i}`}
-                    src={fp}
-                    alt={`参考关键帧 ${i + 1}`}
-                    className="h-14 w-24 shrink-0 rounded-lg border border-[#d6ebe2] object-cover"
-                    placeholderClassName="from-[#1b333f] to-[#12242d] text-white/45"
-                    iconClassName="h-4 w-4"
-                  />
-                ))}
-              </div>
-            )}
-
-          {similarResult.queries.length > 0 && (
+          {showSeedDetails && similarResult.queries.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
               <span className="inline-flex items-center gap-1 font-semibold text-[#46616e]">
                 <Tag className="h-3 w-3 text-[#0e9f8a]" />
@@ -260,8 +295,8 @@ export function CandidateVideoCard({
             </div>
           )}
 
-          {similarResult.notes.length > 0 && (
-            <div className="flex items-start gap-1.5 text-[11px] text-[#5a7280]">
+          {showTechDetails && similarResult.notes.length > 0 && (
+            <div className="flex items-start gap-1.5 border-t border-[#e0efe8] pt-2 text-[11px] text-[#5a7280]">
               <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#0e9f8a]" />
               <div className="space-y-0.5">
                 {similarResult.notes.map((note, idx) => (
@@ -354,14 +389,25 @@ export function CandidateVideoCard({
                 key={item.id}
                 className="flex flex-col gap-4 rounded-2xl border border-[#e5f1eb] bg-[#fbfefd] p-3.5 md:flex-row md:items-center"
               >
-                <div className="relative aspect-video w-full shrink-0 overflow-hidden rounded-xl bg-[#162730] md:w-[228px]">
+                <button
+                  type="button"
+                  onClick={() => onPreviewCandidate?.(item)}
+                  aria-label={`预览播放：${item.title}`}
+                  title="点击在线预览播放"
+                  className="group relative aspect-video w-full shrink-0 cursor-pointer overflow-hidden rounded-xl bg-[#162730] md:w-[228px]"
+                >
                   <MediaThumb
                     src={item.thumbnail}
                     alt={item.title}
-                    className="h-full w-full object-cover"
+                    className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
                     placeholderClassName="from-[#172f3b] to-[#10222c] text-white/45"
                     iconClassName="h-7 w-7"
                   />
+                  <span className="absolute inset-0 flex items-center justify-center bg-black/20 transition-colors group-hover:bg-black/35">
+                    <span className="flex h-10 w-10 items-center justify-center rounded-full bg-black/65 text-white shadow-md backdrop-blur-xs transition-transform group-hover:scale-110">
+                      <Play className="ml-0.5 h-4 w-4 fill-white text-white" />
+                    </span>
+                  </span>
                   <span className="absolute bottom-2 right-2 rounded-md bg-black/75 px-2 py-0.5 text-[11px] font-semibold text-white tabular-nums">
                     {item.duration}
                   </span>
@@ -370,7 +416,7 @@ export function CandidateVideoCard({
                       演示
                     </span>
                   )}
-                </div>
+                </button>
 
                 <div className="min-w-0 flex-1 space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">

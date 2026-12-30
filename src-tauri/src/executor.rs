@@ -109,6 +109,204 @@ fn files_have_identical_content(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Pure-Rust streaming FIPS 180-4 SHA-256 hex digest (zero extra crate dependencies).
+pub fn compute_file_sha256_hex(path: &Path) -> Option<String> {
+    use std::io::Read;
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut total_bits: u64 = 0;
+    let mut tail = Vec::<u8>::with_capacity(64);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        total_bits = total_bits.checked_add((n as u64).checked_mul(8)?)?;
+        let mut slice = &buf[..n];
+        if !tail.is_empty() {
+            let need = 64 - tail.len();
+            let take = need.min(slice.len());
+            tail.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+            if tail.len() == 64 {
+                let block: [u8; 64] = tail[..64].try_into().ok()?;
+                compress(&mut state, &block);
+                tail.clear();
+            }
+        }
+        while slice.len() >= 64 {
+            let block: [u8; 64] = slice[..64].try_into().ok()?;
+            compress(&mut state, &block);
+            slice = &slice[64..];
+        }
+        if !slice.is_empty() {
+            tail.extend_from_slice(slice);
+        }
+    }
+    tail.push(0x80);
+    while (tail.len() % 64) != 56 {
+        tail.push(0);
+    }
+    tail.extend_from_slice(&total_bits.to_be_bytes());
+    for block in tail.as_chunks::<64>().0 {
+        compress(&mut state, block);
+    }
+    let mut out = String::with_capacity(64);
+    for word in state {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    Some(out)
+}
+
+/// Returns `(file_len_bytes, sha256_hex)` for deduplication across distinct filesystem paths.
+pub fn file_content_key(path: &Path) -> Option<(u64, String)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let hash = compute_file_sha256_hex(path)?;
+    Some((meta.len(), hash))
+}
+
+/// Returns true if a canonical path resides strictly inside one of the app-managed media dirs:
+/// `<data_dir>/imports/`, `<data_dir>/media/`, `<data_dir>/projects/<proj>/media/`,
+/// or `<data_dir>/projects/<proj>/imports/`.
+pub fn is_managed_media_path(data_dir: &Path, canon: &Path) -> bool {
+    let direct_roots = [data_dir.join("imports"), data_dir.join("media")];
+    if direct_roots.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .ok()
+            .is_some_and(|canon_root| canon.starts_with(&canon_root))
+    }) {
+        return true;
+    }
+    let Ok(canon_projects) = std::fs::canonicalize(data_dir.join("projects")) else {
+        return false;
+    };
+    let Ok(rel) = canon.strip_prefix(&canon_projects) else {
+        return false;
+    };
+    let mut comps = rel.components();
+    let Some(std::path::Component::Normal(_project_dir)) = comps.next() else {
+        return false;
+    };
+    let Some(std::path::Component::Normal(sub)) = comps.next() else {
+        return false;
+    };
+    (sub == "media" || sub == "imports") && comps.next().is_some()
+}
+
+/// Returns true strictly when `raw_path` resides inside `<data_dir>/imports/references/`
+/// (rejecting symlinks and traversal when checking on disk, or matching lexically if missing).
+fn is_inside_references_dir(data_dir: &Path, raw_path: &str) -> bool {
+    let p = Path::new(raw_path.trim());
+    if !p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let refs_dir = data_dir.join("imports").join("references");
+    if let (Ok(canon_refs), Ok(canon_p)) = (std::fs::canonicalize(&refs_dir), std::fs::canonicalize(p)) {
+        if canon_p.starts_with(&canon_refs) && canon_p != canon_refs {
+            return true;
+        }
+    }
+    p.starts_with(&refs_dir) && p != refs_dir
+}
+
+/// Removes a duplicate file strictly inside `<data_dir>/imports/references/` (no symlinks).
+fn remove_managed_reference_file(data_dir: &Path, raw_path: &str) -> Option<u64> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || is_demo_media_path(trimmed) {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let link_meta = std::fs::symlink_metadata(path).ok()?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return None;
+    }
+    let canon_refs = std::fs::canonicalize(data_dir.join("imports").join("references")).ok()?;
+    let canon = std::fs::canonicalize(path).ok()?;
+    if !canon.starts_with(&canon_refs) || canon == canon_refs {
+        return None;
+    }
+    let bytes = link_meta.len();
+    std::fs::remove_file(&canon).ok()?;
+    Some(bytes)
+}
+
 /// Prunes `<data_dir>/cache/peaks` using mtime-based LRU so total entries stay within
 /// `max_files` and total size stays within `max_bytes`. Returns count of removed files.
 pub fn prune_peaks_cache_dir(peaks_dir: &Path, max_files: usize, max_bytes: u64) -> usize {
@@ -1985,8 +2183,79 @@ impl TaskExecutor {
             }
         }
 
+        let mat_before = self.repo.get_material(material_id)?;
+        let mat_file_path_opt = mat_before
+            .file_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let mat_content_key = mat_file_path_opt
+            .as_deref()
+            .filter(|fp| !is_demo_media_path(fp))
+            .and_then(|fp| file_content_key(Path::new(fp)));
+
         let (mat, mut summary) = self.repo.delete_material_record(material_id, force)?;
         summary.cancelled_tasks_count = cancelled_tasks_count;
+
+        // Collect all style_profile source_videos paths pointing at this material file OR any
+        // legacy `<data_dir>/imports/references/` copy with identical content so deleted items
+        // never reappear as "历史参考" or seeds.
+        let mut paths_to_unlink: Vec<String> = Vec::new();
+        let mut candidate_ref_files_to_remove: Vec<String> = Vec::new();
+        if let Some(ref raw_fp) = mat_file_path_opt {
+            paths_to_unlink.push(raw_fp.clone());
+            if let Ok(canon) = std::fs::canonicalize(raw_fp) {
+                let cs = canon.display().to_string();
+                if cs != *raw_fp {
+                    paths_to_unlink.push(cs);
+                }
+            }
+        }
+        if let Some(ref target_key) = mat_content_key {
+            if let Ok(profiles) = self.repo.list_style_profiles(&mat.project_id) {
+                for prof in profiles {
+                    for src in prof.source_videos {
+                        let trimmed = src.trim();
+                        if trimmed.is_empty() || !is_inside_references_dir(&self.data_dir, trimmed) {
+                            continue;
+                        }
+                        if file_content_key(Path::new(trimmed)).as_ref() == Some(target_key) {
+                            if !paths_to_unlink.iter().any(|p| p == trimmed) {
+                                paths_to_unlink.push(trimmed.to_string());
+                            }
+                            if !candidate_ref_files_to_remove.iter().any(|p| p == trimmed) {
+                                candidate_ref_files_to_remove.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            // Also check orphaned duplicate copies sitting in `<data_dir>/imports/references/`.
+            let refs_dir = self.data_dir.join("imports").join("references");
+            if let Ok(entries) = std::fs::read_dir(&refs_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if !p.is_file() {
+                        continue;
+                    }
+                    if file_content_key(&p).as_ref() == Some(target_key) {
+                        let ps = p.display().to_string();
+                        if !paths_to_unlink.iter().any(|x| x == &ps) {
+                            paths_to_unlink.push(ps.clone());
+                        }
+                        if !candidate_ref_files_to_remove.iter().any(|x| x == &ps) {
+                            candidate_ref_files_to_remove.push(ps);
+                        }
+                    }
+                }
+            }
+        }
+        if !paths_to_unlink.is_empty() {
+            let _ = self
+                .repo
+                .remove_paths_from_style_profiles(Some(&mat.project_id), &paths_to_unlink);
+        }
 
         let sanitized = sanitize_path_component(&mat.id);
         let (removed_thumbs, thumb_bytes) =
@@ -2002,7 +2271,11 @@ impl TaskExecutor {
                     let still_used = self
                         .repo
                         .is_file_path_referenced_by_other_material(&mat.id, raw_fp)
-                        .unwrap_or(true);
+                        .unwrap_or(true)
+                        || self
+                            .repo
+                            .is_file_path_referenced_by_any_style_profile(raw_fp)
+                            .unwrap_or(true);
                     if still_used {
                         summary.skipped_files.push(raw_fp.to_string());
                     } else if let Some(freed) =
@@ -2015,9 +2288,291 @@ impl TaskExecutor {
                     }
                 }
             }
+            for ref_fp in candidate_ref_files_to_remove {
+                if summary.deleted_files.iter().any(|d| d == &ref_fp) {
+                    continue;
+                }
+                let still_used = self
+                    .repo
+                    .is_file_path_referenced_by_other_material(&mat.id, &ref_fp)
+                    .unwrap_or(true)
+                    || self
+                        .repo
+                        .is_file_path_referenced_by_any_style_profile(&ref_fp)
+                        .unwrap_or(true);
+                if !still_used {
+                    if let Some(freed) = remove_managed_reference_file(&self.data_dir, &ref_fp) {
+                        summary.deleted_files.push(ref_fp);
+                        summary.freed_bytes = summary.freed_bytes.saturating_add(freed);
+                    }
+                }
+            }
         }
 
         Ok(summary)
+    }
+
+    /// Idempotently reconciles legacy `<data_dir>/imports/references/` entries stored in
+    /// `style_profiles.source_videos_json`:
+    /// - If a reference file's content matches an existing material in the same project
+    ///   (size + SHA-256), rewrites the profile path to the material's real `file_path`
+    ///   and deletes the duplicate copy under `imports/references/` once unreferenced.
+    /// - If a reference file is unique (no matching material), creates a `ready` material row
+    ///   (`source = "style-reference"`) with fingerprint so it can be listed, played, deleted,
+    ///   and used in similar search uniformly.
+    pub fn reconcile_legacy_style_references(
+        &self,
+        project_id: Option<&str>,
+    ) -> AppResult<crate::models::LegacyRefReconcileReport> {
+        let mut report = crate::models::LegacyRefReconcileReport::default();
+        let profiles = match project_id {
+            Some(pid) => self.repo.list_style_profiles(pid)?,
+            None => self.repo.list_all_style_profiles()?,
+        };
+        if profiles.is_empty() {
+            return Ok(report);
+        }
+
+        // Quick exit when no profile references `<data_dir>/imports/references/`
+        let has_legacy = profiles.iter().any(|prof| {
+            prof.source_videos
+                .iter()
+                .any(|p| is_inside_references_dir(&self.data_dir, p))
+        });
+        if !has_legacy {
+            return Ok(report);
+        }
+
+        // Group profiles by project_id so we only hash each project's materials once.
+        let mut by_project: std::collections::BTreeMap<String, Vec<StyleProfile>> =
+            std::collections::BTreeMap::new();
+        for prof in profiles {
+            by_project
+                .entry(prof.project_id.clone())
+                .or_default()
+                .push(prof);
+        }
+
+        let mut candidate_files_to_delete: Vec<String> = Vec::new();
+        let mut hash_cache: std::collections::HashMap<String, Option<(u64, String)>> =
+            std::collections::HashMap::new();
+        let mut get_key = |path: &str| -> Option<(u64, String)> {
+            if let Some(cached) = hash_cache.get(path) {
+                return cached.clone();
+            }
+            let val = file_content_key(Path::new(path));
+            hash_cache.insert(path.to_string(), val.clone());
+            val
+        };
+
+        for (pid, proj_profiles) in by_project {
+            // Map content key -> canonical material file_path for existing real materials.
+            let mut key_to_mat_path: std::collections::HashMap<(u64, String), String> =
+                std::collections::HashMap::new();
+            let mut known_mat_paths: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            if let Ok(mats) = self.repo.list_materials(Some(&pid), None) {
+                for m in mats {
+                    if m.status == MaterialStatus::Discarded || is_demo_material(&m) {
+                        continue;
+                    }
+                    let Some(fp) = m.file_path.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if !is_usable_local_seed_path(fp) {
+                        continue;
+                    }
+                    known_mat_paths.insert(fp.to_string());
+                    if let Ok(canon) = std::fs::canonicalize(fp) {
+                        known_mat_paths.insert(canon.display().to_string());
+                    }
+                    if let Some(k) = get_key(fp) {
+                        key_to_mat_path.entry(k).or_insert_with(|| fp.to_string());
+                    }
+                }
+            }
+
+            for prof in proj_profiles {
+                let mut changed = false;
+                let mut new_sources: Vec<String> = Vec::with_capacity(prof.source_videos.len());
+                for raw in &prof.source_videos {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        changed = true;
+                        continue;
+                    }
+                    let candidate = if !is_inside_references_dir(&self.data_dir, trimmed) {
+                        trimmed.to_string()
+                    } else if known_mat_paths.contains(trimmed) {
+                        // Already represented as a material row pointing at this exact file.
+                        trimmed.to_string()
+                    } else if !is_usable_local_seed_path(trimmed) {
+                        report.skipped_missing_count += 1;
+                        trimmed.to_string()
+                    } else if let Some(key) = get_key(trimmed) {
+                        if let Some(existing_mat_path) = key_to_mat_path.get(&key).cloned() {
+                            changed = true;
+                            report.deduplicated_refs_count += 1;
+                            if existing_mat_path != trimmed
+                                && !candidate_files_to_delete.iter().any(|p| p == trimmed)
+                            {
+                                candidate_files_to_delete.push(trimmed.to_string());
+                            }
+                            existing_mat_path
+                        } else {
+                            // Unique legacy reference video: promote to a real `materials` row
+                            // so it is uniformly listed, playable, deletable, and used in seeds.
+                            let stem = Path::new(trimmed)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("历史参考视频");
+                            let short_hash = &key.1[..key.1.len().min(12)];
+                            let source_url = format!("local://style-ref-{short_hash}");
+                            let created_opt = self
+                                .repo
+                                .add_material_to_pool(crate::models::AddMaterialInput {
+                                    project_id: pid.clone(),
+                                    category_id: None,
+                                    episode_id: None,
+                                    source_url,
+                                    title: stem.to_string(),
+                                    duration_sec: None,
+                                    thumbnail: None,
+                                    status: Some(MaterialStatus::WaitingUpload),
+                                    rights_status: Some(RightsStatus::Authorized),
+                                    file_path: Some(trimmed.to_string()),
+                                    metadata: Some(serde_json::json!({
+                                        "source": "style-reference",
+                                        "reconciledFrom": trimmed,
+                                    })),
+                                })
+                                .and_then(|mat| {
+                                    let fp_str = format!("sha256:{}", key.1);
+                                    self.repo.apply_material_result(
+                                        &mat.id,
+                                        MaterialResultCallback {
+                                            task_id: None,
+                                            status: Some(MaterialStatus::Ready),
+                                            file_path: Some(trimmed.to_string()),
+                                            duration_sec: None,
+                                            fingerprint: Some(fp_str.clone()),
+                                            raw_fingerprint: Some(fp_str.clone()),
+                                            published_fingerprint: Some(fp_str),
+                                            source_id: None,
+                                            validator: None,
+                                            error_message: None,
+                                            metadata: Some(serde_json::json!({
+                                                "source": "style-reference",
+                                                "reconciledFrom": trimmed,
+                                            })),
+                                        },
+                                    )
+                                });
+                            if let Ok(_promoted) = created_opt {
+                                report.created_materials_count += 1;
+                                known_mat_paths.insert(trimmed.to_string());
+                                key_to_mat_path.insert(key, trimmed.to_string());
+                            }
+                            trimmed.to_string()
+                        }
+                    } else {
+                        report.skipped_missing_count += 1;
+                        trimmed.to_string()
+                    };
+
+                    if new_sources.iter().any(|existing| existing == &candidate) {
+                        changed = true;
+                    } else {
+                        new_sources.push(candidate);
+                    }
+                }
+
+                if changed {
+                    self.repo
+                        .update_style_profile_source_videos(&prof.id, &new_sources)?;
+                    report.rewritten_profiles_count += 1;
+                }
+            }
+        }
+
+        // Delete duplicate files in `<data_dir>/imports/references/` only if unreferenced everywhere.
+        for dup_path in candidate_files_to_delete {
+            let used_by_profile = self
+                .repo
+                .is_file_path_referenced_by_any_style_profile(&dup_path)
+                .unwrap_or(true);
+            let used_by_material = self
+                .repo
+                .is_file_path_referenced_by_other_material("", &dup_path)
+                .unwrap_or(true);
+            if !used_by_profile
+                && !used_by_material
+                && remove_managed_reference_file(&self.data_dir, &dup_path).is_some()
+            {
+                report.deleted_duplicate_files.push(dup_path);
+            }
+        }
+
+        Ok(report)
+    }
+
+    /// Best-effort async extraction of missing cover thumbnails for real local ready/used materials.
+    pub async fn backfill_missing_material_thumbnails(&self) -> usize {
+        let Ok(mats) = self.repo.list_materials(None, None) else {
+            return 0;
+        };
+        let mut updated_count = 0usize;
+        for mat in mats {
+            if !matches!(mat.status, MaterialStatus::Ready | MaterialStatus::Used)
+                || is_demo_material(&mat)
+                || !mat.thumbnail.trim().is_empty()
+            {
+                continue;
+            }
+            let Some(ref media_path) = mat.file_path else {
+                continue;
+            };
+            if !is_usable_local_seed_path(media_path) {
+                continue;
+            }
+            if let Some(cover_path) = self
+                .extract_material_cover_thumbnail(&mat.id, media_path, mat.duration_sec)
+                .await
+            {
+                if self
+                    .repo
+                    .update_material_metadata(crate::models::UpdateMaterialMetadataInput {
+                        material_id: mat.id.clone(),
+                        category_id: None,
+                        clear_category: None,
+                        episode_id: None,
+                        clear_episode: None,
+                        title: None,
+                        thumbnail: Some(cover_path),
+                        rights_status: None,
+                        metadata: None,
+                    })
+                    .is_ok()
+                {
+                    updated_count += 1;
+                }
+            }
+        }
+        updated_count
+    }
+
+    /// Resolves a progressive HTTPS stream URL for previewing a YouTube candidate video
+    /// via sidecar `POST /preview`.
+    pub async fn resolve_candidate_preview(
+        &self,
+        video_id: Option<&str>,
+        source_url: Option<&str>,
+        max_height: Option<u32>,
+    ) -> AppResult<crate::models::CandidatePreviewResult> {
+        let client = self.sidecar_client()?;
+        client.resolve_preview(video_id, source_url, max_height).await
     }
 
     /// Searches YouTube for videos similar to one or more project seed videos (materials,
@@ -2340,13 +2895,12 @@ impl TaskExecutor {
             })));
         }
 
-        // Validate and deduplicate canonical source paths before importing.
-        // Files already stored inside app-managed `<data_dir>/imports/` or `<data_dir>/media/`
+        // Validate and deduplicate canonical source paths AND content hashes before importing.
+        // Files already stored inside app-managed dirs (including `<data_dir>/projects/<proj>/media/`)
         // are reused in place to avoid duplicating up to 50 videos on every search.
         let refs_dir = self.data_dir.join("imports").join("references");
-        let managed_imports_dir = std::fs::canonicalize(self.data_dir.join("imports")).ok();
-        let managed_media_dir = std::fs::canonicalize(self.data_dir.join("media")).ok();
         let mut seen_canonical = std::collections::HashSet::new();
+        let mut seen_content_keys = std::collections::HashSet::new();
         let mut imported_seeds: Vec<(String, ResolvedSeed)> = Vec::new();
         for seed in raw_seeds {
             let trimmed = seed.raw_path.trim();
@@ -2368,6 +2922,11 @@ impl TaskExecutor {
                     if !seen_canonical.insert(canon.clone()) {
                         continue;
                     }
+                    if let Some(content_key) = file_content_key(&canon) {
+                        if !seen_content_keys.insert(content_key) {
+                            continue;
+                        }
+                    }
                     canonical_opt = Some(canon);
                 }
             }
@@ -2381,13 +2940,7 @@ impl TaskExecutor {
                 break;
             }
             let already_managed = canonical_opt.as_ref().is_some_and(|canon| {
-                let in_imports = managed_imports_dir
-                    .as_ref()
-                    .is_some_and(|dir| canon.starts_with(dir));
-                let in_media = managed_media_dir
-                    .as_ref()
-                    .is_some_and(|dir| canon.starts_with(dir));
-                if !(in_imports || in_media) {
+                if !is_managed_media_path(&self.data_dir, canon) {
                     return false;
                 }
                 let ext = canon
@@ -2758,8 +3311,6 @@ impl TaskExecutor {
         }
 
         let refs_dir = self.data_dir.join("imports").join("references");
-        let managed_imports_dir = std::fs::canonicalize(self.data_dir.join("imports")).ok();
-        let managed_media_dir = std::fs::canonicalize(self.data_dir.join("media")).ok();
         let mut imported_paths = Vec::with_capacity(video_paths.len());
         for raw in video_paths {
             if is_demo_media_path(raw) {
@@ -2771,13 +3322,7 @@ impl TaskExecutor {
                     .components()
                     .any(|c| matches!(c, std::path::Component::ParentDir))
                 && std::fs::canonicalize(raw_path).ok().is_some_and(|canon| {
-                    let in_imports = managed_imports_dir
-                        .as_ref()
-                        .is_some_and(|dir| canon.starts_with(dir));
-                    let in_media = managed_media_dir
-                        .as_ref()
-                        .is_some_and(|dir| canon.starts_with(dir));
-                    if !(in_imports || in_media) {
+                    if !is_managed_media_path(&self.data_dir, &canon) {
                         return false;
                     }
                     let ext = canon
@@ -5054,13 +5599,7 @@ pub fn remove_managed_media_file(data_dir: &Path, raw_path: &str) -> Option<u64>
         return None;
     }
     let canon = std::fs::canonicalize(path).ok()?;
-    let allowed_roots = [data_dir.join("imports"), data_dir.join("media")];
-    let inside_managed = allowed_roots.iter().any(|root| {
-        std::fs::canonicalize(root)
-            .ok()
-            .is_some_and(|canon_root| canon.starts_with(&canon_root))
-    });
-    if !inside_managed {
+    if !is_managed_media_path(data_dir, &canon) {
         return None;
     }
     let bytes = link_meta.len();

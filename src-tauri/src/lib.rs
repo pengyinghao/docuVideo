@@ -83,6 +83,27 @@ pub fn run() {
                 data_dir.clone(),
                 String::new(),
             );
+            // Idempotently merge duplicate legacy `imports/references/` entries into project materials
+            // so the first frontend load never displays duplicate "历史参考" placeholder cards.
+            match executor.reconcile_legacy_style_references(None) {
+                Ok(report) => {
+                    if report.rewritten_profiles_count > 0
+                        || report.created_materials_count > 0
+                        || !report.deleted_duplicate_files.is_empty()
+                    {
+                        tracing::info!(
+                            rewritten_profiles = report.rewritten_profiles_count,
+                            deduped_refs = report.deduplicated_refs_count,
+                            created_materials = report.created_materials_count,
+                            deleted_dups = report.deleted_duplicate_files.len(),
+                            "Reconciled legacy style reference files"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!("legacy style reference reconcile failed (non-fatal): {err}");
+                }
+            }
 
             let app_state = AppState::new(
                 data_dir.clone(),
@@ -209,6 +230,8 @@ pub fn run() {
             commands::parse_youtube_url,
             commands::search_similar_youtube,
             commands::cancel_similar_youtube_search,
+            commands::resolve_candidate_preview,
+            commands::open_external_url,
             commands::pick_files,
             commands::pick_file,
             commands::run_style_training,

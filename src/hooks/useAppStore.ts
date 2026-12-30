@@ -12,6 +12,18 @@ import {
   updateChapterSpeedById,
 } from '@/lib/edl'
 import { isTauriRuntime, tauriApi } from '@/lib/tauriBridge'
+import {
+  computeProjectSeedsSignature,
+  shouldAutoTriggerSimilarSearch,
+} from '@/lib/videoPreview'
+import {
+  createWorkbenchSwitchState,
+  deriveAddablePoolMaterials,
+  deriveWorkbenchMaterials,
+  pickNextWorkbenchMaterialId,
+  shouldAutoAnalyzeMaterial,
+  type WorkbenchMaterialStats,
+} from '@/lib/workbenchMaterials'
 import type {
   AppInfo,
   BatchItem,
@@ -45,6 +57,7 @@ import type {
   WorkbenchSummary,
 } from '@/lib/tauriBindings'
 import {
+  collectProjectSimilarSeeds,
   extractCreatedHistoryFromError,
   formatAppError,
   formatHistoryStatusLabel,
@@ -169,6 +182,10 @@ export function useAppStore() {
   const [isLoadingHistory, setIsLoadingHistory] = React.useState(false)
   const [hideCreatedVideos, setHideCreatedVideos] = React.useState(true)
   const activeSimilarTaskIdRef = React.useRef<string | null>(null)
+  const lastSimilarAttemptedSigRef = React.useRef<string | null>(null)
+  const lastSimilarSucceededSigRef = React.useRef<string | null>(null)
+  const pendingAutoSimilarRef = React.useRef<{ projectId: string; message?: string } | null>(null)
+  const [autoSimilarTick, setAutoSimilarTick] = React.useState(0)
 
   // NEW-03 Style Training state
   const [selectedRefVideoPaths, setSelectedRefVideoPaths] = React.useState<string[]>([])
@@ -185,6 +202,14 @@ export function useAppStore() {
   const chaptersRef = React.useRef(chapters)
   chaptersRef.current = chapters
   const [workbenchScripts, setWorkbenchScripts] = React.useState<WorkbenchScriptLine[]>([])
+  const [workbenchStatsByMaterial, setWorkbenchStatsByMaterial] = React.useState<
+    Record<string, WorkbenchMaterialStats>
+  >({})
+  const [isWorkbenchLoading, setIsWorkbenchLoading] = React.useState(false)
+  const [workbenchLoadError, setWorkbenchLoadError] = React.useState<string | null>(null)
+  const [workbenchAnalyzeErrorByMat, setWorkbenchAnalyzeErrorByMat] = React.useState<
+    Record<string, string>
+  >({})
   const [voiceSegments, setVoiceSegments] = React.useState<VoiceoverSegment[]>([])
   const [batchTasks, setBatchTasks] = React.useState<BatchTaskItem[]>([])
   const [batchItems, setBatchItems] = React.useState<BatchItem[]>([])
@@ -202,10 +227,14 @@ export function useAppStore() {
   const rustMaterialsRef = React.useRef<Map<string, Material>>(new Map())
   const scriptIdBySegmentRef = React.useRef<Map<string, string>>(new Map())
   const scriptTimersRef = React.useRef<Map<string, number>>(new Map())
+  const workbenchLoadSeqRef = React.useRef(0)
+  const autoAnalyzedMaterialIdsRef = React.useRef<Set<string>>(new Set())
   const activeMaterialIdRef = React.useRef<string | null>(activeMaterialId)
   activeMaterialIdRef.current = activeMaterialId
   const activeProjectIdRef = React.useRef<string>(activeProjectId)
   activeProjectIdRef.current = activeProjectId
+  const episodesRef = React.useRef<EpisodeItem[]>(episodes)
+  episodesRef.current = episodes
   const settingsRef = React.useRef<AppSettings>(settings)
   settingsRef.current = settings
   const voicePresetsRef = React.useRef<VoicePresetItem[]>(voicePresets)
@@ -320,47 +349,162 @@ export function useAppStore() {
     []
   )
 
-  const loadWorkbenchForMaterial = React.useCallback(
+  const recordWorkbenchStats = React.useCallback(
+    (materialId: string, summary: WorkbenchSummary, scripts?: ScriptLine[]) => {
+      const segmentsCount = summary.segments.length
+      const keptCount = summary.segments.filter((s) => s.isKept && s.status === 'keep').length
+      const voicedCount = summary.segments.filter((s) => Boolean(s.audioSrc && s.audioSrc.trim())).length
+      setWorkbenchStatsByMaterial((prev) => {
+        const prevEntry = prev[materialId]
+        const scriptsCount = scripts ? scripts.length : (prevEntry?.scriptsCount ?? 0)
+        if (
+          prevEntry &&
+          prevEntry.loaded &&
+          prevEntry.segmentsCount === segmentsCount &&
+          prevEntry.keptCount === keptCount &&
+          prevEntry.voicedCount === voicedCount &&
+          prevEntry.scriptsCount === scriptsCount
+        ) {
+          return prev
+        }
+        return {
+          ...prev,
+          [materialId]: {
+            segmentsCount,
+            keptCount,
+            voicedCount,
+            scriptsCount,
+            loaded: true,
+          },
+        }
+      })
+    },
+    []
+  )
+
+  const refreshWorkbenchMaterialStats = React.useCallback(
     async (materialId: string) => {
-      const [summary, scripts] = await Promise.all([
-        tauriApi.listWorkbenchSegments(materialId),
-        tauriApi.listScripts(materialId),
-      ])
-      setActiveMaterialId(materialId)
-      activeMaterialIdRef.current = materialId
-      setMaterialsVersion((v) => v + 1)
-      applyWorkbenchFromRust(summary, scripts)
-      setEdlPast([])
-      setEdlFuture([])
-      void tauriApi
-        .getExportQualityReport(materialId)
-        .then((q) => setExportQuality(q))
-        .catch(() => {})
-      // Lazily extract & cache real segment thumbnails for non-demo local videos (non-blocking)
-      const mat = rustMaterialsRef.current.get(materialId)
-      const isRealLocal = Boolean(mat?.filePath && !mat.filePath.startsWith('/demo/'))
-      const needsThumbs = summary.segments.some(
-        (seg) => !seg.thumbnail || seg.thumbnail.startsWith('/demo/')
-      )
-      if (isRealLocal && needsThumbs) {
-        void tauriApi
-          .ensureSegmentThumbnails(materialId)
-          .then((updated) => {
-            if (activeMaterialIdRef.current !== materialId) return
-            const changed = updated.segments.some((seg, idx) => {
-              const prev = summary.segments[idx]
-              return !prev || prev.thumbnail !== seg.thumbnail
-            })
-            if (changed) {
-              applyWorkbenchFromRust(updated)
-            }
-          })
-          .catch(() => {
-            // Non-blocking fallback to placeholder thumbnail
-          })
+      if (!isTauri) return
+      try {
+        const [summary, scripts] = await Promise.all([
+          tauriApi.listWorkbenchSegments(materialId),
+          tauriApi.listScripts(materialId),
+        ])
+        recordWorkbenchStats(materialId, summary, scripts)
+      } catch {
+        // Non-blocking stats refresh
       }
     },
-    [applyWorkbenchFromRust]
+    [isTauri, recordWorkbenchStats]
+  )
+
+  const refreshAllWorkbenchStats = React.useCallback(
+    async (materialsList: Material[]) => {
+      if (!isTauri) return
+      const targets = materialsList.filter((m) => m.status !== 'discarded')
+      if (targets.length === 0) {
+        setWorkbenchStatsByMaterial({})
+        return
+      }
+      const results = await Promise.allSettled(
+        targets.map(async (m) => {
+          const [summary, scripts] = await Promise.all([
+            tauriApi.listWorkbenchSegments(m.id),
+            tauriApi.listScripts(m.id),
+          ])
+          return { id: m.id, summary, scripts }
+        })
+      )
+      setWorkbenchStatsByMaterial((prev) => {
+        const next: Record<string, WorkbenchMaterialStats> = { ...prev }
+        for (const r of results) {
+          if (r.status === 'fulfilled') {
+            const { id, summary, scripts } = r.value
+            next[id] = {
+              segmentsCount: summary.segments.length,
+              keptCount: summary.segments.filter((s) => s.isKept && s.status === 'keep').length,
+              voicedCount: summary.segments.filter((s) => Boolean(s.audioSrc && s.audioSrc.trim())).length,
+              scriptsCount: scripts.length,
+              loaded: true,
+            }
+          }
+        }
+        return next
+      })
+    },
+    [isTauri]
+  )
+
+  const loadWorkbenchForMaterial = React.useCallback(
+    async (materialId: string, opts?: { resetBeforeLoad?: boolean }) => {
+      const reqId = ++workbenchLoadSeqRef.current
+      if (opts?.resetBeforeLoad) {
+        const reset = createWorkbenchSwitchState(materialId)
+        setActiveMaterialId(reset.activeMaterialId)
+        activeMaterialIdRef.current = reset.activeMaterialId
+        chaptersRef.current = reset.chapters
+        setChapters(reset.chapters)
+        setWorkbenchScripts(reset.workbenchScripts)
+        setEdlPast(reset.edlPast)
+        setEdlFuture(reset.edlFuture)
+        setExportQuality(reset.exportQuality)
+        setIsWorkbenchLoading(reset.isWorkbenchLoading)
+        setWorkbenchLoadError(reset.workbenchLoadError)
+        setMaterialsVersion((v) => v + 1)
+      }
+      try {
+        const [summary, scripts] = await Promise.all([
+          tauriApi.listWorkbenchSegments(materialId),
+          tauriApi.listScripts(materialId),
+        ])
+        recordWorkbenchStats(materialId, summary, scripts)
+        if (reqId !== workbenchLoadSeqRef.current) return
+        setActiveMaterialId(materialId)
+        activeMaterialIdRef.current = materialId
+        setMaterialsVersion((v) => v + 1)
+        applyWorkbenchFromRust(summary, scripts)
+        setEdlPast([])
+        setEdlFuture([])
+        setWorkbenchLoadError(null)
+        setIsWorkbenchLoading(false)
+        void tauriApi
+          .getExportQualityReport(materialId)
+          .then((q) => {
+            if (activeMaterialIdRef.current === materialId) setExportQuality(q)
+          })
+          .catch(() => {})
+        // Lazily extract & cache real segment thumbnails for non-demo local videos (non-blocking)
+        const mat = rustMaterialsRef.current.get(materialId)
+        const isRealLocal = Boolean(mat?.filePath && !mat.filePath.startsWith('/demo/'))
+        const needsThumbs = summary.segments.some(
+          (seg) => !seg.thumbnail || seg.thumbnail.startsWith('/demo/')
+        )
+        if (isRealLocal && needsThumbs) {
+          void tauriApi
+            .ensureSegmentThumbnails(materialId)
+            .then((updated) => {
+              if (activeMaterialIdRef.current !== materialId) return
+              const changed = updated.segments.some((seg, idx) => {
+                const prev = summary.segments[idx]
+                return !prev || prev.thumbnail !== seg.thumbnail
+              })
+              if (changed) {
+                applyWorkbenchFromRust(updated)
+              }
+            })
+            .catch(() => {
+              // Non-blocking fallback to placeholder thumbnail
+            })
+        }
+      } catch (err) {
+        if (reqId === workbenchLoadSeqRef.current) {
+          setIsWorkbenchLoading(false)
+          setWorkbenchLoadError(formatAppError(err, '加载工作台数据失败'))
+        }
+        throw err
+      }
+    },
+    [applyWorkbenchFromRust, recordWorkbenchStats]
   )
 
   const setActivePage = React.useCallback((page: PageId, tab?: StyleHubTab) => {
@@ -404,7 +548,13 @@ export function useAppStore() {
       if (parsed.projectId) setActiveProjectId(parsed.projectId)
       if (parsed.categoryId) setActiveCategoryId(parsed.categoryId)
       setActiveEpisodeId(parsed.episodeId ?? null)
-      if (parsed.materialId) setActiveMaterialId(parsed.materialId)
+      if (parsed.materialId && parsed.materialId !== activeMaterialIdRef.current) {
+        if (isTauri && rustMaterialsRef.current.has(parsed.materialId)) {
+          void loadWorkbenchForMaterial(parsed.materialId, { resetBeforeLoad: true }).catch(() => {})
+        } else {
+          setActiveMaterialId(parsed.materialId)
+        }
+      }
     }
     window.addEventListener('hashchange', onHashChange)
     window.addEventListener('popstate', onHashChange)
@@ -412,7 +562,7 @@ export function useAppStore() {
       window.removeEventListener('hashchange', onHashChange)
       window.removeEventListener('popstate', onHashChange)
     }
-  }, [])
+  }, [isTauri, loadWorkbenchForMaterial])
 
   const loadProjectScopedData = React.useCallback(
     async (projectId: string) => {
@@ -469,26 +619,33 @@ export function useAppStore() {
           : undefined
         const preferredMat =
           routeMat ??
+          matsRes.value.find((m) => m.status === 'used') ??
           matsRes.value.find((m) => m.id === 'mat-batie-27') ??
-          matsRes.value.find((m) => m.status === 'ready' || m.status === 'used') ??
+          matsRes.value.find((m) => m.status === 'ready') ??
           matsRes.value[0]
         if (preferredMat) {
           try {
-            await loadWorkbenchForMaterial(preferredMat.id)
+            await loadWorkbenchForMaterial(preferredMat.id, { resetBeforeLoad: true })
           } catch (err) {
             const msg = formatAppError(err, '加载工作台片段失败')
             errors.push(msg)
             notify(msg, 'error')
           }
         } else {
-          setActiveMaterialId(null)
-          activeMaterialIdRef.current = null
-          chaptersRef.current = []
-          setChapters([])
-          setWorkbenchScripts([])
-          setEdlPast([])
-          setEdlFuture([])
+          const reset = createWorkbenchSwitchState(null)
+          setActiveMaterialId(reset.activeMaterialId)
+          activeMaterialIdRef.current = reset.activeMaterialId
+          chaptersRef.current = reset.chapters
+          setChapters(reset.chapters)
+          setWorkbenchScripts(reset.workbenchScripts)
+          setEdlPast(reset.edlPast)
+          setEdlFuture(reset.edlFuture)
+          setExportQuality(reset.exportQuality)
+          setIsWorkbenchLoading(false)
+          setWorkbenchLoadError(null)
         }
+        // Populate stats for all project materials in background so multi-video list & add dialog are accurate
+        void refreshAllWorkbenchStats(matsRes.value)
       } else {
         const msg = formatAppError(matsRes.reason, '加载素材池失败')
         errors.push(msg)
@@ -543,7 +700,7 @@ export function useAppStore() {
       }
       setIsProjectLoading(false)
     },
-    [loadWorkbenchForMaterial, notify]
+    [loadWorkbenchForMaterial, notify, refreshAllWorkbenchStats]
   )
 
   // Initial Tauri bootstrap + event subscriptions
@@ -732,9 +889,10 @@ export function useAppStore() {
                 })
                 .catch(() => {})
             }
-            const matId = activeMaterialIdRef.current
+            const activeMatId = activeMaterialIdRef.current
+            const taskMatId = prevRaw?.materialId ?? null
             const rawKind = prevRaw?.kind
-            if (evt.status === 'completed' && matId) {
+            if (evt.status === 'completed') {
               if (
                 rawKind === 'analyze' ||
                 rawKind === 'suggest' ||
@@ -742,11 +900,28 @@ export function useAppStore() {
                 rawKind === 'voice' ||
                 rawKind === 'script'
               ) {
-                void loadWorkbenchForMaterial(matId).catch(() => {})
+                if (taskMatId && taskMatId === activeMatId) {
+                  setWorkbenchAnalyzeErrorByMat((prev) => {
+                    if (!(taskMatId in prev)) return prev
+                    const next = { ...prev }
+                    delete next[taskMatId]
+                    return next
+                  })
+                  void loadWorkbenchForMaterial(taskMatId).catch(() => {})
+                } else if (taskMatId) {
+                  // Background material completed: only refresh its list summary, NEVER switch focus!
+                  void refreshWorkbenchMaterialStats(taskMatId)
+                } else if (activeMatId) {
+                  void loadWorkbenchForMaterial(activeMatId).catch(() => {})
+                }
               }
-              if (rawKind === 'voice' || rawKind === 'subtitle' || rawKind === 'export') {
+              if (
+                activeMatId &&
+                (!taskMatId || taskMatId === activeMatId) &&
+                (rawKind === 'voice' || rawKind === 'subtitle' || rawKind === 'export')
+              ) {
                 void tauriApi
-                  .getExportQualityReport(matId)
+                  .getExportQualityReport(activeMatId)
                   .then((q) => setExportQuality(q))
                   .catch(() => {})
               }
@@ -756,6 +931,11 @@ export function useAppStore() {
                   .then((list) => setExportsList(list))
                   .catch(() => {})
               }
+            } else if (evt.status === 'failed' && rawKind === 'analyze' && taskMatId) {
+              setWorkbenchAnalyzeErrorByMat((prev) => ({
+                ...prev,
+                [taskMatId]: evt.message || '画面分析任务执行失败，请检查模型或重试',
+              }))
             }
           }
         })
@@ -883,11 +1063,19 @@ export function useAppStore() {
   const selectProject = (id: string) => {
     setActiveProjectId(id)
     activeProjectIdRef.current = id
+    routeRef.current = { ...routeRef.current, materialId: undefined }
+    setWorkbenchStatsByMaterial({})
+    setWorkbenchAnalyzeErrorByMat({})
+    autoAnalyzedMaterialIdsRef.current.clear()
     setSimilarResult(null)
     setSimilarCandidates([])
     setSimilarError(null)
     setSimilarErrorCode(null)
     setLocalSeedPaths([])
+    setSelectedRefVideoPaths([])
+    lastSimilarAttemptedSigRef.current = null
+    lastSimilarSucceededSigRef.current = null
+    pendingAutoSimilarRef.current = null
     const found = projects.find((p) => p.id === id)
     if (found) notify(`已切换至项目「${found.name}」`)
     if (isTauri) {
@@ -1827,9 +2015,9 @@ export function useAppStore() {
       }
 
       if (newMaterials.length > 0 && dupCount > 0) {
-        notify(`已导入 ${newMaterials.length} 条本地视频并自动选中（${dupCount} 条已存在并复用）`)
+        notify(`已导入 ${newMaterials.length} 条本地视频（${dupCount} 条已存在并复用），正在自动分析并寻找相似视频…`)
       } else if (newMaterials.length > 0) {
-        notify(`已导入 ${newMaterials.length} 条本地视频到项目素材池并自动选中`)
+        notify(`已导入 ${newMaterials.length} 条到项目，正在自动分析并寻找相似视频…`)
       } else if (dupCount > 0) {
         notify(
           selectedMaterialIds.length > 0
@@ -1837,6 +2025,16 @@ export function useAppStore() {
             : '所选视频指纹已存在于项目素材池中，无需重复导入',
           'info'
         )
+      }
+
+      if (newMaterials.length > 0) {
+        lastSimilarAttemptedSigRef.current = null
+        lastSimilarSucceededSigRef.current = null
+        pendingAutoSimilarRef.current = {
+          projectId: activeProjectIdRef.current,
+          message: `已导入 ${newMaterials.length} 条到项目，正在自动分析并寻找相似视频…`,
+        }
+        setAutoSimilarTick((t) => t + 1)
       }
 
       return selectedMaterialIds
@@ -1908,8 +2106,12 @@ export function useAppStore() {
       queries: string[]
       hideCreated?: boolean
       useAutoProjectSeeds?: boolean
+      seedSignature?: string
+      silentStartNotice?: boolean
     }) => {
       if (!isTauri) return
+      // Concurrency guard: never start a duplicate similar search while one is running
+      if (activeSimilarTaskIdRef.current) return
       const autoMode = Boolean(params.useAutoProjectSeeds)
       if (!autoMode && params.materialIds.length === 0 && params.referencePaths.length === 0) {
         setSimilarError(NO_REAL_SEED_VIDEO_MSG)
@@ -1918,6 +2120,10 @@ export function useAppStore() {
         return
       }
       const searchId = `similar-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+      const sigForRun = params.seedSignature ?? null
+      if (autoMode && sigForRun) {
+        lastSimilarAttemptedSigRef.current = sigForRun
+      }
       activeSimilarTaskIdRef.current = searchId
       setIsFindingSimilar(true)
       setSimilarError(null)
@@ -1954,6 +2160,9 @@ export function useAppStore() {
         const mapped = res.candidates.map((c) => mapYoutubeCandidateToItem(c, existingUrls))
         setSimilarResult(res)
         setSimilarCandidates(mapped)
+        if (autoMode && sigForRun) {
+          lastSimilarSucceededSigRef.current = sigForRun
+        }
         void refreshCreationHistory()
         if (mapped.length === 0) {
           const filteredNote =
@@ -1961,7 +2170,7 @@ export function useAppStore() {
               ? `（已自动过滤 ${res.filteredCreatedCount} 条已做过的视频）`
               : ''
           notify(`未找到匹配的相似 YouTube 视频${filteredNote}`, 'info')
-        } else {
+        } else if (!params.silentStartNotice) {
           const filteredNote =
             res.filteredCreatedCount && res.filteredCreatedCount > 0
               ? `，已过滤 ${res.filteredCreatedCount} 条已做过的`
@@ -2007,7 +2216,102 @@ export function useAppStore() {
     setSimilarCandidates([])
     setSimilarError(null)
     setSimilarErrorCode(null)
+    lastSimilarAttemptedSigRef.current = null
+    lastSimilarSucceededSigRef.current = null
   }, [])
+
+  // Compute deterministic signature of current usable real project videos for auto similar-search dedup.
+  const currentUsableProjectSeeds = React.useMemo(
+    () =>
+      collectProjectSimilarSeeds(crawlTasks, styleProfiles, [
+        ...selectedRefVideoPaths,
+        ...localSeedPaths,
+      ]).filter((s) => !s.disabled),
+    [crawlTasks, styleProfiles, selectedRefVideoPaths, localSeedPaths]
+  )
+  const currentProjectSeedsSignature = React.useMemo(
+    () => computeProjectSeedsSignature(currentUsableProjectSeeds),
+    [currentUsableProjectSeeds]
+  )
+
+  // Auto-trigger #1: Immediately after importing/uploading/deleting real project videos (debounced per batch).
+  React.useEffect(() => {
+    const pending = pendingAutoSimilarRef.current
+    if (!pending) return
+    if (!isTauri || isBootstrapping || isProjectLoading || isUploadingSeed) return
+    if (pending.projectId !== activeProjectIdRef.current) {
+      pendingAutoSimilarRef.current = null
+      return
+    }
+    if (isFindingSimilar || activeSimilarTaskIdRef.current) return
+    if (currentUsableProjectSeeds.length === 0 || !currentProjectSeedsSignature) {
+      pendingAutoSimilarRef.current = null
+      return
+    }
+    pendingAutoSimilarRef.current = null
+    void findSimilarYoutube({
+      materialIds: [],
+      referencePaths: [],
+      limit: 10,
+      queries: [],
+      useAutoProjectSeeds: true,
+      seedSignature: currentProjectSeedsSignature,
+      silentStartNotice: Boolean(pending.message),
+    })
+  }, [
+    autoSimilarTick,
+    isTauri,
+    isBootstrapping,
+    isProjectLoading,
+    isUploadingSeed,
+    isFindingSimilar,
+    currentUsableProjectSeeds.length,
+    currentProjectSeedsSignature,
+    findSimilarYoutube,
+  ])
+
+  // Auto-trigger #2: Entering the "相似 YouTube 推荐" tab when seeds changed or no results exist yet.
+  React.useEffect(() => {
+    if (!isTauri || isBootstrapping || isProjectLoading) return
+    const onDiscoverTab =
+      (activePage === 'style-training' || activePage === 'assets') &&
+      styleHubTab === 'discover'
+    if (!onDiscoverTab) return
+    if (
+      !shouldAutoTriggerSimilarSearch({
+        isTauri,
+        isSearching: isFindingSimilar || Boolean(activeSimilarTaskIdRef.current),
+        isUploading: isUploadingSeed,
+        usableSeedCount: currentUsableProjectSeeds.length,
+        currentSignature: currentProjectSeedsSignature,
+        lastAttemptedSignature: lastSimilarAttemptedSigRef.current,
+        lastSucceededSignature: lastSimilarSucceededSigRef.current,
+        hasResults: similarResult !== null,
+      })
+    ) {
+      return
+    }
+    void findSimilarYoutube({
+      materialIds: [],
+      referencePaths: [],
+      limit: 10,
+      queries: [],
+      useAutoProjectSeeds: true,
+      seedSignature: currentProjectSeedsSignature,
+    })
+  }, [
+    activePage,
+    styleHubTab,
+    isTauri,
+    isBootstrapping,
+    isProjectLoading,
+    isFindingSimilar,
+    isUploadingSeed,
+    currentUsableProjectSeeds.length,
+    currentProjectSeedsSignature,
+    similarResult,
+    findSimilarYoutube,
+  ])
 
   const refreshCandidateDedup = React.useCallback(() => {
     const existingUrls = new Set(
@@ -2268,7 +2572,11 @@ export function useAppStore() {
       setCrawlTasks((prev) =>
         prev.map((t) => (t.id === id ? mapMaterialFromRust(updated) : t))
       )
-      notify(`已完成本地视频导入，素材「${updated.title}」已就绪`)
+      notify(`已完成本地视频导入「${updated.title}」，正在自动分析并寻找相似视频…`)
+      lastSimilarAttemptedSigRef.current = null
+      lastSimilarSucceededSigRef.current = null
+      pendingAutoSimilarRef.current = { projectId: activeProjectIdRef.current }
+      setAutoSimilarTick((t) => t + 1)
     }
     void run().catch((err) => notify(formatAppError(err, '手动上传导入失败'), 'error'))
   }
@@ -2292,37 +2600,138 @@ export function useAppStore() {
       rustMaterialsRef.current.set(created.id, created)
       setMaterialsVersion((v) => v + 1)
       setCrawlTasks((prev) => [mapMaterialFromRust(created), ...prev])
-      notify(`已导入本地视频「${created.title}」并加入素材池（就绪）`)
+      notify(`已导入「${created.title}」到项目，正在自动分析并寻找相似视频…`)
+      lastSimilarAttemptedSigRef.current = null
+      lastSimilarSucceededSigRef.current = null
+      pendingAutoSimilarRef.current = { projectId: activeProjectIdRef.current }
+      setAutoSimilarTick((t) => t + 1)
     }
     void run().catch((err) => notify(formatAppError(err, '导入本地视频失败'), 'error'))
   }
 
-  const markCrawlTaskUsed = (id: string) => {
-    if (!isTauri) {
-      setCrawlTasks((prev) =>
-        prev.map((t) =>
-          t.id === id ? { ...t, status: 'used', subtitle: '已送入解说配音工作台制作中' } : t
-        )
-      )
-      return
-    }
+  const openWorkbenchMaterial = React.useCallback(
+    async (id: string, opts?: { navigate?: boolean; silent?: boolean }) => {
+      const shouldNavigate = opts?.navigate !== false
+      const matchedEp = episodesRef.current.find((e) => e.materialId === id) ?? null
+      setActiveEpisodeId(matchedEp?.id ?? null)
 
-    const current = rustMaterialsRef.current.get(id)
-    const run = async () => {
-      if (current?.status === 'ready') {
-        const updated = await tauriApi.updateMaterialStatus({
-          materialId: id,
-          status: 'used',
-          progress: 100,
-        })
-        rustMaterialsRef.current.set(updated.id, updated)
+      if (!isTauri) {
         setCrawlTasks((prev) =>
-          prev.map((t) => (t.id === id ? mapMaterialFromRust(updated) : t))
+          prev.map((t) =>
+            t.id === id && t.status === 'ready'
+              ? { ...t, status: 'used', subtitle: '已送入解说配音工作台制作中' }
+              : t
+          )
+        )
+        setActiveMaterialId(id)
+        activeMaterialIdRef.current = id
+        if (shouldNavigate) setActivePageState('workbench')
+        return
+      }
+
+      const current = rustMaterialsRef.current.get(id)
+      const wasReady = current?.status === 'ready'
+
+      // Clear stale chapters/scripts/undo/redo immediately so previous video never flashes
+      const reset = createWorkbenchSwitchState(id)
+      setActiveMaterialId(reset.activeMaterialId)
+      activeMaterialIdRef.current = reset.activeMaterialId
+      chaptersRef.current = reset.chapters
+      setChapters(reset.chapters)
+      setWorkbenchScripts(reset.workbenchScripts)
+      setEdlPast(reset.edlPast)
+      setEdlFuture(reset.edlFuture)
+      setExportQuality(reset.exportQuality)
+      setIsWorkbenchLoading(reset.isWorkbenchLoading)
+      setWorkbenchLoadError(reset.workbenchLoadError)
+      setMaterialsVersion((v) => v + 1)
+
+      if (shouldNavigate) {
+        setActivePageState('workbench')
+      }
+
+      try {
+        if (wasReady) {
+          const updated = await tauriApi.updateMaterialStatus({
+            materialId: id,
+            status: 'used',
+            progress: 100,
+          })
+          rustMaterialsRef.current.set(updated.id, updated)
+          setMaterialsVersion((v) => v + 1)
+          setCrawlTasks((prev) =>
+            prev.map((t) => (t.id === id ? mapMaterialFromRust(updated) : t))
+          )
+        }
+        await loadWorkbenchForMaterial(id)
+        if (!opts?.silent && current) {
+          notify(
+            wasReady
+              ? `已将「${current.title}」加入工作台`
+              : `已切换至「${current.title}」`
+          )
+        }
+      } catch (err) {
+        notify(formatAppError(err, '打开工作台素材失败'), 'error')
+      }
+    },
+    [isTauri, loadWorkbenchForMaterial, notify]
+  )
+
+  const addMaterialsToWorkbench = React.useCallback(
+    async (ids: string[]) => {
+      const uniqueIds = Array.from(new Set(ids.filter(Boolean)))
+      if (uniqueIds.length === 0) return
+      if (!isTauri) {
+        setCrawlTasks((prev) =>
+          prev.map((t) =>
+            uniqueIds.includes(t.id) && t.status === 'ready'
+              ? { ...t, status: 'used', subtitle: '已送入解说配音工作台制作中' }
+              : t
+          )
+        )
+        await openWorkbenchMaterial(uniqueIds[0], { navigate: true })
+        return
+      }
+
+      let addedCount = 0
+      let firstOkId: string | null = null
+      for (const id of uniqueIds) {
+        const current = rustMaterialsRef.current.get(id)
+        try {
+          if (current?.status === 'ready') {
+            const updated = await tauriApi.updateMaterialStatus({
+              materialId: id,
+              status: 'used',
+              progress: 100,
+            })
+            rustMaterialsRef.current.set(updated.id, updated)
+            setCrawlTasks((prev) =>
+              prev.map((t) => (t.id === id ? mapMaterialFromRust(updated) : t))
+            )
+            addedCount += 1
+          }
+          if (!firstOkId) firstOkId = id
+          void refreshWorkbenchMaterialStats(id)
+        } catch (err) {
+          notify(formatAppError(err, `加入「${current?.title ?? id}」失败`), 'error')
+        }
+      }
+      setMaterialsVersion((v) => v + 1)
+      if (firstOkId) {
+        await openWorkbenchMaterial(firstOkId, { navigate: true, silent: true })
+        notify(
+          addedCount > 1
+            ? `已将 ${addedCount} 部视频加入工作台，当前正在打开第一部`
+            : `已加入工作台`
         )
       }
-      await loadWorkbenchForMaterial(id)
-    }
-    void run().catch((err) => notify(formatAppError(err, '打开工作台素材失败'), 'error'))
+    },
+    [isTauri, notify, openWorkbenchMaterial, refreshWorkbenchMaterialStats]
+  )
+
+  const markCrawlTaskUsed = (id: string) => {
+    void openWorkbenchMaterial(id, { navigate: false })
   }
 
   const discardCrawlTask = (id: string) => {
@@ -2924,21 +3333,87 @@ export function useAppStore() {
         return true
       }
       try {
+        const deletedPath = rustMaterialsRef.current.get(opts.materialId)?.filePath ?? null
+        const prevWorkbenchEntries = deriveWorkbenchMaterials({
+          materials: Array.from(rustMaterialsRef.current.values()),
+          statsByMaterial: workbenchStatsByMaterial,
+          tasks: Array.from(rustTasksRef.current.values()),
+          exportsList,
+          activeMaterialId: activeMaterialIdRef.current,
+        })
+        const nextWorkbenchId = pickNextWorkbenchMaterialId(prevWorkbenchEntries, opts.materialId)
         const res = await tauriApi.deleteMaterial(opts)
         rustMaterialsRef.current.delete(opts.materialId)
+        autoAnalyzedMaterialIdsRef.current.delete(opts.materialId)
+        setWorkbenchStatsByMaterial((prev) => {
+          if (!(opts.materialId in prev)) return prev
+          const next = { ...prev }
+          delete next[opts.materialId]
+          return next
+        })
+        setWorkbenchAnalyzeErrorByMat((prev) => {
+          if (!(opts.materialId in prev)) return prev
+          const next = { ...prev }
+          delete next[opts.materialId]
+          return next
+        })
         setMaterialsVersion((v) => v + 1)
         setCrawlTasks((prev) => prev.filter((t) => t.id !== opts.materialId))
-        if (activeMaterialId === opts.materialId) {
-          const remaining = Array.from(rustMaterialsRef.current.values())
-          setActiveMaterialId(remaining[0]?.id ?? null)
+        if (deletedPath) {
+          setSelectedRefVideoPaths((prev) => prev.filter((p) => p !== deletedPath))
+          setLocalSeedPaths((prev) => prev.filter((p) => p !== deletedPath))
         }
-        // Refresh tasks & episodes after unlink/cancel
-        void tauriApi.listTasks(activeProjectIdRef.current).then((list) => {
+        if (activeMaterialIdRef.current === opts.materialId) {
+          const fallbackId =
+            nextWorkbenchId ?? Array.from(rustMaterialsRef.current.values())[0]?.id ?? null
+          if (fallbackId) {
+            void loadWorkbenchForMaterial(fallbackId, { resetBeforeLoad: true }).catch(() => {})
+          } else {
+            const reset = createWorkbenchSwitchState(null)
+            setActiveMaterialId(reset.activeMaterialId)
+            activeMaterialIdRef.current = reset.activeMaterialId
+            chaptersRef.current = reset.chapters
+            setChapters(reset.chapters)
+            setWorkbenchScripts(reset.workbenchScripts)
+            setEdlPast(reset.edlPast)
+            setEdlFuture(reset.edlFuture)
+            setExportQuality(reset.exportQuality)
+            setIsWorkbenchLoading(false)
+            setWorkbenchLoadError(null)
+          }
+        }
+        // Refresh tasks & style profiles so removed source_videos entries disappear immediately
+        const pid = activeProjectIdRef.current
+        const [tasksRes, profilesRes] = await Promise.allSettled([
+          tauriApi.listTasks(pid),
+          tauriApi.listStyleProfiles(pid),
+        ])
+        if (tasksRes.status === 'fulfilled') {
           const nextMap = new Map<string, TaskRecord>()
-          for (const t of list) nextMap.set(t.id, t)
+          for (const t of tasksRes.value) nextMap.set(t.id, t)
           rustTasksRef.current = nextMap
-          setBatchTasks(list.map(mapTaskFromRust))
-        })
+          setBatchTasks(tasksRes.value.map(mapTaskFromRust))
+        }
+        if (profilesRes.status === 'fulfilled') {
+          setStyleProfiles(profilesRes.value)
+          setSelectedStyleProfile((prev) => {
+            if (!prev) return profilesRes.value[0] ?? null
+            return profilesRes.value.find((p) => p.id === prev.id) ?? profilesRes.value[0] ?? null
+          })
+        }
+        // Reset similar-search cache signature; re-run automatically if real videos remain
+        lastSimilarAttemptedSigRef.current = null
+        lastSimilarSucceededSigRef.current = null
+        const hasRemainingReal = Array.from(rustMaterialsRef.current.values()).some(
+          (m) => m.status !== 'discarded' && Boolean(m.filePath?.trim()) && !m.filePath?.trim().startsWith('/demo/')
+        )
+        if (hasRemainingReal) {
+          pendingAutoSimilarRef.current = { projectId: pid }
+          setAutoSimilarTick((t) => t + 1)
+        } else {
+          setSimilarResult(null)
+          setSimilarCandidates([])
+        }
         const exportNote =
           res.unlinkedExportsCount > 0 ? `，已保留 ${res.unlinkedExportsCount} 条导出记录` : ''
         const fileNote =
@@ -2950,7 +3425,7 @@ export function useAppStore() {
         return false
       }
     },
-    [activeMaterialId, isTauri, notify, notifyError]
+    [exportsList, isTauri, loadWorkbenchForMaterial, notify, notifyError, workbenchStatsByMaterial]
   )
 
   const deleteTask = React.useCallback(
@@ -3531,27 +4006,43 @@ export function useAppStore() {
     [isTauri]
   )
 
-  const triggerWorkbenchAnalyze = React.useCallback(async () => {
-    if (!isTauri) {
-      notify('浏览器预览模式未连接 Python sidecar，无法执行真实画面分析（演示模式）', 'info')
-      return null
-    }
-    const matId = activeMaterialIdRef.current
-    if (!matId) {
-      notify('当前没有可分析的素材', 'warning')
-      return null
-    }
-    try {
-      const task = await tauriApi.triggerWorkbenchAnalyze(matId)
-      rustTasksRef.current.set(task.id, task)
-      setBatchTasks((prev) => [mapTaskFromRust(task), ...prev])
-      notify('已提交画面分析任务至单槽队列（完成后将刷新分段建议）', 'info')
-      return task
-    } catch (err) {
-      notifyError(err, '提交画面分析失败')
-      return null
-    }
-  }, [isTauri, notify, notifyError])
+  const triggerWorkbenchAnalyzeForMaterial = React.useCallback(
+    async (targetMatId?: string) => {
+      if (!isTauri) {
+        notify('浏览器预览模式未连接 Python sidecar，无法执行真实画面分析（演示模式）', 'info')
+        return null
+      }
+      const matId = targetMatId ?? activeMaterialIdRef.current
+      if (!matId) {
+        notify('当前没有可分析的素材', 'warning')
+        return null
+      }
+      setWorkbenchAnalyzeErrorByMat((prev) => {
+        if (!(matId in prev)) return prev
+        const next = { ...prev }
+        delete next[matId]
+        return next
+      })
+      try {
+        const task = await tauriApi.triggerWorkbenchAnalyze(matId)
+        rustTasksRef.current.set(task.id, task)
+        setBatchTasks((prev) => [mapTaskFromRust(task), ...prev.filter((t) => t.id !== task.id)])
+        notify('已提交画面分析任务至队列（切换其他视频不影响后台分析）', 'info')
+        return task
+      } catch (err) {
+        const msg = formatAppError(err, '提交画面分析失败')
+        setWorkbenchAnalyzeErrorByMat((prev) => ({ ...prev, [matId]: msg }))
+        notifyError(err, '提交画面分析失败')
+        return null
+      }
+    },
+    [isTauri, notify, notifyError]
+  )
+
+  const triggerWorkbenchAnalyze = React.useCallback(
+    () => triggerWorkbenchAnalyzeForMaterial(undefined),
+    [triggerWorkbenchAnalyzeForMaterial]
+  )
 
   const generateSegmentVoiceTask = React.useCallback(
     async (params: {
@@ -3638,6 +4129,80 @@ export function useAppStore() {
     () => (activeMaterialId ? rustMaterialsRef.current.get(activeMaterialId) ?? null : null),
     [activeMaterialId, materialsVersion]
   )
+
+  const workbenchMaterials = React.useMemo(
+    () =>
+      deriveWorkbenchMaterials({
+        materials: Array.from(rustMaterialsRef.current.values()),
+        statsByMaterial: workbenchStatsByMaterial,
+        tasks: Array.from(rustTasksRef.current.values()),
+        exportsList,
+        activeMaterialId,
+      }),
+    [activeMaterialId, batchTasks, exportsList, materialsVersion, workbenchStatsByMaterial]
+  )
+
+  const addablePoolMaterials = React.useMemo(
+    () =>
+      deriveAddablePoolMaterials({
+        materials: Array.from(rustMaterialsRef.current.values()),
+        workbenchMaterialIds: new Set(workbenchMaterials.map((e) => e.id)),
+        statsByMaterial: workbenchStatsByMaterial,
+      }),
+    [materialsVersion, workbenchMaterials, workbenchStatsByMaterial]
+  )
+
+  const activeWorkbenchAnalyzeError = activeMaterialId
+    ? (workbenchAnalyzeErrorByMat[activeMaterialId] ?? null)
+    : null
+
+  // Auto-trigger screen analysis ONCE when entering workbench for an unanalyzed real local video
+  React.useEffect(() => {
+    if (activePage !== 'workbench') return
+    if (!activeMaterialId || !activeMaterial) return
+    const stats = workbenchStatsByMaterial[activeMaterialId]
+    const matTasks = Array.from(rustTasksRef.current.values()).filter(
+      (t) => t.materialId === activeMaterialId && t.kind === 'analyze'
+    )
+    const hasActiveAnalyzeTask = matTasks.some(
+      (t) => t.status === 'queued' || t.status === 'running'
+    )
+    const hasFailedAnalyzeTask =
+      matTasks.some((t) => t.status === 'failed') ||
+      Boolean(workbenchAnalyzeErrorByMat[activeMaterialId])
+    const isDemo =
+      Boolean(activeMaterial.metadata?.isDemo === true) ||
+      Boolean(activeMaterial.filePath?.startsWith('/demo/'))
+
+    const shouldRun = shouldAutoAnalyzeMaterial({
+      isTauri,
+      materialId: activeMaterialId,
+      filePath: activeMaterial.filePath,
+      isDemo,
+      statsLoaded: Boolean(stats?.loaded),
+      segmentsCount: stats?.segmentsCount ?? 0,
+      isWorkbenchLoading,
+      hasActiveAnalyzeTask,
+      hasFailedAnalyzeTask,
+      alreadyAutoTriggered: autoAnalyzedMaterialIdsRef.current.has(activeMaterialId),
+    })
+
+    if (shouldRun) {
+      autoAnalyzedMaterialIdsRef.current.add(activeMaterialId)
+      void triggerWorkbenchAnalyzeForMaterial(activeMaterialId)
+    }
+  }, [
+    activeMaterial,
+    activeMaterialId,
+    activePage,
+    batchTasks,
+    isTauri,
+    isWorkbenchLoading,
+    triggerWorkbenchAnalyzeForMaterial,
+    workbenchAnalyzeErrorByMat,
+    workbenchStatsByMaterial,
+  ])
+
   const activeMaterialRightsStatus: 'unknown' | 'cc' | 'authorized' | 'restricted' =
     activeMaterial?.rightsStatus ??
     (crawlTasks.find((m) => m.id === activeMaterialId)?.rightsStatus as
@@ -3659,6 +4224,14 @@ export function useAppStore() {
     activeMaterialId,
     activeMaterial,
     activeMaterialRightsStatus,
+    workbenchMaterials,
+    addablePoolMaterials,
+    isWorkbenchLoading,
+    workbenchLoadError,
+    activeWorkbenchAnalyzeError,
+    openWorkbenchMaterial,
+    addMaterialsToWorkbench,
+    triggerWorkbenchAnalyzeForMaterial,
     activeEpisodeId,
     activeEpisode,
     setActiveEpisodeId,

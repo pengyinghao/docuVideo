@@ -17,13 +17,16 @@ from .providers import infer_with_cancel
 THUMB_LIMIT = 512 * 1024
 RERANK_BATCH_LIMIT = 4
 TASK_TIMEOUT = 165
-QUERY_TIMEOUT = 75
-QUERY_RETRY_TIMEOUT = 45
-RANK_TIMEOUT = 65
+QUERY_TIMEOUT = 45
+QUERY_RETRY_TIMEOUT = 25
+RANK_TIMEOUT = 35
+RANK_RESERVE = RANK_TIMEOUT + 2
+RANK_BATCH_SIZE = 4
+SHEET_TILE_EDGE = 192
 SEED_WORKERS = 4
 SEED_SAMPLE_TIMEOUT = 40
 LOCAL_SAMPLE_TIMEOUT = 60
-QUERY_FRAME_LIMIT = 8
+QUERY_FRAME_LIMIT = 4
 RANK_SEED_LIMIT = 4
 AUDIO_SEED_LIMIT = 6
 AUDIO_SECONDS_LIMIT = 60
@@ -107,7 +110,7 @@ def discovery_infer(model, operation, payload, timeout, cancel):
 def discover_queries(model, primary, extra, notes, cancel):
     analysis = {}
     for retry, frames, timeout in ((False, (primary + extra)[:QUERY_FRAME_LIMIT], QUERY_TIMEOUT),
-                                   (True, primary, QUERY_RETRY_TIMEOUT)):
+                                   (True, representatives(primary, 2), QUERY_RETRY_TIMEOUT)):
         try:
             remaining = cancel.end - monotonic() - 45
             require(remaining > 0, "No time left for visual query inference", "INFERENCE_TIMEOUT")
@@ -325,11 +328,11 @@ def speech_queries(media, asr, seeds, work, notes, sample_elapsed, progress, can
     return queries
 
 
-def recall(ingest, queries, excluded, notes, progress, cancel):
+def recall(ingest, queries, excluded, notes, progress, cancel, *, reserve=25):
     results, failures, matches, filtered = [], [], {}, set()
     for index, query in enumerate(queries):
         check_cancel(cancel)
-        remaining = cancel.end - monotonic() - 25
+        remaining = cancel.end - monotonic() - reserve
         if remaining <= 0:
             notes.append("YouTube search reached its time budget.")
             break
@@ -396,8 +399,30 @@ def heuristic(candidate, colors, seeds, queries):
                         "seedIndex": index, "method": "heuristic", "confidence": "low"}
 
 
+def candidate_sheet(media, batch, work, cancel):
+    inputs, filters = [], []
+    edge = SHEET_TILE_EDGE
+    for index, (_, jpeg) in enumerate(batch):
+        path = work / f"rank-tile-{index}.jpg"
+        path.write_bytes(jpeg)
+        inputs.extend(["-f", "mjpeg", "-max_pixels", "4194304", *media.local_input(path)])
+        filters.append(f"[{index}:v]scale={edge}:{edge}:force_original_aspect_ratio=decrease,"
+                       f"pad={edge}:{edge}:(ow-iw)/2:(oh-ih)/2,setsar=1[t{index}]")
+    output = "t0"
+    if len(batch) > 1:
+        tiles = "".join(f"[t{i}]" for i in range(len(batch)))
+        layout = "|".join(f"{i % 2 * edge}_{i // 2 * edge}" for i in range(len(batch)))
+        filters.append(f"{tiles}xstack=inputs={len(batch)}:layout={layout}:fill=black[sheet]")
+        output = "sheet"
+    return media.ffmpeg([
+        "-filter_complex_threads", "1", *inputs, "-filter_complex", ";".join(filters),
+        "-map", f"[{output}]", "-frames:v", "1", "-c:v", "mjpeg",
+        "-q:v", "4", "-f", "image2pipe", "pipe:1",
+    ], timeout=2, max_output_bytes=THUMB_LIMIT, cancel_event=cancel)
+
+
 def rank(media, candidates, queries, seeds, model, allow_fallback, work, notes, progress, cancel, limit):
-    thumb_end = min(monotonic() + 30, cancel.end - (12 if model else 1))
+    thumb_end = min(monotonic() + 30, cancel.end - (RANK_RESERVE if model else 1))
 
     def analyze(candidate, stopped, advance):
         jpeg, colors = None, None
@@ -422,7 +447,7 @@ def rank(media, candidates, queries, seeds, model, allow_fallback, work, notes, 
         return [candidate for candidate, _ in rows]
 
     references = representatives([frames[len(frames) // 2] for _, frames, *_ in seeds], RANK_SEED_LIMIT)
-    batch_size = 4
+    batch_size = RANK_BATCH_SIZE
     if len(references) < len(seeds):
         notes.append(f"Visual reranking used {len(references)} representative seeds; "
                      "heuristic scores compared all sampled seeds.")
@@ -431,41 +456,35 @@ def rank(media, candidates, queries, seeds, model, allow_fallback, work, notes, 
     if len(shortlist) < len(eligible):
         notes.append("Visual model shortlist capped; remaining candidates have heuristic evidence only.")
     scored = {}
-    def score_batch(batch, timeout):
-        metadata = [{"id": c["id"], "title": c["title"]} for c, _ in batch]
-        images = references + [model_frame(0, jpeg, 0) for _, jpeg in batch]
-        result = discovery_infer(model, RANK_OPERATION, {
-            "frames": images, "seedCount": len(references), "candidates": metadata,
-        }, timeout, cancel)
-        ranks = validated_ranks(result, {c["id"] for c in metadata}, len(references))
-        return {identifier: (score, reason, references[seed]["seedIndex"])
-                for identifier, (score, reason, seed) in ranks.items()}
-
     for start in range(0, len(shortlist), batch_size):
-        batch = shortlist[start:start + batch_size]
-        # Keep completed ranks if the discovery deadline cannot fit another full batch.
-        remaining = cancel.end - monotonic() - 1
-        if remaining <= 5 and allow_fallback:
-            notes.append("Visual reranking reached its time budget; using completed scores.")
+        check_cancel(cancel)
+        if cancel.end - monotonic() < RANK_RESERVE:
+            notes.append("Visual reranking reached its time budget; keeping completed scores.")
             break
+        batch = shortlist[start:start + batch_size]
+        metadata = [{"id": candidate["id"], "title": candidate["title"]} for candidate, _ in batch]
         try:
-            scores = score_batch(batch, min(RANK_TIMEOUT, remaining))
+            sheet = candidate_sheet(media, batch, work, cancel)
+            remaining = cancel.end - monotonic() - 1
+            if remaining < RANK_TIMEOUT:
+                notes.append("Visual reranking reached its time budget; keeping completed scores.")
+                break
+            result = discovery_infer(model, RANK_OPERATION, {
+                "frames": references + [model_frame(0, sheet, 0)],
+                "seedCount": len(references), "candidates": metadata, "candidateContactSheet": True,
+            }, RANK_TIMEOUT, cancel)
+            ranks = validated_ranks(result, {row["id"] for row in metadata}, len(references))
+            scores = {identifier: (score, reason, references[seed]["seedIndex"])
+                      for identifier, (score, reason, seed) in ranks.items()}
         except SidecarError as exc:
-            if exc.code == "CANCELLED":
+            if exc.code == "CANCELLED" or not allow_fallback:
                 raise
-            notes.append(f"Visual reranking attempt failed ({exc.code}): {exc}.")
-            retry_budget = min(35, cancel.end - monotonic() - 1)
-            if exc.code not in {"INFERENCE_TIMEOUT", "INFERENCE_RESULT_INVALID"} or retry_budget <= 5:
-                if not allow_fallback:
-                    raise
-                break
-            try:
-                scores = score_batch(batch[:max(1, len(batch) // 2)], retry_budget)
-            except SidecarError as retry_error:
-                if retry_error.code == "CANCELLED" or not allow_fallback:
-                    raise
-                notes.append(f"Visual reranking retry failed ({retry_error.code}): {retry_error}.")
-                break
+            if exc.code == "INFERENCE_TIMEOUT":
+                notes.append("Visual reranking batch timed out; keeping completed scores "
+                             "and using heuristic scores for remaining candidates.")
+            else:
+                notes.append(f"Visual reranking attempt failed ({exc.code}): {exc}.")
+            break
         scored.update(scores)
         if len(scores) < len(batch):
             notes.append(f"Visual model returned usable ranks for {len(scores)} of {len(batch)} candidates.")
@@ -554,7 +573,8 @@ def _find_similar(media, ingest, payload, vlm, asr, progress, cancel):
         timings["analyze"] = round((monotonic() - start) * 1000)
         start = monotonic()
         progress("search", 30, "Searching YouTube metadata")
-        candidates, filtered = recall(ingest, queries, excluded, notes, progress, cancel)
+        candidates, filtered = recall(ingest, queries, excluded, notes, progress, cancel,
+                                      reserve=RANK_RESERVE if model else 25)
         timings["search"] = round((monotonic() - start) * 1000)
         start = monotonic()
         progress("rerank", 60, "Comparing candidate evidence")

@@ -907,7 +907,7 @@ export function useTimelinePlayer({
     enforceSingleVideoAudio(activeVideoSlotRef.current)
   }, [enforceSingleVideoAudio, originalMuted, originalVolume, playbackRate, activeVideoSlot, activeClipId, chapters])
 
-  // Reset source duration and preloads cleanly when switching material videoSrc
+  // Reset source duration, preloads, narration cache, and active slot cleanly when switching material videoSrc
   const prevVideoSrcRef = React.useRef<string | undefined>(videoSrc)
   React.useEffect(() => {
     if (initialSourceDurationSec && initialSourceDurationSec > 0) {
@@ -917,20 +917,54 @@ export function useTimelinePlayer({
     prevVideoSrcRef.current = videoSrc
     invalidateVideoPreload()
     pendingSwapRef.current = null
+    edlSigRef.current = ''
+    seekingTargetRef.current = { A: null, B: null }
+    narrationStateRef.current = {
+      A: { src: '', ready: false, token: ++narrationTokenRef.current },
+      B: { src: '', ready: false, token: ++narrationTokenRef.current },
+    }
+    activeNarrationSlotRef.current = 'A'
+    activeVideoSlotRef.current = 'A'
+    setActiveVideoSlot('A')
     setIsPlaying(false)
     isPlayingRef.current = false
     setTimelineClockImmediate(0, true)
+    stopAudition()
     pauseAllVideos()
     pauseAllNarration(false)
+    ;(['A', 'B'] as const).forEach((slot) => {
+      const v = getVideoEl(slot)
+      if (v && videoSrc) {
+        try {
+          v.load()
+        } catch {
+          // ignore transient load error
+        }
+      }
+      const n = getNarrationEl(slot)
+      if (n) {
+        try {
+          n.removeAttribute('src')
+          n.load()
+        } catch {
+          // ignore
+        }
+      }
+    })
+    applyVideoStack('A', false)
     if (!initialSourceDurationSec || initialSourceDurationSec <= 0) {
       setSourceDurationSec(DEFAULT_DEMO_DURATION_SEC)
     }
   }, [
+    applyVideoStack,
+    getNarrationEl,
+    getVideoEl,
     initialSourceDurationSec,
     invalidateVideoPreload,
     pauseAllNarration,
     pauseAllVideos,
     setTimelineClockImmediate,
+    stopAudition,
     videoSrc,
   ])
 

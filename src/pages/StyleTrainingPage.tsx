@@ -25,6 +25,8 @@ import {
   DeleteMaterialDialog,
   type DeleteMaterialTarget,
 } from '@/components/shared/DeleteMaterialDialog'
+import { VideoPreviewModal } from '@/components/shared/VideoPreviewModal'
+import { extractYoutubeVideoId, type VideoPreviewTarget } from '@/lib/videoPreview'
 import { SimilarVideoFinderCard } from '@/components/features/assets/SimilarVideoFinderCard'
 import { CreationHistoryPanel } from '@/components/features/assets/CreationHistoryPanel'
 import { SourceInputCards } from '@/components/features/assets/SourceInputCards'
@@ -240,6 +242,43 @@ export function StyleTrainingPage({
   const [loadingCounts, setLoadingCounts] = React.useState(false)
   const [deletingMaterial, setDeletingMaterial] = React.useState(false)
   const [deleteError, setDeleteError] = React.useState<string | null>(null)
+  const [previewTarget, setPreviewTarget] = React.useState<VideoPreviewTarget | null>(null)
+
+  const handlePreviewSeed = React.useCallback((seed: SimilarSeedItem) => {
+    setPreviewTarget({
+      kind: 'local',
+      title: seed.label,
+      filePath: seed.filePath,
+      durationLabel: seed.duration,
+      thumbnail: seed.thumbnail,
+      subtitle: seed.statusLabel,
+      isDemo: seed.isDemo,
+    })
+  }, [])
+
+  const handlePreviewTask = React.useCallback((task: CrawlTaskItem) => {
+    setPreviewTarget({
+      kind: 'local',
+      title: task.title,
+      filePath: task.filePath,
+      durationLabel: task.duration,
+      thumbnail: task.thumbnail,
+      subtitle: task.subtitle,
+      isDemo: task.isDemo,
+    })
+  }, [])
+
+  const handlePreviewCandidate = React.useCallback((candidate: CandidateVideoItem) => {
+    setPreviewTarget({
+      kind: 'youtube',
+      title: candidate.title,
+      videoId: extractYoutubeVideoId(candidate.sourceUrl, candidate.id),
+      sourceUrl: candidate.sourceUrl,
+      durationLabel: candidate.duration,
+      thumbnail: candidate.thumbnail,
+      subtitle: candidate.channel,
+    })
+  }, [])
 
   const openDeleteDialog = React.useCallback(
     async (target: DeleteMaterialTarget) => {
@@ -618,7 +657,13 @@ export function StyleTrainingPage({
                             <Square className="h-4 w-4 text-[#9ab1aa]" />
                           )}
                         </button>
-                        <div className="relative h-12 w-20 shrink-0 overflow-hidden rounded-lg bg-[#162730]">
+                        <button
+                          type="button"
+                          onClick={() => handlePreviewSeed(seed)}
+                          aria-label={`播放 ${seed.label}`}
+                          title="点击预览播放"
+                          className="group relative h-12 w-20 shrink-0 cursor-pointer overflow-hidden rounded-lg bg-[#162730]"
+                        >
                           <MediaThumb
                             src={seed.thumbnail}
                             alt={seed.label}
@@ -626,12 +671,15 @@ export function StyleTrainingPage({
                             placeholderClassName="from-[#1b333f] to-[#12242d] text-white/45"
                             iconClassName="h-4 w-4"
                           />
+                          <span className="absolute inset-0 flex items-center justify-center bg-black/25 opacity-0 transition-opacity group-hover:opacity-100">
+                            <Play className="h-4 w-4 fill-white text-white" />
+                          </span>
                           {seed.duration && (
                             <span className="absolute bottom-0.5 right-0.5 rounded bg-black/75 px-1 py-0.5 text-[9px] font-semibold text-white tabular-nums">
                               {seed.duration}
                             </span>
                           )}
-                        </div>
+                        </button>
                         <div className="min-w-0 flex-1 space-y-0.5">
                           <div
                             className="truncate text-xs font-semibold text-[#173342]"
@@ -640,21 +688,26 @@ export function StyleTrainingPage({
                             {seed.label}
                           </div>
                           <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[#617981]">
-                            <Badge
-                              variant={seed.source === 'material' ? 'default' : 'neutral'}
-                              className="px-1.5 py-0 text-[10px]"
-                            >
-                              {seed.source === 'material' ? '项目视频' : '历史参考'}
-                            </Badge>
                             {seed.duration && (
                               <span className="inline-flex items-center gap-0.5 tabular-nums">
                                 <Clock className="h-2.5 w-2.5" />
                                 {seed.duration}
                               </span>
                             )}
-                            <span className="truncate text-[#7a929e]">{seed.statusLabel}</span>
+                            <span className="truncate text-[#7a929e]">
+                              {seed.source === 'material' ? seed.statusLabel : '风格参考'}
+                            </span>
                           </div>
                         </div>
+                        <button
+                          type="button"
+                          aria-label={`播放 ${seed.label}`}
+                          title="预览播放"
+                          onClick={() => handlePreviewSeed(seed)}
+                          className="shrink-0 cursor-pointer rounded-md p-1 text-[#617981] hover:bg-[#e5f5ef] hover:text-[#0a7c6b]"
+                        >
+                          <Play className="h-3.5 w-3.5 fill-current" />
+                        </button>
                         {seed.materialId ? (
                           <button
                             type="button"
@@ -935,6 +988,8 @@ export function StyleTrainingPage({
             onGoSettings={onGoSettings}
             onGoManualSearch={() => setTab('manual')}
             onGoPool={() => setTab('pool')}
+            onGoManageVideos={() => setTab('videos')}
+            onPreviewSeed={handlePreviewSeed}
           />
           {showHistoryPanel && (
             <CreationHistoryPanel
@@ -966,6 +1021,7 @@ export function StyleTrainingPage({
             }}
             onAddToPool={onAddCandidateToPool}
             onSwitchToPool={() => setTab('pool')}
+            onPreviewCandidate={handlePreviewCandidate}
           />
         </TabsContent>
 
@@ -983,6 +1039,7 @@ export function StyleTrainingPage({
             onRestore={onRestoreTask}
             onDelete={onDeleteMaterial ? handleDeleteFromCrawlTask : undefined}
             onChangeCollection={onChangeCollection}
+            onPreviewTask={handlePreviewTask}
           />
         </TabsContent>
 
@@ -1007,6 +1064,7 @@ export function StyleTrainingPage({
             }}
             onAddToPool={onAddCandidateToPool}
             onSwitchToPool={() => setTab('pool')}
+            onPreviewCandidate={handlePreviewCandidate}
           />
         </TabsContent>
       </Tabs>
@@ -1019,6 +1077,12 @@ export function StyleTrainingPage({
         error={deleteError}
         onClose={() => !deletingMaterial && setDeleteTarget(null)}
         onConfirm={handleConfirmDelete}
+      />
+
+      <VideoPreviewModal
+        target={previewTarget}
+        onClose={() => setPreviewTarget(null)}
+        onNotify={onNotify}
       />
     </div>
   )

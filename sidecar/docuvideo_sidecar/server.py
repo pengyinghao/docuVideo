@@ -3,9 +3,13 @@ import hmac
 import json
 import logging
 import os
+import select
+import socket
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Event, Thread
 from urllib.parse import parse_qs, quote, urlsplit
 
 from . import __version__
@@ -20,6 +24,7 @@ from .models import change_model, delete_model, download_model, list_models, ver
 from .pipeline.cache import ByteCache, DiskCache
 from .pipeline.export import export_package
 from .pipeline.ingest import Ingest, search_exclusions
+from .pipeline.preview import PreviewResolver
 from .pipeline.providers import CloudProvider, LocalHTTPProvider, RoutedProvider
 from .pipeline.script import generate_script_candidates
 from .pipeline.similar import find_similar
@@ -28,6 +33,7 @@ from .pipeline.style import analyze_style
 from .pipeline.subtitle import FasterWhisperProvider, align_segment, srt
 from .pipeline.voice import (DEFAULT_VOICE, KokoroProvider, LocalTTSProvider, PiperProvider, naturalness_check,
                              synthesize, voice_catalog)
+from .runner import shutdown_requested
 from .tasks import TaskManager
 
 LOG = logging.getLogger(__name__)
@@ -220,6 +226,7 @@ class SidecarServer(ThreadingHTTPServer):
         self.config = config
         self.media = media or Media(config)
         self.cloud = CloudProvider(config)
+        self.preview = PreviewResolver(Ingest(self.media))
         roots = [Path(root) for root in config.allowed_roots.split(":") if root]
         require((not config.allowed_roots or roots) and all(root.is_absolute() for root in roots),
                 "Allowed roots must be absolute")
@@ -293,6 +300,33 @@ class Handler(BaseHTTPRequestHandler):
         require(isinstance(value, dict), "Expected a JSON object")
         return value
 
+    @contextmanager
+    def _watch_disconnect(self):
+        cancel, done = Event(), Event()
+
+        def watch():
+            while not done.is_set():
+                if shutdown_requested.is_set():
+                    cancel.set()
+                    return
+                try:
+                    readable, _, _ = select.select([self.connection], [], [], 0.05)
+                    if readable:
+                        if not self.connection.recv(1, socket.MSG_PEEK):
+                            cancel.set()
+                        return
+                except OSError:
+                    cancel.set()
+                    return
+
+        watcher = Thread(target=watch, daemon=True)
+        watcher.start()
+        try:
+            yield cancel
+        finally:
+            done.set()
+            watcher.join()
+
     def _events(self, task, after_seq):
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
@@ -308,7 +342,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path)
         parts = path.path.strip("/").split("/")
         require(self.headers.get("Host", "").split(":")[0] in ("127.0.0.1", "localhost")
-                and not self.headers.get("Origin"), "Native loopback requests only", "UNAUTHORIZED")
+                and "Origin" not in self.headers, "Native loopback requests only", "UNAUTHORIZED")
         if self.command == "GET" and parts == ["health"]:
             self._json(200, {"status": "ok", "service": "docuvideo-engine", "version": __version__,
                              "ffmpegOk": self.server.media.available(),
@@ -326,6 +360,17 @@ class Handler(BaseHTTPRequestHandler):
         elif self.command == "GET" and parts == ["models"]:
             verify = parse_qs(path.query).get("verify") == ["1"]
             self._json(200, list_models(self.server.config.models_dir, verify=verify))
+        elif self.command == "POST" and parts == ["preview"]:
+            body = self._body()
+            with self._watch_disconnect() as cancel:
+                try:
+                    result = self.server.preview.resolve(body, cancel)
+                except SidecarError:
+                    if not cancel.is_set():
+                        raise
+                    self.close_connection = True
+                else:
+                    self._json(200, result)
         elif self.command == "POST" and parts == ["tasks"]:
             body = self._body()
             payload = self.server.bind_payload(body.get("payload", {}))
@@ -355,7 +400,7 @@ class Handler(BaseHTTPRequestHandler):
         except SidecarError as err:
             status = {"NOT_FOUND": 404, "INVALID_TRANSITION": 409,
                       "NOT_IMPLEMENTED": 501, "UNAUTHORIZED": 401,
-                      "QUEUE_FULL": 429, "PATH_FORBIDDEN": 403, "MODEL_IN_USE": 409}.get(err.code, 400)
+                      "QUEUE_FULL": 429, "INGEST_RATE_LIMITED": 429, "PATH_FORBIDDEN": 403, "MODEL_IN_USE": 409}.get(err.code, 400)
             self._json(status, err.as_dict())
         except (KeyError, TypeError, ValueError, OverflowError):
             self._json(400, SidecarError("BAD_REQUEST", "Invalid JSON request").as_dict())

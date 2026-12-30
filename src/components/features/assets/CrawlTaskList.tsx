@@ -38,6 +38,7 @@ interface CrawlTaskListProps {
   onRestore: (id: string) => void
   onDelete?: (task: CrawlTaskItem) => void
   onChangeCollection: (id: string, collection: string, categoryId?: string) => void
+  onPreviewTask?: (task: CrawlTaskItem) => void
 }
 
 const STATUS_META: Record<
@@ -77,6 +78,7 @@ export function CrawlTaskList({
   onRestore,
   onDelete,
   onChangeCollection,
+  onPreviewTask,
 }: CrawlTaskListProps) {
   const [filter, setFilter] = React.useState<'all' | CrawlTaskStatus>('all')
 
@@ -157,12 +159,32 @@ export function CrawlTaskList({
               }`}
             >
               <div className="flex min-w-[260px] items-center gap-3.5">
-                <MediaThumb
-                  src={task.thumbnail}
-                  alt={task.title}
-                  className="h-12 w-20 shrink-0 rounded-xl object-cover ring-1 ring-[#ddebe4]"
-                  iconClassName="h-4 w-4"
-                />
+                {task.filePath && !task.isDemo && (task.status === 'ready' || task.status === 'used') && onPreviewTask ? (
+                  <button
+                    type="button"
+                    onClick={() => onPreviewTask(task)}
+                    aria-label={`播放 ${task.title}`}
+                    title="点击预览播放本地视频"
+                    className="group relative h-12 w-20 shrink-0 cursor-pointer overflow-hidden rounded-xl ring-1 ring-[#ddebe4]"
+                  >
+                    <MediaThumb
+                      src={task.thumbnail}
+                      alt={task.title}
+                      className="h-full w-full object-cover"
+                      iconClassName="h-4 w-4"
+                    />
+                    <span className="absolute inset-0 flex items-center justify-center bg-black/25 opacity-0 transition-opacity group-hover:opacity-100">
+                      <Play className="h-4 w-4 fill-white text-white" />
+                    </span>
+                  </button>
+                ) : (
+                  <MediaThumb
+                    src={task.thumbnail}
+                    alt={task.title}
+                    className="h-12 w-20 shrink-0 rounded-xl object-cover ring-1 ring-[#ddebe4]"
+                    iconClassName="h-4 w-4"
+                  />
+                )}
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-semibold text-[#173342]">{task.title}</span>
@@ -301,21 +323,45 @@ export function CrawlTaskList({
                 )}
 
                 {task.status === 'ready' && (
-                  <Button
-                    variant="pill"
-                    size="sm"
-                    onClick={() => onSendToWorkbench(task)}
-                    className="px-4"
-                  >
-                    <Clapperboard className="h-3.5 w-3.5" />
-                    创建解说工作台
-                  </Button>
+                  <>
+                    {task.filePath && onPreviewTask && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => onPreviewTask(task)}
+                      >
+                        <Play className="h-3.5 w-3.5 fill-current" />
+                        播放
+                      </Button>
+                    )}
+                    <Button
+                      variant="pill"
+                      size="sm"
+                      onClick={() => onSendToWorkbench(task)}
+                      className="px-4"
+                    >
+                      <Clapperboard className="h-3.5 w-3.5" />
+                      进入工作台
+                    </Button>
+                  </>
                 )}
 
                 {task.status === 'used' && (
-                  <Button variant="outline" size="sm" onClick={() => onSendToWorkbench(task)}>
-                    打开工作台
-                  </Button>
+                  <>
+                    {task.filePath && onPreviewTask && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => onPreviewTask(task)}
+                      >
+                        <Play className="h-3.5 w-3.5 fill-current" />
+                        播放
+                      </Button>
+                    )}
+                    <Button variant="outline" size="sm" onClick={() => onSendToWorkbench(task)}>
+                      打开工作台
+                    </Button>
+                  </>
                 )}
 
                 {task.status === 'failed' && (

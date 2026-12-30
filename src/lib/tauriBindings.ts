@@ -984,6 +984,15 @@ export interface ClearTaskHistoryResult {
   skippedBudgetSettledCount: number
 }
 
+export interface CandidatePreviewResult {
+  videoId: string
+  streamUrl: string
+  durationSec?: number | null
+  formatId?: string | null
+  height?: number | null
+  ext?: string | null
+}
+
 export interface SimilarSearchProgressEvent {
   taskId: string
   stage: string
@@ -1461,6 +1470,11 @@ export interface TauriCommands {
     result: SimilarSearchResult
   }
   cancel_similar_youtube_search: { args: { taskId: string }; result: void }
+  resolve_candidate_preview: {
+    args: { videoId?: string; sourceUrl?: string; maxHeight?: number }
+    result: CandidatePreviewResult
+  }
+  open_external_url: { args: { url: string }; result: void }
   pick_files: {
     args: { kind: 'video' | 'audio' | 'image' | 'executable' | 'directory'; multiple?: boolean }
     result: string[]

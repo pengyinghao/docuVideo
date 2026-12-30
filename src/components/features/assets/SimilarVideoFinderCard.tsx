@@ -7,6 +7,7 @@ import {
   Film,
   History,
   Loader2,
+  Play,
   RotateCcw,
   Settings2,
   Sparkles,
@@ -45,6 +46,8 @@ interface SimilarVideoFinderCardProps {
   onGoSettings?: () => void
   onGoManualSearch?: () => void
   onGoPool?: () => void
+  onGoManageVideos?: () => void
+  onPreviewSeed?: (seed: SimilarSeedItem) => void
 }
 
 const LIMIT_OPTIONS = [5, 10, 20] as const
@@ -101,9 +104,11 @@ export function SimilarVideoFinderCard({
   onGoSettings,
   onGoManualSearch,
   onGoPool,
+  onGoManageVideos,
+  onPreviewSeed,
 }: SimilarVideoFinderCardProps) {
   const [showAdvanced, setShowAdvanced] = React.useState(false)
-  const [showSeedList, setShowSeedList] = React.useState(true)
+  const [showSeedList, setShowSeedList] = React.useState(false)
   const [limit, setLimit] = React.useState<number>(10)
   const [extraQueriesRaw, setExtraQueriesRaw] = React.useState('')
   const [excludedKeys, setExcludedKeys] = React.useState<string[]>([])
@@ -146,50 +151,107 @@ export function SimilarVideoFinderCard({
 
   return (
     <Card className="space-y-4 border-[#d6ebe2] bg-white p-5">
-      {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
+      {/* Compact Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <Sparkles className="h-4 w-4 text-[#0a7c6b]" />
-            <h2 className="text-base font-bold text-[#173342]">
-              自动分析项目全部视频并发现相似
-            </h2>
-            <Badge variant="default" className="text-[11px] tabular-nums">
-              {activeSeeds.length > MAX_AUTO_SIMILAR_SEEDS
-                ? `将分析前 ${willAnalyzeCount} / ${activeSeeds.length} 条真实视频`
-                : `将自动分析当前项目全部真实视频（${activeSeeds.length} 条）`}
-            </Badge>
+            <h2 className="text-base font-bold text-[#173342]">相似 YouTube 推荐</h2>
+            {usableSeeds.length > 0 && (
+              <Badge variant="default" className="text-[11px] tabular-nums">
+                {activeSeeds.length > MAX_AUTO_SIMILAR_SEEDS
+                  ? `自动分析前 ${willAnalyzeCount}/${activeSeeds.length} 条`
+                  : `项目内 ${activeSeeds.length} 条视频 · 自动全部参与分析`}
+              </Badge>
+            )}
             {excludedKeys.length > 0 && (
               <Badge variant="neutral" className="text-[11px] tabular-nums">
                 已排除 {excludedKeys.length} 条
               </Badge>
             )}
           </div>
-          <p className="text-xs text-[#5a7280]">
-            无需手动挑选或重复上传单条种子视频；系统会自动综合项目内的全部真实视频理解主题与画面，检索相似 YouTube 候选（仅获取元数据，不自动下载或抓取字幕）。
-          </p>
+          {usableSeeds.length > 0 && (
+            <p className="text-xs text-[#5a7280]">
+              上传或切换项目视频后将自动分析并推荐相似候选（仅获取元数据，不自动下载）。
+            </p>
+          )}
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => void onPickLocalSeeds()}
-            disabled={isSearching || isUploadingSeed}
-          >
-            {isUploadingSeed ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Upload className="h-3.5 w-3.5" />
-            )}
-            {isUploadingSeed ? '正在导入到项目…' : '导入本地视频到项目'}
-          </Button>
           {usableSeeds.length > 0 && (
+            <>
+              {isSearching && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void onCancel()}
+                >
+                  <X className="h-3.5 w-3.5" />
+                  取消
+                </Button>
+              )}
+              <Button
+                type="button"
+                size="sm"
+                onClick={handleSubmit}
+                disabled={isSearching || activeSeeds.length === 0 || isUploadingSeed}
+                className="min-w-[132px]"
+              >
+                {isSearching ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="h-3.5 w-3.5" />
+                )}
+                {isSearching ? '正在分析推荐…' : '重新推荐'}
+              </Button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Compact playable thumbnail strip (default collapsed grid avoids duplication) */}
+      {usableSeeds.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#e0efe8] bg-[#f8fcfa] px-3 py-2">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex items-center -space-x-2">
+              {usableSeeds.slice(0, 4).map((seed) => (
+                <button
+                  key={seed.key}
+                  type="button"
+                  onClick={() => onPreviewSeed?.(seed)}
+                  title={`播放：${seed.label}`}
+                  className="group relative h-9 w-14 shrink-0 cursor-pointer overflow-hidden rounded-lg border-2 border-white bg-[#162730] shadow-xs transition-transform hover:z-10 hover:scale-105"
+                >
+                  <MediaThumb
+                    src={seed.thumbnail}
+                    alt={seed.label}
+                    className="h-full w-full object-cover"
+                    placeholderClassName="from-[#1b333f] to-[#12242d] text-white/45"
+                    iconClassName="h-3 w-3"
+                  />
+                  <span className="absolute inset-0 flex items-center justify-center bg-black/25 opacity-0 transition-opacity group-hover:opacity-100">
+                    <Play className="h-3 w-3 fill-white text-white" />
+                  </span>
+                </button>
+              ))}
+              {usableSeeds.length > 4 && (
+                <span className="inline-flex h-9 w-9 items-center justify-center rounded-lg border-2 border-white bg-[#e4f2ec] text-[10px] font-bold text-[#0a7c6b] tabular-nums">
+                  +{usableSeeds.length - 4}
+                </span>
+              )}
+            </div>
+            <span className="truncate text-xs text-[#35515e]">
+              项目内 <strong className="tabular-nums">{usableSeeds.length}</strong> 条视频 · 点击缩略图可直接预览
+            </span>
+          </div>
+
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
             <Button
               type="button"
               variant="ghost"
               size="sm"
+              className="h-7 px-2 text-xs text-[#46616e]"
               onClick={() => setShowSeedList((v) => !v)}
             >
               {showSeedList ? (
@@ -197,11 +259,22 @@ export function SimilarVideoFinderCard({
               ) : (
                 <ChevronDown className="h-3.5 w-3.5" />
               )}
-              {showSeedList ? '收起列表' : '查看将分析的视频'}
+              {showSeedList ? '收起详情' : '展开视频列表'}
             </Button>
-          )}
+            {onGoManageVideos && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 px-2.5 text-xs"
+                onClick={onGoManageVideos}
+              >
+                查看/管理项目视频
+              </Button>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Empty Guide when no usable real project video exists */}
       {usableSeeds.length === 0 && (
@@ -274,7 +347,12 @@ export function SimilarVideoFinderCard({
                       : 'border-[#e0efe8] bg-[#f9fdfb]'
                   }`}
                 >
-                  <div className="relative h-11 w-18 shrink-0 overflow-hidden rounded-lg bg-[#162730]">
+                  <button
+                    type="button"
+                    onClick={() => onPreviewSeed?.(seed)}
+                    title={`播放：${seed.label}`}
+                    className="group relative h-11 w-18 shrink-0 cursor-pointer overflow-hidden rounded-lg bg-[#162730]"
+                  >
                     <MediaThumb
                       src={seed.thumbnail}
                       alt={seed.label}
@@ -282,12 +360,15 @@ export function SimilarVideoFinderCard({
                       placeholderClassName="from-[#1b333f] to-[#12242d] text-white/45"
                       iconClassName="h-4 w-4"
                     />
+                    <span className="absolute inset-0 flex items-center justify-center bg-black/30 opacity-0 transition-opacity group-hover:opacity-100">
+                      <Play className="h-4 w-4 fill-white text-white" />
+                    </span>
                     {seed.duration && (
                       <span className="absolute bottom-0.5 right-0.5 rounded bg-black/75 px-1 py-0.5 text-[9px] font-semibold text-white tabular-nums">
                         {seed.duration}
                       </span>
                     )}
-                  </div>
+                  </button>
 
                   <div className="min-w-0 flex-1 space-y-0.5">
                     <div
@@ -405,30 +486,20 @@ export function SimilarVideoFinderCard({
         </div>
 
         <div className="flex items-center gap-2">
-          {isSearching && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => void onCancel()}
-            >
-              <X className="h-3.5 w-3.5" />
-              取消
-            </Button>
-          )}
           <Button
             type="button"
-            size="lg"
-            onClick={handleSubmit}
-            disabled={isSearching || activeSeeds.length === 0}
-            className="min-w-[216px]"
+            variant="ghost"
+            size="sm"
+            onClick={() => void onPickLocalSeeds()}
+            disabled={isSearching || isUploadingSeed}
+            className="text-xs text-[#46616e]"
           >
-            {isSearching ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
+            {isUploadingSeed ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
-              <Sparkles className="h-4 w-4" />
+              <Upload className="h-3.5 w-3.5" />
             )}
-            {isSearching ? '正在分析项目视频…' : '分析项目视频并发现相似'}
+            {isUploadingSeed ? '导入中…' : '导入更多视频'}
           </Button>
         </div>
       </div>

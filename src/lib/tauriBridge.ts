@@ -14,6 +14,7 @@ import {
   type BudgetState,
   type BudgetSummary,
   type CallbackEndpointInfo,
+  type CandidatePreviewResult,
   type Category,
   type ClearTaskHistoryResult,
   type ClearTempCacheResult,
@@ -251,6 +252,29 @@ export const tauriApi = {
   }): Promise<SimilarSearchResult> => tauriInvoke('search_similar_youtube', params),
   cancelSimilarYoutubeSearch: (taskId: string): Promise<void> =>
     tauriInvoke('cancel_similar_youtube_search', { taskId }),
+  resolveCandidatePreview: (params: {
+    videoId?: string
+    sourceUrl?: string
+    maxHeight?: number
+  }): Promise<CandidatePreviewResult> => {
+    if (!isTauriRuntime()) {
+      return Promise.reject(new Error('浏览器预览模式暂不支持解析 YouTube 播放流，请在桌面端使用'))
+    }
+    return tauriInvoke('resolve_candidate_preview', params)
+  },
+  openExternalUrl: async (url: string): Promise<void> => {
+    const trimmed = url.trim()
+    if (!/^https?:\/\//i.test(trimmed)) {
+      throw new Error('仅支持打开 http/https 链接')
+    }
+    if (isTauriRuntime()) {
+      await tauriInvoke('open_external_url', { url: trimmed })
+      return
+    }
+    if (typeof window !== 'undefined') {
+      window.open(trimmed, '_blank', 'noopener,noreferrer')
+    }
+  },
 
   // Native file picker (rfd)
   pickFiles: (

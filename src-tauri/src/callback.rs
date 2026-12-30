@@ -511,7 +511,8 @@ fn error_code_to_http_status(code: ErrorCode) -> u16 {
         ErrorCode::ValidationError
         | ErrorCode::RightsBlocked
         | ErrorCode::VoiceUnverified
-        | ErrorCode::QualityBlocked => 400,
+        | ErrorCode::QualityBlocked
+        | ErrorCode::NoRealSeedVideo => 400,
         _ => 500,
     }
 }

@@ -489,7 +489,7 @@ pub fn seed_demo_data(db: &Database) -> AppResult<bool> {
             "cc",
             Some("sha256:batie27-visual-only-demo-64s"),
             Some("/demo/demo-source.mp4"),
-            r#"{"channel":"TruckFix Workshop","resolution":"1080p","videoOnly":true,"collection":"巴铁维修","viewsLabel":"48.2万 播放"}"#,
+            r#"{"channel":"TruckFix Workshop","resolution":"1080p","videoOnly":true,"collection":"巴铁维修","viewsLabel":"48.2万 播放","isDemo":true}"#,
         ),
         (
             "mat-batie-28",

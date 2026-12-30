@@ -37,6 +37,22 @@ fn setup_seeded_repo() -> (TempDir, Repository) {
     (dir, Repository::new(db))
 }
 
+/// Replaces seeded demo material `mat-batie-27` (`/demo/demo-source.mp4`) with a real temp file
+/// in tests that exercise stub-sidecar analyze/export pipelines rather than demo blocking.
+fn make_mat_batie_real_for_test(repo: &Repository, dir: &std::path::Path) {
+    let fake_video = dir.join("fixture-batie-27.mp4");
+    std::fs::write(&fake_video, b"fake-mp4-fixture-bytes").expect("write fixture video");
+    let conn = repo.db().lock().expect("lock db");
+    conn.execute(
+        "UPDATE materials
+         SET file_path = ?1,
+             metadata_json = json_remove(metadata_json, '$.isDemo')
+         WHERE id = 'mat-batie-27'",
+        rusqlite::params![fake_video.display().to_string()],
+    )
+    .expect("update mat-batie-27 fixture");
+}
+
 #[test]
 fn test_migrations_wal_foreign_keys_and_seed_idempotency() {
     let dir = TempDir::new().expect("temp dir");
@@ -1635,6 +1651,7 @@ async fn test_rv01_executor_submit_stream_artifacts_and_autonext_with_stub_sidec
         }
     });
 
+    make_mat_batie_real_for_test(&repo, dir.path());
     let exec = TaskExecutor::new(repo.clone(), tasks.clone(), dir.path().to_path_buf(), "test-token".to_string())
         .with_base_url(format!("http://127.0.0.1:{port}"));
     let executed = exec.run_dispatch_cycle().await.unwrap();
@@ -2755,6 +2772,7 @@ async fn test_in03_ed03_and_style_training_with_stub_sidecar() {
     };
 
     // ED-03 BGM unapproved -> RIGHTS_BLOCKED
+    make_mat_batie_real_for_test(&repo, tmp.path());
     let blocked_err = exec
         .start_export_task(
             "proj-batie",
@@ -3248,6 +3266,7 @@ async fn test_stub_cloud_fallback_script_candidates_import_local_and_four_voices
     assert_eq!(sent["allowCloudFallback"], serde_json::json!(true));
 
     // 4. build_sidecar_request also sets useModel:true + allowCloudFallback:true for Analyze when cloud enabled
+    make_mat_batie_real_for_test(&repo, dir.path());
     let analyze_task = repo
         .create_task(docuvideo_lib::models::CreateTaskInput {
             project_id: "proj-batie".to_string(),
@@ -3283,6 +3302,14 @@ async fn test_stub_cloud_fallback_script_candidates_import_local_and_four_voices
     assert_eq!(imported.status, MaterialStatus::Ready);
     assert_eq!(imported.published_fingerprint.as_deref(), Some("sha256-unique-abc"));
     assert_eq!(imported.duration_sec, 42.5);
+    // Uploading a local seed/material (ready) must NOT enter creation_history.
+    let history = repo
+        .list_creation_history(None, None, Some("proj-batie"), Some(50))
+        .unwrap();
+    assert!(
+        !history.iter().any(|h| h.canonical_url.contains(&imported.id)),
+        "ready local seed must not enter creation_history"
+    );
 
     stub_handle.abort();
 }
@@ -3683,6 +3710,7 @@ async fn export_advanced_options_loudness_ducking_encoder_passthrough_and_valida
     };
 
     // Reject invalid encoder override in start_export_task
+    make_mat_batie_real_for_test(&repo, data_tmp.path());
     let bad_enc = exec
         .start_export_task(
             "proj-batie",
@@ -4289,6 +4317,7 @@ async fn test_full_fidelity_edl_persistence_rollback_and_real_export_gates() {
     .with_base_url(&base_url);
 
     // 4a) Missing planConfirmed -> INVALID_TRANSITION
+    make_mat_batie_real_for_test(&repo, data_tmp.path());
     let err_plan = exec
         .start_export_task(
             "proj-batie",
@@ -5593,14 +5622,66 @@ async fn test_search_similar_youtube_with_stub_sidecar() {
     assert!(heur.used_fallback);
     assert!(!heur.notes.is_empty());
 
-    // 4) Validation & error mappings
+    // 4) Validation & error mappings (demo / missing / empty seeds return NO_REAL_SEED_VIDEO)
+    let empty_err = exec
+        .search_similar_youtube(None, None, None, None, None, None, None, None, None, None, None, None, None, |_| {})
+        .await
+        .unwrap_err();
+    assert_eq!(empty_err.code, ErrorCode::NoRealSeedVideo);
+    assert!(empty_err.message.contains("没有可用于相似推荐的真实视频"));
+
+    // Demo material `mat-batie-27` (/demo/demo-source.mp4) alone must be rejected before sidecar
+    let demo_only_err = exec
+        .search_similar_youtube(
+            None, None, Some(&["mat-batie-27".to_string()]), None, None, None, None, None, None, None, None, None, None, |_| {}
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(demo_only_err.code, ErrorCode::NoRealSeedVideo);
     assert_eq!(
-        exec.search_similar_youtube(None, None, None, None, None, None, None, None, None, None, None, None, None, |_| {})
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::BadRequest
+        demo_only_err.details.as_ref().and_then(|d| d.get("demoCount")).and_then(|v| v.as_u64()),
+        Some(1)
     );
+    assert_eq!(
+        demo_only_err.details.as_ref().and_then(|d| d.get("usableCount")).and_then(|v| v.as_u64()),
+        Some(0)
+    );
+
+    // Demo path mixed with a real video must skip the demo path and only forward the real path
+    let subs_before = captured_submissions.lock().unwrap().len();
+    let mixed_res = exec
+        .search_similar_youtube(
+            Some(&["/demo/demo-source.mp4".to_string(), vid1.display().to_string()]),
+            None, None, None, None, None, None, Some(5), None, Some(true), Some(true), Some(true), None, |_| {}
+        )
+        .await
+        .unwrap();
+    assert_eq!(mixed_res.references.len(), 1);
+    {
+        let subs = captured_submissions.lock().unwrap();
+        assert_eq!(subs.len(), subs_before + 1);
+        let sent_paths = subs.last().unwrap()["payload"]["referencePaths"].as_array().unwrap();
+        assert_eq!(sent_paths.len(), 1);
+        assert!(!sent_paths[0].as_str().unwrap().contains("/demo/"));
+    }
+
+    // Demo material analyze/export/style-training guards
+    assert!(docuvideo_lib::executor::is_demo_media_path("/demo/demo-source.mp4"));
+    assert!(!docuvideo_lib::executor::is_usable_local_seed_path("/demo/demo-source.mp4"));
+    assert!(!docuvideo_lib::executor::is_usable_local_seed_path("relative/video.mp4"));
+    let demo_export_err = exec
+        .start_export_task("proj-batie", "mat-batie-27", None, None, None, None, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(demo_export_err.code, ErrorCode::ValidationError);
+    assert!(demo_export_err.message.contains("示例素材仅用于界面演示"));
+    let demo_style_err = exec
+        .run_style_training("proj-batie", &["/demo/demo-source.mp4".to_string()], None, None, None, |_| {})
+        .await
+        .unwrap_err();
+    assert_eq!(demo_style_err.code, ErrorCode::ValidationError);
+    assert!(demo_style_err.message.contains("示例素材仅用于界面演示"));
+
     assert_eq!(
         exec.search_similar_youtube(
             Some(&[vid1.display().to_string()]),
@@ -5648,24 +5729,28 @@ async fn test_search_similar_youtube_with_stub_sidecar() {
         .code,
         ErrorCode::ValidationError
     );
-    assert_eq!(
-        exec.search_similar_youtube(
+    let missing_err = exec
+        .search_similar_youtube(
             Some(&["/nonexistent/path/video.mp4".to_string()]),
             None, None, None, None, None, None, None, None, None, None, None, None, |_| {}
         )
         .await
-        .unwrap_err()
-        .code,
-        ErrorCode::NotFound
-    );
+        .unwrap_err();
+    assert_eq!(missing_err.code, ErrorCode::NoRealSeedVideo);
     assert_eq!(
-        exec.search_similar_youtube(
+        missing_err.details.as_ref().and_then(|d| d.get("missingCount")).and_then(|v| v.as_u64()),
+        Some(1)
+    );
+    let no_file_err = exec
+        .search_similar_youtube(
             None, None, Some(std::slice::from_ref(&mat_no_file.id)), None, None, None, None, None, None, None, None, None, None, |_| {}
         )
         .await
-        .unwrap_err()
-        .code,
-        ErrorCode::BadRequest
+        .unwrap_err();
+    assert_eq!(no_file_err.code, ErrorCode::NoRealSeedVideo);
+    assert_eq!(
+        no_file_err.details.as_ref().and_then(|d| d.get("missingCount")).and_then(|v| v.as_u64()),
+        Some(1)
     );
     assert_eq!(
         exec.search_similar_youtube(

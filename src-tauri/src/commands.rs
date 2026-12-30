@@ -639,6 +639,11 @@ pub async fn trigger_workbench_analyze(
     material_id: String,
 ) -> AppResult<TaskRecord> {
     let mat = state.repo.get_material(&material_id)?;
+    if crate::executor::is_demo_material(&mat) {
+        return Err(crate::error::AppError::validation(
+            crate::executor::DEMO_MATERIAL_ERROR_MSG,
+        ));
+    }
     let client = state.executor.sidecar_client()?;
     let cloud_active = state.refresh_cloud_fallback_flag();
     if !cloud_active {

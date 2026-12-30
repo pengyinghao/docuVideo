@@ -66,6 +66,7 @@ const ERROR_CODE_LABELS: Record<string, string> = {
   QUALITY_BLOCKED: '质检门禁未通过',
   BUDGET_BLOCKED: '超出预算上限',
   DUPLICATE_ASSET: '检测到重复素材指纹',
+  NO_REAL_SEED_VIDEO: '没有可用的真实种子视频',
   BAD_REQUEST: '请求参数不合法',
   PATH_FORBIDDEN: '文件路径不在允许访问目录内',
   YTDLP_NOT_FOUND: '未检测到 yt-dlp 工具',
@@ -79,6 +80,69 @@ const ERROR_CODE_LABELS: Record<string, string> = {
   NOT_IMPLEMENTED: '该能力暂未接入',
   IO_ERROR: '本地文件读写错误',
   INTERNAL_ERROR: '内部错误',
+}
+
+export const DEMO_MATERIAL_DISABLED_REASON = '示例素材·仅演示，不能用于相似推荐'
+export const DEMO_MATERIAL_ACTION_ERROR = '示例素材仅用于界面演示，请上传/导入真实视频后操作'
+export const NO_REAL_SEED_VIDEO_MSG =
+  '当前项目没有可用于相似推荐的真实视频，请先上传/导入本地视频或抓取 YouTube 视频'
+
+const BUNDLED_DEMO_PREFIXES = ['/demo/', '/images/', '/assets/', '/icons/']
+
+export function isDemoMediaPath(path?: string | null): boolean {
+  const trimmed = (path ?? '').trim()
+  if (!trimmed) return false
+  return BUNDLED_DEMO_PREFIXES.some((prefix) => trimmed.startsWith(prefix))
+}
+
+export function isDemoMaterialRecord(
+  mat: Pick<CrawlTaskItem, 'filePath' | 'isDemo'>
+): boolean {
+  return Boolean(mat.isDemo) || isDemoMediaPath(mat.filePath)
+}
+
+export function classifyLocalSeedPath(path?: string | null): {
+  usable: boolean
+  isDemo: boolean
+  reason?: 'demo' | 'empty' | 'relative' | 'traversal'
+  label?: string
+} {
+  const trimmed = (path ?? '').trim()
+  if (!trimmed) {
+    return {
+      usable: false,
+      isDemo: false,
+      reason: 'empty',
+      label: '未关联本地视频文件，不能用于相似推荐',
+    }
+  }
+  if (isDemoMediaPath(trimmed)) {
+    return {
+      usable: false,
+      isDemo: true,
+      reason: 'demo',
+      label: DEMO_MATERIAL_DISABLED_REASON,
+    }
+  }
+  const normalized = trimmed.replace(/\\/g, '/')
+  if (normalized.split('/').includes('..')) {
+    return {
+      usable: false,
+      isDemo: false,
+      reason: 'traversal',
+      label: '文件路径不合法，不能用于相似推荐',
+    }
+  }
+  const isAbsolute = trimmed.startsWith('/') || /^[A-Za-z]:[\\/]/.test(trimmed)
+  if (!isAbsolute) {
+    return {
+      usable: false,
+      isDemo: false,
+      reason: 'relative',
+      label: DEMO_MATERIAL_DISABLED_REASON,
+    }
+  }
+  return { usable: true, isDemo: false }
 }
 
 export function isAppError(err: unknown): err is AppError {
@@ -95,13 +159,34 @@ export function isAppError(err: unknown): err is AppError {
 export function formatAppError(err: unknown, context?: string): string {
   const prefix = context ? `${context}：` : ''
   if (isAppError(err)) {
+    if (err.code === 'NO_REAL_SEED_VIDEO') {
+      return `${prefix}${err.message || NO_REAL_SEED_VIDEO_MSG}`
+    }
+    if (err.message.toLowerCase().includes('local_media not found')) {
+      if (err.message.includes('/demo/')) {
+        return `${prefix}${DEMO_MATERIAL_ACTION_ERROR}`
+      }
+      return `${prefix}未找到指定的本地视频文件，请确认文件存在且未被移动（${err.message}）`
+    }
     const label = ERROR_CODE_LABELS[err.code] ?? err.code
     return `${prefix}${label}（${err.message}）`
   }
   if (err instanceof Error) {
+    if (err.message.toLowerCase().includes('local_media not found')) {
+      if (err.message.includes('/demo/')) {
+        return `${prefix}${DEMO_MATERIAL_ACTION_ERROR}`
+      }
+      return `${prefix}未找到指定的本地视频文件，请确认文件存在且未被移动（${err.message}）`
+    }
     return `${prefix}${err.message}`
   }
   if (typeof err === 'string') {
+    if (err.toLowerCase().includes('local_media not found')) {
+      if (err.includes('/demo/')) {
+        return `${prefix}${DEMO_MATERIAL_ACTION_ERROR}`
+      }
+      return `${prefix}未找到指定的本地视频文件，请确认文件存在且未被移动（${err}）`
+    }
     return `${prefix}${err}`
   }
   return `${prefix}未知错误`
@@ -310,6 +395,10 @@ export function mapMaterialFromRust(m: Material): CrawlTaskItem {
         ? 1
         : 0
 
+  const sourceUrl = m.sourceUrl || undefined
+  const filePath = m.filePath || undefined
+  const isDemo = meta.isDemo === true || isDemoMediaPath(filePath)
+
   return {
     id: m.id,
     title: m.title,
@@ -325,9 +414,10 @@ export function mapMaterialFromRust(m: Material): CrawlTaskItem {
     collection,
     categoryId: m.categoryId ?? undefined,
     episodeId: m.episodeId ?? undefined,
-    sourceUrl: m.sourceUrl || undefined,
-    filePath: m.filePath || undefined,
+    sourceUrl,
+    filePath,
     videoOnly,
+    ...(isDemo ? { isDemo: true } : {}),
   }
 }
 
@@ -977,26 +1067,55 @@ export function collectProjectSimilarSeeds(
   styleProfiles: StyleProfile[],
   localPaths: string[] = []
 ): SimilarSeedItem[] {
-  const seeds: SimilarSeedItem[] = []
-  const seenPaths = new Set<string>()
+  const usable: SimilarSeedItem[] = []
+  const disabled: SimilarSeedItem[] = []
+  const seenKeys = new Set<string>()
+  const seenUsablePaths = new Set<string>()
 
-  const pushUnique = (item: SimilarSeedItem) => {
+  const pushSeed = (item: SimilarSeedItem) => {
     const normalized = item.filePath.trim()
-    if (!normalized || seenPaths.has(normalized)) return
-    seenPaths.add(normalized)
-    seeds.push({ ...item, filePath: normalized })
+    if (item.disabled) {
+      const dedupKey = normalized ? `disabled:${normalized}` : `disabled:${item.key}`
+      if (seenKeys.has(dedupKey)) return
+      seenKeys.add(dedupKey)
+      disabled.push({ ...item, filePath: normalized })
+      return
+    }
+    if (!normalized || seenUsablePaths.has(normalized)) return
+    seenUsablePaths.add(normalized)
+    usable.push({ ...item, filePath: normalized })
   }
 
-  // 1) Project materials with local video filePath (prefer ready/used)
+  // 1) Project materials (ready/used): real local files are selectable; demo/empty/non-absolute are disabled.
   for (const task of crawlTasks) {
-    if (!task.filePath?.trim()) continue
     if (task.status !== 'ready' && task.status !== 'used') continue
-    pushUnique({
+    const rawPath = task.filePath?.trim() ?? ''
+    const check = classifyLocalSeedPath(rawPath)
+    const isDemo = Boolean(task.isDemo) || check.isDemo
+    if (isDemo || !check.usable) {
+      pushSeed({
+        key: `mat:${task.id}`,
+        source: 'material',
+        label: task.title,
+        materialId: task.id,
+        filePath: rawPath,
+        duration: task.duration,
+        thumbnail: task.thumbnail || undefined,
+        statusLabel: isDemo ? '示例素材' : task.status === 'used' ? '已用于工作台' : '已就绪素材',
+        isDemo,
+        disabled: true,
+        disabledReason: isDemo
+          ? DEMO_MATERIAL_DISABLED_REASON
+          : (check.label ?? DEMO_MATERIAL_DISABLED_REASON),
+      })
+      continue
+    }
+    pushSeed({
       key: `mat:${task.id}`,
       source: 'material',
       label: task.title,
       materialId: task.id,
-      filePath: task.filePath,
+      filePath: rawPath,
       duration: task.duration,
       thumbnail: task.thumbnail || undefined,
       statusLabel: task.status === 'used' ? '已用于工作台' : '已就绪素材',
@@ -1009,7 +1128,21 @@ export function collectProjectSimilarSeeds(
       const trimmed = srcPath.trim()
       if (!trimmed) continue
       const fileName = trimmed.split(/[\\/]/).pop() || trimmed
-      pushUnique({
+      const check = classifyLocalSeedPath(trimmed)
+      if (!check.usable) {
+        pushSeed({
+          key: `style:${trimmed}`,
+          source: 'style_reference',
+          label: fileName,
+          filePath: trimmed,
+          statusLabel: check.isDemo ? '示例素材' : `风格参考 v${profile.version}`,
+          isDemo: check.isDemo,
+          disabled: true,
+          disabledReason: check.label ?? DEMO_MATERIAL_DISABLED_REASON,
+        })
+        continue
+      }
+      pushSeed({
         key: `style:${trimmed}`,
         source: 'style_reference',
         label: fileName,
@@ -1019,12 +1152,26 @@ export function collectProjectSimilarSeeds(
     }
   }
 
-  // 3) Newly selected local videos uploaded as seeds
+  // 3) Newly selected local videos uploaded as seeds (legacy fallback path list)
   for (const p of localPaths) {
     const trimmed = p.trim()
     if (!trimmed) continue
     const fileName = trimmed.split(/[\\/]/).pop() || trimmed
-    pushUnique({
+    const check = classifyLocalSeedPath(trimmed)
+    if (!check.usable) {
+      pushSeed({
+        key: `local:${trimmed}`,
+        source: 'local',
+        label: fileName,
+        filePath: trimmed,
+        statusLabel: check.isDemo ? '示例素材' : '本地新选种子',
+        isDemo: check.isDemo,
+        disabled: true,
+        disabledReason: check.label ?? DEMO_MATERIAL_DISABLED_REASON,
+      })
+      continue
+    }
+    pushSeed({
       key: `local:${trimmed}`,
       source: 'local',
       label: fileName,
@@ -1033,7 +1180,7 @@ export function collectProjectSimilarSeeds(
     })
   }
 
-  return seeds
+  return [...usable, ...disabled]
 }
 
 export interface StyleRadarDatum {

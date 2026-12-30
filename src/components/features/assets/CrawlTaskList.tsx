@@ -167,6 +167,11 @@ export function CrawlTaskList({
                     <Badge variant={meta.variant} className="text-[10px]">
                       {meta.label}
                     </Badge>
+                    {task.isDemo && (
+                      <Badge variant="warning" className="text-[10px]">
+                        示例素材·仅演示
+                      </Badge>
+                    )}
                   </div>
                   <div
                     className={`mt-0.5 text-xs ${

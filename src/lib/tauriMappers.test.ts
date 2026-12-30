@@ -1,7 +1,10 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  classifyLocalSeedPath,
   collectProjectSimilarSeeds,
+  DEMO_MATERIAL_ACTION_ERROR,
+  DEMO_MATERIAL_DISABLED_REASON,
   describeSimilarMethod,
   evaluateStylePublishEligibilityClient,
   extractCreatedHistoryFromError,
@@ -14,8 +17,10 @@ import {
   formatSpeedLabel,
   formatYtQualityLabel,
   getBatchItemAvailableActions,
+  isDemoMediaPath,
   isModelMissingError,
   isSimilarSearchCancelledError,
+  NO_REAL_SEED_VIDEO_MSG,
   mapApprovalStateLabel,
   mapBatchItemStatusLabel,
   mapBatchStageLabel,
@@ -1158,9 +1163,11 @@ describe('tauriMappers entity conversions', () => {
       ['/Users/demo/new_seed.mp4', '/app/refs/style_a.mov']
     )
 
-    assert.equal(seeds.length, 4)
+    const usable = seeds.filter((s) => !s.disabled)
+    const disabled = seeds.filter((s) => s.disabled)
+    assert.equal(usable.length, 4)
     assert.deepEqual(
-      seeds.map((s) => `${s.source}:${s.filePath}`),
+      usable.map((s) => `${s.source}:${s.filePath}`),
       [
         'material:/app/data/mat1.mp4',
         'material:/app/data/mat2.mkv',
@@ -1168,8 +1175,78 @@ describe('tauriMappers entity conversions', () => {
         'local:/Users/demo/new_seed.mp4',
       ]
     )
-    assert.equal(seeds[0].materialId, 'mat-ready')
-    assert.equal(seeds[2].statusLabel, '风格参考 v2')
+    assert.equal(usable[0].materialId, 'mat-ready')
+    assert.equal(usable[2].statusLabel, '风格参考 v2')
+    assert.equal(disabled.length, 1)
+    assert.equal(disabled[0].materialId, 'mat-no-file')
+    assert.equal(disabled[0].disabled, true)
+  })
+
+  it('disables demo and invalid seed paths and formats NO_REAL_SEED_VIDEO / local_media errors clearly', () => {
+    assert.equal(isDemoMediaPath('/demo/demo-source.mp4'), true)
+    assert.equal(isDemoMediaPath('/Users/test/video.mp4'), false)
+    assert.equal(classifyLocalSeedPath('/demo/demo-source.mp4').isDemo, true)
+    assert.equal(classifyLocalSeedPath('relative/video.mp4').usable, false)
+    assert.equal(classifyLocalSeedPath('/Users/test/real.mp4').usable, true)
+
+    const mappedDemo = mapMaterialFromRust({
+      id: 'mat-batie-27',
+      projectId: 'proj-batie',
+      categoryId: 'cat-truck',
+      episodeId: 'ep-27',
+      sourceUrl: 'https://www.youtube.com/watch?v=docuvideo_27',
+      title: '巴铁硬核维修 第27集',
+      durationSec: 64,
+      thumbnail: '/demo/frames/ch-1.jpg',
+      status: 'ready',
+      progress: 100,
+      errorMessage: null,
+      rightsStatus: 'cc',
+      fingerprint: null,
+      filePath: '/demo/demo-source.mp4',
+      metadata: {},
+      createdAt: '',
+      updatedAt: '',
+    })
+    assert.equal(mappedDemo.isDemo, true)
+
+    const seeds = collectProjectSimilarSeeds([mappedDemo], [
+      {
+        id: 'style-demo',
+        projectId: 'proj-batie',
+        version: 1,
+        scores: {},
+        features: {},
+        confidence: 0.5,
+        engine: 'heuristic',
+        notes: [],
+        fallbackCodes: [],
+        sourceVideos: ['/demo/ref.mp4', 'relative/sample.mp4'],
+        createdAt: '',
+      },
+    ])
+    assert.equal(seeds.filter((s) => !s.disabled).length, 0)
+    assert.equal(seeds[0].isDemo, true)
+    assert.equal(seeds[0].disabled, true)
+    assert.equal(seeds[0].disabledReason, DEMO_MATERIAL_DISABLED_REASON)
+
+    const noSeedMsg = formatAppError(
+      { code: 'NO_REAL_SEED_VIDEO', message: NO_REAL_SEED_VIDEO_MSG },
+      '相似视频推荐失败'
+    )
+    assert.equal(noSeedMsg, `相似视频推荐失败：${NO_REAL_SEED_VIDEO_MSG}`)
+
+    const demoErr = formatAppError(
+      { code: 'NOT_FOUND', message: 'local_media not found: /demo/demo-source.mp4' },
+      '相似视频推荐失败'
+    )
+    assert.equal(demoErr, `相似视频推荐失败：${DEMO_MATERIAL_ACTION_ERROR}`)
+
+    const missingErr = formatAppError(
+      { code: 'NOT_FOUND', message: 'local_media not found: /tmp/gone.mp4' },
+      '相似视频推荐失败'
+    )
+    assert.ok(missingErr.includes('未找到指定的本地视频文件'))
   })
 
   it('extracts creation history from DUPLICATE_ASSET errors and enforces 8-query cap', () => {

@@ -6,7 +6,7 @@ import { CreationHistoryPanel } from '@/components/features/assets/CreationHisto
 import { SourceInputCards } from '@/components/features/assets/SourceInputCards'
 import { CandidateVideoCard } from '@/components/features/assets/CandidateVideoCard'
 import { CrawlTaskList } from '@/components/features/assets/CrawlTaskList'
-import { collectProjectSimilarSeeds } from '@/lib/tauriMappers'
+import { collectProjectSimilarSeeds, NO_REAL_SEED_VIDEO_MSG } from '@/lib/tauriMappers'
 import type {
   CreationHistoryRecord,
   SimilarSearchProgressEvent,
@@ -21,6 +21,7 @@ interface AssetsCenterPageProps {
   similarResult?: SimilarSearchResult | null
   similarProgress?: SimilarSearchProgressEvent | null
   isFindingSimilar?: boolean
+  isUploadingSeed?: boolean
   similarError?: string | null
   similarErrorCode?: string | null
   localSeedPaths?: string[]
@@ -38,7 +39,7 @@ interface AssetsCenterPageProps {
   isParsingUrl?: boolean
   candidateError?: string | null
   isDemoMode?: boolean
-  onPickLocalSeeds?: () => void | Promise<void>
+  onPickLocalSeeds?: () => void | Promise<string[] | void>
   onRemoveLocalSeed?: (filePath: string) => void
   onFindSimilar?: (params: {
     materialIds: string[]
@@ -74,6 +75,7 @@ export function AssetsCenterPage({
   similarResult = null,
   similarProgress = null,
   isFindingSimilar = false,
+  isUploadingSeed = false,
   similarError = null,
   similarErrorCode = null,
   localSeedPaths = [],
@@ -126,28 +128,31 @@ export function AssetsCenterPage({
     () => collectProjectSimilarSeeds(crawlTasks, styleProfiles, localSeedPaths),
     [crawlTasks, styleProfiles, localSeedPaths]
   )
+  const usableSeeds = React.useMemo(() => seeds.filter((s) => !s.disabled), [seeds])
 
-  // Auto-preselect available project seeds (up to 5) until the user manually edits selection.
-  // Also prune removed keys and auto-select newly uploaded local seed videos.
+  // Auto-preselect ONLY real usable project seeds (up to 5) until the user manually edits selection.
+  // Also prune removed/disabled keys and auto-select newly uploaded local seed videos.
   React.useEffect(() => {
-    const validKeys = new Set(seeds.map((s) => s.key))
+    const validKeys = new Set(usableSeeds.map((s) => s.key))
     setSelectedSeedKeys((prev) => {
       const kept = prev.filter((k) => validKeys.has(k))
       if (!userEditedSelection) {
-        return seeds.slice(0, MAX_SEEDS).map((s) => s.key)
+        return usableSeeds.slice(0, MAX_SEEDS).map((s) => s.key)
       }
       // Keep user selection; auto-include newly picked local seeds if under cap
       const next = [...kept]
-      for (const s of seeds) {
+      for (const s of usableSeeds) {
         if (s.source === 'local' && !next.includes(s.key) && next.length < MAX_SEEDS) {
           next.push(s.key)
         }
       }
       return next
     })
-  }, [seeds, userEditedSelection])
+  }, [usableSeeds, userEditedSelection])
 
   const handleToggleSeed = (key: string) => {
+    const target = usableSeeds.find((s) => s.key === key)
+    if (!target) return
     setUserEditedSelection(true)
     setSelectedSeedKeys((prev) => {
       if (prev.includes(key)) {
@@ -163,12 +168,34 @@ export function AssetsCenterPage({
 
   const handleSelectDefaultSeeds = () => {
     setUserEditedSelection(true)
-    setSelectedSeedKeys(seeds.slice(0, MAX_SEEDS).map((s) => s.key))
+    setSelectedSeedKeys(usableSeeds.slice(0, MAX_SEEDS).map((s) => s.key))
   }
 
   const handleClearSeeds = () => {
     setUserEditedSelection(true)
     setSelectedSeedKeys([])
+  }
+
+  const handlePickSeedsAndSelect = async () => {
+    if (!onPickLocalSeeds) return
+    const importedIds = await onPickLocalSeeds()
+    if (Array.isArray(importedIds) && importedIds.length > 0) {
+      setUserEditedSelection(true)
+      setSelectedSeedKeys((prev) => {
+        const usableSet = new Set(usableSeeds.map((s) => s.key))
+        const next: string[] = []
+        for (const id of importedIds) {
+          const k = `mat:${id}`
+          if (!next.includes(k)) next.push(k)
+        }
+        for (const k of prev) {
+          if (usableSet.has(k) && !next.includes(k) && next.length < MAX_SEEDS) {
+            next.push(k)
+          }
+        }
+        return next.slice(0, MAX_SEEDS)
+      })
+    }
   }
 
   const handleRunSimilarSearch = (opts: {
@@ -178,13 +205,17 @@ export function AssetsCenterPage({
   }) => {
     lastSearchOptsRef.current = { limit: opts.limit, queries: opts.queries }
     const selectedSet = new Set(selectedSeedKeys)
-    const chosen = seeds.filter((s) => selectedSet.has(s.key))
+    const chosen = usableSeeds.filter((s) => selectedSet.has(s.key))
     const materialIds = chosen
       .filter((s) => s.source === 'material' && s.materialId)
       .map((s) => s.materialId as string)
     const referencePaths = chosen
       .filter((s) => s.source !== 'material')
       .map((s) => s.filePath)
+    if (materialIds.length === 0 && referencePaths.length === 0) {
+      onNotify(NO_REAL_SEED_VIDEO_MSG)
+      return
+    }
     if (onFindSimilar) {
       void onFindSimilar({
         materialIds,
@@ -265,6 +296,7 @@ export function AssetsCenterPage({
                 seeds={seeds}
                 selectedSeedKeys={selectedSeedKeys}
                 isSearching={isFindingSimilar}
+                isUploadingSeed={isUploadingSeed}
                 progress={similarProgress}
                 errorMessage={similarError}
                 errorCode={similarErrorCode}
@@ -280,12 +312,14 @@ export function AssetsCenterPage({
                 onToggleSeed={handleToggleSeed}
                 onSelectDefaultSeeds={handleSelectDefaultSeeds}
                 onClearSeeds={handleClearSeeds}
-                onPickLocalSeeds={onPickLocalSeeds ?? (() => {})}
+                onPickLocalSeeds={handlePickSeedsAndSelect}
                 onRemoveLocalSeed={onRemoveLocalSeed ?? (() => {})}
                 onSearch={handleRunSimilarSearch}
                 onCancel={onCancelSimilar ?? (() => {})}
                 onRetry={handleRetrySimilar}
                 onGoSettings={onGoSettings}
+                onGoManualSearch={() => setDiscoverMode('manual')}
+                onGoPool={() => setActiveTab('pool')}
               />
               {showHistoryPanel && (
                 <CreationHistoryPanel

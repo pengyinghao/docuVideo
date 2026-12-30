@@ -27,6 +27,7 @@ interface SimilarVideoFinderCardProps {
   seeds: SimilarSeedItem[]
   selectedSeedKeys: string[]
   isSearching: boolean
+  isUploadingSeed?: boolean
   progress: SimilarSearchProgressEvent | null
   errorMessage: string | null
   errorCode?: string | null
@@ -38,12 +39,14 @@ interface SimilarVideoFinderCardProps {
   onToggleSeed: (key: string) => void
   onSelectDefaultSeeds: () => void
   onClearSeeds: () => void
-  onPickLocalSeeds: () => void | Promise<void>
+  onPickLocalSeeds: () => void | Promise<string[] | void>
   onRemoveLocalSeed: (filePath: string) => void
   onSearch: (params: { limit: number; queries: string[] }) => void | Promise<void>
   onCancel: () => void | Promise<void>
   onRetry: () => void | Promise<void>
   onGoSettings?: () => void
+  onGoManualSearch?: () => void
+  onGoPool?: () => void
 }
 
 const LIMIT_OPTIONS = [5, 10, 20] as const
@@ -84,6 +87,7 @@ export function SimilarVideoFinderCard({
   seeds,
   selectedSeedKeys,
   isSearching,
+  isUploadingSeed = false,
   progress,
   errorMessage,
   errorCode,
@@ -101,13 +105,22 @@ export function SimilarVideoFinderCard({
   onCancel,
   onRetry,
   onGoSettings,
+  onGoManualSearch,
+  onGoPool,
 }: SimilarVideoFinderCardProps) {
   const [showAdvanced, setShowAdvanced] = React.useState(false)
   const [limit, setLimit] = React.useState<number>(10)
   const [extraQueriesRaw, setExtraQueriesRaw] = React.useState('')
 
-  const selectedCount = selectedSeedKeys.length
-  const selectedSet = React.useMemo(() => new Set(selectedSeedKeys), [selectedSeedKeys])
+  const usableSeeds = React.useMemo(() => seeds.filter((s) => !s.disabled), [seeds])
+  const disabledSeeds = React.useMemo(() => seeds.filter((s) => Boolean(s.disabled)), [seeds])
+  const usableKeySet = React.useMemo(() => new Set(usableSeeds.map((s) => s.key)), [usableSeeds])
+  const validSelectedKeys = React.useMemo(
+    () => selectedSeedKeys.filter((k) => usableKeySet.has(k)),
+    [selectedSeedKeys, usableKeySet]
+  )
+  const selectedCount = validSelectedKeys.length
+  const selectedSet = React.useMemo(() => new Set(validSelectedKeys), [validSelectedKeys])
   const activeStep = resolveActiveStep(progress)
   const parsedExtraQueries = React.useMemo(
     () => parseExtraSimilarQueries(extraQueriesRaw),
@@ -115,7 +128,7 @@ export function SimilarVideoFinderCard({
   )
 
   const handleSubmit = () => {
-    if (selectedCount === 0 || isSearching) return
+    if (selectedCount === 0 || isSearching || isUploadingSeed) return
     void onSearch({ limit, queries: parsedExtraQueries })
   }
 
@@ -144,19 +157,23 @@ export function SimilarVideoFinderCard({
             variant="outline"
             size="sm"
             onClick={() => void onPickLocalSeeds()}
-            disabled={isSearching || selectedCount >= MAX_SEEDS && seeds.filter((s) => s.source === 'local').length >= MAX_SEEDS}
+            disabled={isSearching || isUploadingSeed}
           >
-            <Upload className="h-3.5 w-3.5" />
-            上传本地视频作种子
+            {isUploadingSeed ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Upload className="h-3.5 w-3.5" />
+            )}
+            {isUploadingSeed ? '正在导入种子…' : '上传本地视频作种子'}
           </Button>
-          {seeds.length > 0 && (
+          {usableSeeds.length > 0 && (
             <>
               <Button
                 type="button"
                 variant="ghost"
                 size="sm"
                 onClick={onSelectDefaultSeeds}
-                disabled={isSearching}
+                disabled={isSearching || isUploadingSeed}
               >
                 全选可用
               </Button>
@@ -166,7 +183,7 @@ export function SimilarVideoFinderCard({
                   variant="ghost"
                   size="sm"
                   onClick={onClearSeeds}
-                  disabled={isSearching}
+                  disabled={isSearching || isUploadingSeed}
                 >
                   清空
                 </Button>
@@ -176,33 +193,67 @@ export function SimilarVideoFinderCard({
         </div>
       </div>
 
-      {/* Seed Picker List */}
-      {seeds.length === 0 ? (
-        <div className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-[#cde2d8] bg-[#f8fcfa] px-4 py-8 text-center">
+      {/* Empty Guide when no usable real seed exists */}
+      {usableSeeds.length === 0 && (
+        <div className="flex flex-col items-center justify-center gap-2.5 rounded-2xl border border-dashed border-[#cde2d8] bg-[#f8fcfa] px-4 py-7 text-center">
           <Film className="h-7 w-7 text-[#8fb4a7]" />
           <div className="text-sm font-semibold text-[#173342]">
-            当前项目暂无可用于推荐的本地种子视频
+            {disabledSeeds.length > 0
+              ? '当前项目没有可用于相似推荐的真实视频'
+              : '当前项目暂无可用于推荐的本地种子视频'}
           </div>
-          <p className="max-w-lg text-xs leading-relaxed text-[#617981]">
-            可直接点击上方「上传本地视频作种子」，或先在「素材池」导入本地视频、在「风格训练」添加参考视频。
+          <p className="max-w-xl text-xs leading-relaxed text-[#617981]">
+            {disabledSeeds.length > 0
+              ? '下方标有「示例素材」或未关联本地文件的条目仅用于界面演示，不能用于相似视频推荐。请先上传本地视频（会自动导入项目素材池）或前往抓取/手动搜索。'
+              : '请点击「上传本地视频作种子」（会自动导入到当前项目素材池），或先在「素材池」抓取 YouTube 视频、在「手动搜索/链接」发现候选。'}
           </p>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="mt-1"
-            onClick={() => void onPickLocalSeeds()}
-            disabled={isSearching}
-          >
-            <Plus className="h-3.5 w-3.5" />
-            选择本地视频
-          </Button>
+          <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => void onPickLocalSeeds()}
+              disabled={isSearching || isUploadingSeed}
+            >
+              {isUploadingSeed ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Plus className="h-3.5 w-3.5" />
+              )}
+              {isUploadingSeed ? '正在导入种子…' : '上传本地视频作种子'}
+            </Button>
+            {onGoPool && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={onGoPool}
+                disabled={isSearching}
+              >
+                去素材池抓取/导入
+              </Button>
+            )}
+            {onGoManualSearch && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={onGoManualSearch}
+                disabled={isSearching}
+              >
+                去手动搜索/链接
+              </Button>
+            )}
+          </div>
         </div>
-      ) : (
+      )}
+
+      {/* Seed Picker List */}
+      {seeds.length > 0 && (
         <div className="grid max-h-[228px] grid-cols-1 gap-2.5 overflow-y-auto pr-1 md:grid-cols-2 xl:grid-cols-3">
           {seeds.map((seed) => {
-            const isSelected = selectedSet.has(seed.key)
-            const disabledAdd = !isSelected && selectedCount >= MAX_SEEDS
+            const isDisabledSeed = Boolean(seed.disabled)
+            const isSelected = !isDisabledSeed && selectedSet.has(seed.key)
+            const disabledAdd = isDisabledSeed || (!isSelected && selectedCount >= MAX_SEEDS)
             const badgeMeta = SOURCE_BADGE[seed.source]
 
             return (
@@ -211,7 +262,7 @@ export function SimilarVideoFinderCard({
                 role="checkbox"
                 aria-checked={isSelected}
                 aria-disabled={isSearching || disabledAdd}
-                tabIndex={0}
+                tabIndex={isDisabledSeed ? -1 : 0}
                 onClick={() => {
                   if (!isSearching && !disabledAdd) {
                     onToggleSeed(seed.key)
@@ -224,11 +275,13 @@ export function SimilarVideoFinderCard({
                   }
                 }}
                 className={`group flex items-center gap-2.5 rounded-xl border p-2.5 transition-colors ${
-                  isSelected
-                    ? 'cursor-pointer border-[#0e9f8a] bg-[#f1fbf7]'
-                    : disabledAdd
-                      ? 'cursor-not-allowed border-[#e6eeeb] bg-[#f7faf9] opacity-60'
-                      : 'cursor-pointer border-[#e3efe9] bg-[#fbfefd] hover:border-[#9ed5c3]'
+                  isDisabledSeed
+                    ? 'cursor-not-allowed border-[#e7ecea] bg-[#f7f9f8] opacity-65'
+                    : isSelected
+                      ? 'cursor-pointer border-[#0e9f8a] bg-[#f1fbf7]'
+                      : disabledAdd
+                        ? 'cursor-not-allowed border-[#e6eeeb] bg-[#f7faf9] opacity-60'
+                        : 'cursor-pointer border-[#e3efe9] bg-[#fbfefd] hover:border-[#9ed5c3]'
                 }`}
               >
                 <span className="shrink-0 text-[#0e9f8a]">
@@ -262,9 +315,15 @@ export function SimilarVideoFinderCard({
                     {seed.label}
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[#617981]">
-                    <Badge variant={badgeMeta.variant} className="px-1.5 py-0 text-[10px]">
-                      {badgeMeta.label}
-                    </Badge>
+                    {isDisabledSeed ? (
+                      <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                        {seed.isDemo ? '示例素材' : '不可用'}
+                      </Badge>
+                    ) : (
+                      <Badge variant={badgeMeta.variant} className="px-1.5 py-0 text-[10px]">
+                        {badgeMeta.label}
+                      </Badge>
+                    )}
                     {seed.duration && (
                       <span className="inline-flex items-center gap-0.5 tabular-nums">
                         <Clock className="h-2.5 w-2.5" />
@@ -273,6 +332,14 @@ export function SimilarVideoFinderCard({
                     )}
                     <span className="truncate text-[#7a929e]">{seed.statusLabel}</span>
                   </div>
+                  {isDisabledSeed && seed.disabledReason && (
+                    <div
+                      className="truncate text-[10px] font-medium text-[#9a5b00]"
+                      title={seed.disabledReason}
+                    >
+                      {seed.disabledReason}
+                    </div>
+                  )}
                 </div>
 
                 {seed.source === 'local' && (
@@ -476,15 +543,34 @@ export function SimilarVideoFinderCard({
                 前往设置下载模型
               </Button>
             )}
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => void onRetry()}
-              disabled={selectedCount === 0}
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              重试
-            </Button>
+            {errorCode === 'NO_REAL_SEED_VIDEO' ? (
+              <>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void onPickLocalSeeds()}
+                  disabled={isUploadingSeed}
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  上传本地视频作种子
+                </Button>
+                {onGoManualSearch && (
+                  <Button variant="outline" size="sm" onClick={onGoManualSearch}>
+                    去手动搜索/链接
+                  </Button>
+                )}
+              </>
+            ) : (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void onRetry()}
+                disabled={selectedCount === 0}
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                重试
+              </Button>
+            )}
           </div>
         </div>
       )}

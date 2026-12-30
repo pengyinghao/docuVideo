@@ -29,6 +29,86 @@ pub const PEAKS_CACHE_MAX_FILES: usize = 200;
 /// Maximum total bytes retained under `<data_dir>/cache/peaks` (50 MiB).
 pub const PEAKS_CACHE_MAX_BYTES: u64 = 50 * 1024 * 1024;
 
+/// Consistent user-facing message when an operation attempts to run on demo-only media.
+pub const DEMO_MATERIAL_ERROR_MSG: &str = "示例素材仅用于界面演示，请上传/导入真实视频后操作";
+/// Consistent user-facing message when no usable real seed video exists for similar search.
+pub const NO_REAL_SEED_MSG: &str =
+    "当前项目没有可用于相似推荐的真实视频，请先上传/导入本地视频或抓取 YouTube 视频";
+
+/// Returns true for bundled web static asset paths (such as `/demo/demo-source.mp4`).
+pub fn is_demo_media_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    trimmed.starts_with("/demo/")
+        || trimmed.starts_with("/images/")
+        || trimmed.starts_with("/assets/")
+        || trimmed.starts_with("/icons/")
+}
+
+/// Returns true if a material is flagged as demo metadata or references a bundled static path.
+pub fn is_demo_material(mat: &crate::models::Material) -> bool {
+    if mat
+        .metadata
+        .get("isDemo")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    mat.file_path
+        .as_deref()
+        .map(is_demo_media_path)
+        .unwrap_or(false)
+}
+
+/// Returns true only for absolute, non-demo, non-traversal paths pointing to an existing readable file.
+pub fn is_usable_local_seed_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || is_demo_media_path(trimmed) {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    if !p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(p) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    std::fs::File::open(p).is_ok()
+}
+
+/// Checks whether two local files have identical bytes (short-circuiting on file length).
+fn files_have_identical_content(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(meta_a), Ok(meta_b)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    if !meta_a.is_file() || !meta_b.is_file() || meta_a.len() != meta_b.len() {
+        return false;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    let mut buf_a = [0u8; 64 * 1024];
+    let mut buf_b = [0u8; 64 * 1024];
+    loop {
+        let (Ok(na), Ok(nb)) = (fa.read(&mut buf_a), fb.read(&mut buf_b)) else {
+            return false;
+        };
+        if na != nb || buf_a[..na] != buf_b[..nb] {
+            return false;
+        }
+        if na == 0 {
+            return true;
+        }
+    }
+}
+
 /// Prunes `<data_dir>/cache/peaks` using mtime-based LRU so total entries stay within
 /// `max_files` and total size stays within `max_bytes`. Returns count of removed files.
 pub fn prune_peaks_cache_dir(peaks_dir: &Path, max_files: usize, max_bytes: u64) -> usize {
@@ -434,12 +514,18 @@ impl TaskExecutor {
                     .as_deref()
                     .ok_or_else(|| AppError::validation("Analyze task missing materialId"))?;
                 let mat = self.repo.get_material(mat_id)?;
+                if is_demo_material(&mat) {
+                    return Err(AppError::validation(DEMO_MATERIAL_ERROR_MSG));
+                }
                 let source_path = mat.file_path.clone().ok_or_else(|| {
                     AppError::validation(format!(
                         "Material '{}' has no local video filePath yet",
                         mat.title
                     ))
                 })?;
+                if is_demo_media_path(&source_path) {
+                    return Err(AppError::validation(DEMO_MATERIAL_ERROR_MSG));
+                }
                 let vlm_ready = health
                     .and_then(|h| h.vlm_ready)
                     .unwrap_or(false)
@@ -670,12 +756,18 @@ impl TaskExecutor {
                         "Export material does not belong to task project",
                     ));
                 }
+                if is_demo_material(&mat) {
+                    return Err(AppError::validation(DEMO_MATERIAL_ERROR_MSG));
+                }
                 let source_path = mat.file_path.clone().ok_or_else(|| {
                     AppError::validation(format!(
                         "Material '{}' has no local source filePath to export",
                         mat.title
                     ))
                 })?;
+                if is_demo_media_path(&source_path) {
+                    return Err(AppError::validation(DEMO_MATERIAL_ERROR_MSG));
+                }
                 let full_fidelity = task
                     .payload
                     .get("fullFidelity")
@@ -1382,8 +1474,30 @@ impl TaskExecutor {
         let evt = final_evt
             .ok_or_else(|| AppError::sidecar_unavailable("Sidecar 事件流在导入完成前关闭"))?;
         if evt.status == "failed" {
+            let mut err = sidecar_event_error(&evt, "本地视频导入失败");
+            if err.code == crate::error::ErrorCode::DuplicateAsset {
+                if let Ok(existing_mats) = self.repo.list_materials(Some(project_id), None) {
+                    let matched_id = existing_mats.into_iter().find_map(|m| {
+                        if m.status == MaterialStatus::Discarded || is_demo_material(&m) {
+                            return None;
+                        }
+                        let fp = m.file_path.as_deref()?;
+                        if files_have_identical_content(&copied, Path::new(fp)) {
+                            Some(m.id)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(existing_id) = matched_id {
+                        err = err.with_details(serde_json::json!({
+                            "existingMaterialId": existing_id,
+                            "reason": "duplicate_material",
+                        }));
+                    }
+                }
+            }
             let _ = std::fs::remove_file(&copied);
-            return Err(sidecar_event_error(&evt, "本地视频导入失败"));
+            return Err(err);
         }
         let result = evt.result.unwrap_or(serde_json::Value::Null);
         let out_file = result
@@ -1408,7 +1522,7 @@ impl TaskExecutor {
             let _ = std::fs::remove_file(&copied);
         }
 
-        if let Some(existing_id) = material_id.filter(|s| !s.trim().is_empty()) {
+        let saved_mat = if let Some(existing_id) = material_id.filter(|s| !s.trim().is_empty()) {
             let existing = self.repo.get_material(existing_id)?;
             if matches!(
                 existing.status,
@@ -1436,7 +1550,7 @@ impl TaskExecutor {
                     error_message: None,
                     metadata: meta,
                 },
-            )
+            )?
         } else {
             let fallback_title = std::path::Path::new(file_path)
                 .file_stem()
@@ -1459,7 +1573,11 @@ impl TaskExecutor {
                 file_path: Some(out_file.clone()),
                 metadata: Some(serde_json::json!({
                     "evidenceRef": eff_evidence,
-                    "source": "manual-upload",
+                    "source": if eff_evidence == "local-seed-upload" {
+                        "seed-upload"
+                    } else {
+                        "manual-upload"
+                    },
                 })),
             })?;
             self.repo.apply_material_result(
@@ -1477,8 +1595,121 @@ impl TaskExecutor {
                     error_message: None,
                     metadata: meta,
                 },
-            )
+            )?
+        };
+
+        // Best-effort single cover thumbnail extraction so imported videos display real frames.
+        if saved_mat.thumbnail.trim().is_empty() {
+            if let Some(ref media_path) = saved_mat.file_path {
+                if is_usable_local_seed_path(media_path) {
+                    if let Some(cover_path) = self
+                        .extract_material_cover_thumbnail(
+                            &saved_mat.id,
+                            media_path,
+                            saved_mat.duration_sec,
+                        )
+                        .await
+                    {
+                        if let Ok(updated) = self.repo.update_material_metadata(
+                            crate::models::UpdateMaterialMetadataInput {
+                                material_id: saved_mat.id.clone(),
+                                category_id: None,
+                                clear_category: None,
+                                episode_id: None,
+                                clear_episode: None,
+                                title: None,
+                                thumbnail: Some(cover_path),
+                                rights_status: None,
+                                metadata: None,
+                            },
+                        ) {
+                            return Ok(updated);
+                        }
+                    }
+                }
+            }
         }
+
+        Ok(saved_mat)
+    }
+
+    /// Best-effort extraction of a single cover frame via sidecar `media.thumbnails`.
+    async fn extract_material_cover_thumbnail(
+        &self,
+        material_id: &str,
+        media_path: &str,
+        duration_sec: f64,
+    ) -> Option<String> {
+        let client = self.sidecar_client().ok()?;
+        let thumb_root = self
+            .data_dir
+            .join("cache")
+            .join("thumbs")
+            .join(sanitize_path_component(material_id));
+        std::fs::create_dir_all(&thumb_root).ok()?;
+        let dest_path = thumb_root.join("cover.jpg");
+        if dest_path.is_file() {
+            return Some(dest_path.display().to_string());
+        }
+        let batch_dir =
+            thumb_root.join(format!("cover-{}", &Uuid::new_v4().simple().to_string()[..8]));
+        let sample_time = if duration_sec.is_finite() && duration_sec > 0.4 {
+            (duration_sec * 0.25).clamp(0.1, 2.0)
+        } else {
+            0.0
+        };
+        let task_id = format!("cover-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let payload = serde_json::json!({
+            "path": media_path,
+            "times": [(sample_time * 1000.0).round() / 1000.0],
+            "outputDir": batch_dir.display().to_string(),
+            "width": 320,
+            "imageFormat": "jpg",
+        });
+        let snap = client
+            .submit_task(&task_id, "media.thumbnails", payload)
+            .await
+            .ok()?;
+        let evt = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            client.stream_events(&snap.task_id, 0, |_| {}),
+        )
+        .await
+        .ok()?
+        .ok()??;
+        let out = if evt.status == "completed" {
+            let src_from_result = evt
+                .result
+                .as_ref()
+                .and_then(|v| {
+                    v.as_array()
+                        .or_else(|| v.get("thumbnails").and_then(|t| t.as_array()))
+                        .or_else(|| v.get("frames").and_then(|t| t.as_array()))
+                })
+                .and_then(|arr| arr.first())
+                .and_then(|item| item.get("path"))
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from)
+                .filter(|p| p.is_file());
+            let fallback_src = batch_dir.join("frame-0000.jpg");
+            let chosen =
+                src_from_result.or_else(|| fallback_src.is_file().then_some(fallback_src));
+            if let Some(src_file) = chosen {
+                let moved = std::fs::rename(&src_file, &dest_path)
+                    .or_else(|_| std::fs::copy(&src_file, &dest_path).map(|_| ()));
+                if moved.is_ok() {
+                    Some(dest_path.display().to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = std::fs::remove_dir_all(&batch_dir);
+        out
     }
 
     /// IN-03: Searches YouTube candidates interactively via sidecar `ingest.search` without
@@ -1790,8 +2021,10 @@ impl TaskExecutor {
         }
 
         let mut raw_seeds: Vec<ResolvedSeed> = Vec::new();
+        let mut skipped_demo: Vec<serde_json::Value> = Vec::new();
+        let mut skipped_missing: Vec<serde_json::Value> = Vec::new();
 
-        // 1. Collect explicit material IDs (single + multi)
+        // 1. Collect explicit material IDs (single + multi), skipping demo/empty/unreadable files
         let mut mat_ids: Vec<String> = Vec::new();
         if let Some(list) = material_ids {
             for raw in list {
@@ -1812,13 +2045,25 @@ impl TaskExecutor {
                 .file_path
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    AppError::new(
-                        crate::error::ErrorCode::BadRequest,
-                        format!("素材「{}」尚未关联本地视频文件，请先下载或导入", mat.title),
-                    )
-                })?;
+                .unwrap_or("");
+            if is_demo_material(&mat) || is_demo_media_path(fp) {
+                skipped_demo.push(serde_json::json!({
+                    "materialId": mat.id,
+                    "title": mat.title,
+                    "path": fp,
+                    "reason": "demo",
+                }));
+                continue;
+            }
+            if !is_usable_local_seed_path(fp) {
+                skipped_missing.push(serde_json::json!({
+                    "materialId": mat.id,
+                    "title": mat.title,
+                    "path": fp,
+                    "reason": if fp.is_empty() { "empty" } else { "missing_or_unreadable" },
+                }));
+                continue;
+            }
             let thumb = if mat.thumbnail.trim().is_empty() {
                 None
             } else {
@@ -1838,7 +2083,8 @@ impl TaskExecutor {
             });
         }
 
-        // 2. Collect explicit reference/seed paths (single + multi)
+        // 2. Collect explicit reference/seed paths (single + multi), rejecting path traversal
+        //    and skipping demo static paths or missing/unreadable files.
         let mut explicit_paths: Vec<String> = Vec::new();
         for group in [reference_paths, seed_paths].into_iter().flatten() {
             for raw in group {
@@ -1854,7 +2100,29 @@ impl TaskExecutor {
             }
         }
         for path in explicit_paths {
-            let title = Path::new(&path)
+            if is_demo_media_path(&path) {
+                skipped_demo.push(serde_json::json!({
+                    "path": path,
+                    "reason": "demo",
+                }));
+                continue;
+            }
+            let p = Path::new(&path);
+            if p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(AppError::validation(format!(
+                    "文件路径不允许包含 '..'：'{path}'"
+                )));
+            }
+            if !is_usable_local_seed_path(&path) {
+                skipped_missing.push(serde_json::json!({
+                    "path": path,
+                    "reason": if !p.is_absolute() { "non_absolute" } else { "missing_or_unreadable" },
+                }));
+                continue;
+            }
+            let title = p
                 .file_name()
                 .and_then(|n| n.to_str())
                 .map(|s| s.to_string());
@@ -1878,15 +2146,23 @@ impl TaskExecutor {
                         if !matches!(mat.status, MaterialStatus::Ready | MaterialStatus::Used) {
                             continue;
                         }
-                        let Some(fp) = mat
-                            .file_path
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        else {
+                        let fp = mat.file_path.as_deref().map(str::trim).unwrap_or("");
+                        if is_demo_material(&mat) || is_demo_media_path(fp) {
+                            skipped_demo.push(serde_json::json!({
+                                "materialId": mat.id,
+                                "title": mat.title,
+                                "path": fp,
+                                "reason": "demo",
+                            }));
                             continue;
-                        };
-                        if !Path::new(fp).is_file() {
+                        }
+                        if !is_usable_local_seed_path(fp) {
+                            skipped_missing.push(serde_json::json!({
+                                "materialId": mat.id,
+                                "title": mat.title,
+                                "path": fp,
+                                "reason": if fp.is_empty() { "empty" } else { "missing_or_unreadable" },
+                            }));
                             continue;
                         }
                         raw_seeds.push(ResolvedSeed {
@@ -1916,7 +2192,21 @@ impl TaskExecutor {
                                     break;
                                 }
                                 let trimmed = src.trim();
-                                if trimmed.is_empty() || !Path::new(trimmed).is_file() {
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                if is_demo_media_path(trimmed) {
+                                    skipped_demo.push(serde_json::json!({
+                                        "path": trimmed,
+                                        "reason": "demo",
+                                    }));
+                                    continue;
+                                }
+                                if !is_usable_local_seed_path(trimmed) {
+                                    skipped_missing.push(serde_json::json!({
+                                        "path": trimmed,
+                                        "reason": "missing_or_unreadable",
+                                    }));
                                     continue;
                                 }
                                 if raw_seeds.iter().any(|s| s.raw_path == trimmed) {
@@ -1945,9 +2235,16 @@ impl TaskExecutor {
 
         if raw_seeds.is_empty() {
             return Err(AppError::new(
-                crate::error::ErrorCode::BadRequest,
-                "请先选择至少 1 条项目视频（已就绪素材、风格参考视频或本地视频）",
-            ));
+                crate::error::ErrorCode::NoRealSeedVideo,
+                NO_REAL_SEED_MSG,
+            )
+            .with_details(serde_json::json!({
+                "usableCount": 0,
+                "demoCount": skipped_demo.len(),
+                "missingCount": skipped_missing.len(),
+                "skippedDemo": skipped_demo,
+                "skippedMissing": skipped_missing,
+            })));
         }
 
         // Validate and deduplicate canonical source paths before importing
@@ -1956,7 +2253,10 @@ impl TaskExecutor {
         let mut imported_seeds: Vec<(String, ResolvedSeed)> = Vec::new();
         for seed in raw_seeds {
             let trimmed = seed.raw_path.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || is_demo_media_path(trimmed) {
+                continue;
+            }
+            if !is_usable_local_seed_path(trimmed) {
                 continue;
             }
             // Reject parent traversal / relative paths before checking duplicates
@@ -1984,14 +2284,25 @@ impl TaskExecutor {
                 FilePickKind::Video,
                 MAX_VIDEO_IMPORT_BYTES,
             )?;
-            imported_seeds.push((imported_path.display().to_string(), seed));
+            let imported_str = imported_path.display().to_string();
+            if !is_usable_local_seed_path(&imported_str) {
+                continue;
+            }
+            imported_seeds.push((imported_str, seed));
         }
 
         if imported_seeds.is_empty() {
             return Err(AppError::new(
-                crate::error::ErrorCode::BadRequest,
-                "未解析出有效的参考视频种子路径",
-            ));
+                crate::error::ErrorCode::NoRealSeedVideo,
+                NO_REAL_SEED_MSG,
+            )
+            .with_details(serde_json::json!({
+                "usableCount": 0,
+                "demoCount": skipped_demo.len(),
+                "missingCount": skipped_missing.len(),
+                "skippedDemo": skipped_demo,
+                "skippedMissing": skipped_missing,
+            })));
         }
 
         let task_id = match search_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2008,7 +2319,21 @@ impl TaskExecutor {
         let imported_paths: Vec<String> = imported_seeds
             .iter()
             .map(|(path, _)| path.clone())
+            .filter(|p| is_usable_local_seed_path(p))
             .collect();
+        if imported_paths.is_empty() {
+            return Err(AppError::new(
+                crate::error::ErrorCode::NoRealSeedVideo,
+                NO_REAL_SEED_MSG,
+            )
+            .with_details(serde_json::json!({
+                "usableCount": 0,
+                "demoCount": skipped_demo.len(),
+                "missingCount": skipped_missing.len(),
+                "skippedDemo": skipped_demo,
+                "skippedMissing": skipped_missing,
+            })));
+        }
         let primary_path = imported_paths[0].clone();
 
         let hide_created = hide_created_override.unwrap_or_else(|| {
@@ -2285,6 +2610,9 @@ impl TaskExecutor {
         let refs_dir = self.data_dir.join("imports").join("references");
         let mut imported_paths = Vec::with_capacity(video_paths.len());
         for raw in video_paths {
+            if is_demo_media_path(raw) {
+                return Err(AppError::validation(DEMO_MATERIAL_ERROR_MSG));
+            }
             let copied = validate_and_import_media_file(
                 raw,
                 &refs_dir,
@@ -2432,6 +2760,9 @@ impl TaskExecutor {
             return Err(AppError::validation(
                 "Material does not belong to the specified project",
             ));
+        }
+        if is_demo_material(&mat) {
+            return Err(AppError::validation(DEMO_MATERIAL_ERROR_MSG));
         }
 
         let settings = self.repo.get_settings()?;
@@ -4125,6 +4456,7 @@ fn err_code_to_wire(code: crate::error::ErrorCode) -> &'static str {
         ErrorCode::QualityBlocked => "QUALITY_BLOCKED",
         ErrorCode::BudgetBlocked => "BUDGET_BLOCKED",
         ErrorCode::DuplicateAsset => "DUPLICATE_ASSET",
+        ErrorCode::NoRealSeedVideo => "NO_REAL_SEED_VIDEO",
         ErrorCode::BadRequest => "BAD_REQUEST",
         ErrorCode::PathForbidden => "PATH_FORBIDDEN",
         ErrorCode::YtdlpNotFound => "YTDLP_NOT_FOUND",

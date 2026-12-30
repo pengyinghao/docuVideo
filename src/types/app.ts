@@ -121,6 +121,9 @@ export interface SimilarSeedItem {
   durationSec?: number
   thumbnail?: string
   statusLabel: string
+  isDemo?: boolean
+  disabled?: boolean
+  disabledReason?: string
 }
 
 export interface CrawlTaskItem {
@@ -142,6 +145,7 @@ export interface CrawlTaskItem {
   sourceUrl?: string
   filePath?: string
   videoOnly?: boolean
+  isDemo?: boolean
 }
 
 export type CutReasonType = 'filler' | 'repeat' | 'noInfo' | 'slow' | 'keep'

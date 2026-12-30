@@ -225,6 +225,7 @@ export function App() {
             similarResult={store.similarResult}
             similarProgress={store.similarProgress}
             isFindingSimilar={store.isFindingSimilar}
+            isUploadingSeed={store.isUploadingSeed}
             similarError={store.similarError}
             similarErrorCode={store.similarErrorCode}
             localSeedPaths={store.localSeedPaths}

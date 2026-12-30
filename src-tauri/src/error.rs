@@ -22,6 +22,7 @@ pub enum ErrorCode {
     QualityBlocked,
     BudgetBlocked,
     DuplicateAsset,
+    NoRealSeedVideo,
     BadRequest,
     PathForbidden,
     YtdlpNotFound,

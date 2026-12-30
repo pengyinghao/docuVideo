@@ -52,6 +52,7 @@ import {
   isAppError,
   isModelMissingError,
   isSimilarSearchCancelledError,
+  NO_REAL_SEED_VIDEO_MSG,
   mapCategoryFromRust,
   mapChaptersToSnapshotInputs,
   mapEpisodeFromRust,
@@ -156,6 +157,7 @@ export function useAppStore() {
   const [similarResult, setSimilarResult] = React.useState<SimilarSearchResult | null>(null)
   const [similarCandidates, setSimilarCandidates] = React.useState<CandidateVideoItem[]>([])
   const [isFindingSimilar, setIsFindingSimilar] = React.useState(false)
+  const [isUploadingSeed, setIsUploadingSeed] = React.useState(false)
   const [similarProgress, setSimilarProgress] = React.useState<SimilarSearchProgressEvent | null>(
     null
   )
@@ -1756,24 +1758,80 @@ export function useAppStore() {
     [isTauri, notify, notifyError]
   )
 
-  const pickLocalSeedVideos = React.useCallback(async () => {
-    if (!isTauri) return
+  const pickLocalSeedVideos = React.useCallback(async (): Promise<string[]> => {
+    if (!isTauri) {
+      notify('浏览器预览模式无法调用原生文件选择器导入本地视频（演示模式）', 'info')
+      return []
+    }
     try {
       const picked = await tauriApi.pickFiles('video', true)
-      if (!picked || picked.length === 0) return
-      setLocalSeedPaths((prev) => {
-        const next = [...prev]
-        for (const p of picked) {
-          const trimmed = p.trim()
-          if (trimmed && !next.includes(trimmed)) {
-            next.push(trimmed)
+      if (!picked || picked.length === 0) return []
+      const targets = picked.map((p) => p.trim()).filter(Boolean).slice(0, 5)
+      if (targets.length === 0) return []
+
+      setIsUploadingSeed(true)
+      notify(`正在导入 ${targets.length} 条本地视频到项目素材池（复制、探测时长、生成封面与去重）…`, 'info')
+      const selectedMaterialIds: string[] = []
+      const newMaterials: Material[] = []
+      let dupCount = 0
+
+      for (const filePath of targets) {
+        try {
+          const created = await tauriApi.importLocalMaterial({
+            projectId: activeProjectIdRef.current,
+            filePath,
+            rightsStatus: 'authorized',
+            evidenceRef: 'local-seed-upload',
+          })
+          rustMaterialsRef.current.set(created.id, created)
+          newMaterials.push(created)
+          selectedMaterialIds.push(created.id)
+        } catch (err) {
+          if (isAppError(err) && err.code === 'DUPLICATE_ASSET') {
+            dupCount += 1
+            const existingId =
+              typeof err.details?.existingMaterialId === 'string'
+                ? err.details.existingMaterialId
+                : null
+            if (existingId) {
+              selectedMaterialIds.push(existingId)
+            }
+          } else {
+            notifyError(err, `导入种子视频失败`)
           }
         }
-        return next.slice(0, 5)
-      })
-      notify(`已添加 ${picked.length} 条本地视频作为推荐种子`)
+      }
+
+      if (newMaterials.length > 0) {
+        setMaterialsVersion((v) => v + 1)
+        const newIds = new Set(newMaterials.map((m) => m.id))
+        setCrawlTasks((prev) => [
+          ...newMaterials.map(mapMaterialFromRust),
+          ...prev.filter((t) => !newIds.has(t.id)),
+        ])
+        setSimilarError(null)
+        setSimilarErrorCode(null)
+      }
+
+      if (newMaterials.length > 0 && dupCount > 0) {
+        notify(`已导入 ${newMaterials.length} 条本地视频并自动选中（${dupCount} 条已存在并复用）`)
+      } else if (newMaterials.length > 0) {
+        notify(`已导入 ${newMaterials.length} 条本地视频到项目素材池并自动选中`)
+      } else if (dupCount > 0) {
+        notify(
+          selectedMaterialIds.length > 0
+            ? '所选视频已存在于项目素材池中，已自动选中'
+            : '所选视频指纹已存在于项目素材池中，无需重复导入',
+          'info'
+        )
+      }
+
+      return selectedMaterialIds
     } catch (err) {
       notifyError(err, '选择本地种子视频失败')
+      return []
+    } finally {
+      setIsUploadingSeed(false)
     }
   }, [isTauri, notify, notifyError])
 
@@ -1838,6 +1896,12 @@ export function useAppStore() {
       hideCreated?: boolean
     }) => {
       if (!isTauri) return
+      if (params.materialIds.length === 0 && params.referencePaths.length === 0) {
+        setSimilarError(NO_REAL_SEED_VIDEO_MSG)
+        setSimilarErrorCode('NO_REAL_SEED_VIDEO')
+        notify(NO_REAL_SEED_VIDEO_MSG, 'info')
+        return
+      }
       const searchId = `similar-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
       activeSimilarTaskIdRef.current = searchId
       setIsFindingSimilar(true)
@@ -3515,6 +3579,7 @@ export function useAppStore() {
     similarResult,
     similarCandidates,
     isFindingSimilar,
+    isUploadingSeed,
     similarProgress,
     similarError,
     similarErrorCode,

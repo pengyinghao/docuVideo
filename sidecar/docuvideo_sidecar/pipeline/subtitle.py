@@ -10,7 +10,7 @@ from typing import Protocol
 from ..contracts import US, local_file, seconds_to_us
 from ..errors import SidecarError, require
 from ..models import models_root
-from ..media.edl import map_interval, source_to_output
+from ..media.edl import from_request, map_interval, source_to_output
 from ..runner import CommandFailed, ProcessRunner
 from .providers import provider_error
 from .script import speech_char_count
@@ -47,10 +47,11 @@ def whisper_files_present(model):
 
 
 class FasterWhisperProvider:
-    def __init__(self, model_path, model="", python=""):
+    def __init__(self, model_path, model="", python="", *, reset_context=False):
         self.path = model_path
         self.model = model
         self.python = python or sys.executable
+        self.reset_context = reset_context
 
     @property
     def model_path(self):
@@ -75,8 +76,11 @@ class FasterWhisperProvider:
     def transcribe(self, path, cancel_event=None):
         require(self.ready(), "Download the faster-whisper model and install the local ASR runtime", "MODEL_MISSING")
         try:
-            data = ProcessRunner()([self.python, "-m", "docuvideo_sidecar.asr_worker", str(self.model_path.resolve()),
-                                    str(local_file(path))], timeout=180, cancel_event=cancel_event,
+            command = [self.python, "-m", "docuvideo_sidecar.asr_worker",
+                       str(self.model_path.resolve()), str(local_file(path))]
+            if self.reset_context:
+                command.append("--reset-context")
+            data = ProcessRunner()(command, timeout=180, cancel_event=cancel_event,
                                    missing_code="MODEL_MISSING",
                                    env=os.environ | {"HF_HUB_OFFLINE": "1", "HF_HOME": str(
                                        models_root() / "asr/.hf")})
@@ -107,11 +111,13 @@ def align_fallback(text, duration, *, output_start=0, max_duration=None):
             lines[-1] = (previous + line, line_break)
     weights = [speech_char_count(line) for line, _ in lines]
     total = sum(weights)
+    require(size >= len(lines) * 1000, "Audio duration cannot accommodate subtitle cues", "QUALITY_BLOCKED")
     result, elapsed, start = [], 0, offset
     for (line, line_break), weight in zip(lines, weights):
         elapsed += weight
         end = offset + size * elapsed // total
-        require(end > start, "Audio duration cannot accommodate subtitle cues", "QUALITY_BLOCKED")
+        require(_milliseconds(end / US) > _milliseconds(start / US),
+                "Audio duration cannot accommodate subtitle cues", "QUALITY_BLOCKED")
         result.append({"start": start / US, "end": end / US, "text": line,
                        "confidence": 0.35, "needsReview": True, "timingSource": "durationWeighted",
                        **({"lineBreak": line_break} if line_break is not None else {})})
@@ -149,7 +155,8 @@ def sync_review(baseline, cues, transcription, offset, anchored):
                 errors.extend(round(abs(cue[key] - (matches[0][key] + offset)) * 1000, 3)
                               for key in ("start", "end"))
     errors.sort()
-    max_error = max(errors, default=0) if fully_anchored else None
+    trusted = fully_anchored and all(cue["confidence"] >= .6 for cue in cues)
+    max_error = max(errors, default=0) if trusted else None
     return {
         "matchedCueCount": anchored,
         "unmatchedCueCount": len(cues) - anchored,
@@ -162,9 +169,8 @@ def sync_review(baseline, cues, transcription, offset, anchored):
         "baselineP95Ms": baseline_p95,
         "baselineWarning": baseline_max is not None and baseline_max > 300,
         "maxErrorMs": max_error,
-        "p95Ms": errors[math.ceil(len(errors) * 0.95) - 1] if errors else max_error,
-        "hardThresholdExceeded": (not fully_anchored or max_error > 300
-                                  or any(cue["confidence"] < .6 for cue in cues)),
+        "p95Ms": errors[math.ceil(len(errors) * 0.95) - 1] if errors and trusted else max_error,
+        "hardThresholdExceeded": not trusted or max_error > 300,
         "reference": "asrAnchors",
     }
 
@@ -186,7 +192,7 @@ def anchor_to_asr(cues, transcription, offset, duration, *, forced=False, cancel
         coverage = len(evidence) / max(len(text), last - first + 1)
         confidence = min(.96, sum(probabilities[j] * (1 if kind == 3 else .88)
                                   for j, kind in evidence) / len(evidence)) * coverage
-        if coverage < 2 / 3 or confidence < .5 or (coverage < 1 and len(evidence) < 3):
+        if coverage < 2 / 3 or confidence < .5 or (coverage < 1 and len(evidence) < 2):
             continue
         if (bounds[evidence[0][0]][0] - bounds[first][0] > .55
                 or bounds[last][1] - bounds[evidence[-1][0]][1] > .55):
@@ -252,8 +258,6 @@ def align_segment(media, payload, *, provider=None, cancel_event=None):
     speed = 1
     source_duration = duration
     if "edl" in payload:
-        from ..media.edl import from_request
-
         edl = from_request(payload["edl"])
         source_start = payload["sourceStart"]
         offset = source_to_output(edl, source_start)
@@ -308,9 +312,17 @@ def align_segment(media, payload, *, provider=None, cancel_event=None):
     result = {"cues": cues, "alignment": alignment, "needsReview": True,
               "asrCues": transcription, "syncReview": review,
               **({"asrFallbackCode": fallback_code} if fallback_code else {})}
-    for cue in cues:
+    for index, cue in enumerate(cues):
+        display = cue["end"] - cue["start"]
+        window_end = cues[index + 1]["start"] if index + 1 < len(cues) else offset + duration
+        # A small hold can reach the display minimum inside confirmed silence.
+        # Larger extensions would mask synchronization errors or other speech.
+        minimum_end = round(cue["start"] + .6, 6)
+        if .56 <= display < .6 and minimum_end <= window_end and "end" in cue.get("acousticBoundaries", ()):
+            cue["end"] = minimum_end
+            display = .6
         cue.update({key + "Ms": _milliseconds(cue[key]) for key in ("start", "end")})
-        if cue["end"] - cue["start"] < .6 or speech_char_count(cue["text"]) > 12 * (cue["end"] - cue["start"]):
+        if display < .6 or speech_char_count(cue["text"]) > 12 * display:
             cue["displayWarning"] = True
     if forced:
         result["forcedAlignment"] = {"anchoredCueCount": anchored,

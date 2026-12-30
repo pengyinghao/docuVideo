@@ -41,6 +41,8 @@ def operations(media, cloud=None):
     tts = LocalTTSProvider(config.tts_url)
     kokoro = KokoroProvider(config, media)
     asr = FasterWhisperProvider(config.whisper_path, config.asr_model, config.asr_python)
+    subtitle_asr = FasterWhisperProvider(config.whisper_path, config.asr_model, config.asr_python,
+                                        reset_context=True)
 
     def voice_provider(voice_id, rights_approved):
         if voice_id == DEFAULT_VOICE:
@@ -111,7 +113,7 @@ def operations(media, cloud=None):
                           cancel_event=cancel)
 
     def subtitle(payload, _progress, cancel):
-        result = align_segment(media, payload, provider=asr, cancel_event=cancel)
+        result = align_segment(media, payload, provider=subtitle_asr, cancel_event=cancel)
         return result | {"srt": srt(result["cues"])}
 
     def model_operation(operation):

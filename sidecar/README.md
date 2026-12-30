@@ -249,15 +249,11 @@ dist/docuvideo-engine/docuvideo-engine --port 8765
 
 本地 Qwen3-VL 2B 预热后，同一 10 秒合成片保留全部 10 个候选段。默认模式获得 6 条模型描述，耗时 31.857 秒。全量模式获得 10 条模型描述，耗时 35.659 秒。该轮减少 40% 的模型调用，总耗时下降 10.7%。未送模型的 4 段只有启发式建议。小样本只验证时延与候选保留，真实素材的描述覆盖率与建议准确率待人工验收。证据见 `.tmp/selfcheck/smoke.json`。
 
-### 合成样本字幕边界验证
+### 定稿字幕对齐
 
-用同一固定声线合成三句已知中文，在 -40 dB 样本幅度阈值处裁首尾并拼接，每句前和末尾插入 1 秒静音。拼接时记录的样本位置作为句界参考。时长分摊的六个边界平均绝对误差为 666.67 ms，最大 1,000.00 ms。默认 ASR 耗时 2.87 秒，平均 566.72 ms，最大 1,070.17 ms。ASR 仅精确锚定第一句，该句起止误差为 260.00 ms 和 70.17 ms。另外两句因识别替换继续标为待审核。样本与逐句数据在 `.tmp/remaining/voice-alignment.json`、`alignment.wav`，参考边界来自合成拼接。
+默认和 forced 模式使用本机 faster-whisper、拼音加权单调匹配及 FFmpeg 近邻静音细化。定稿文案保存在 cue 的 text，视觉断行用 lineBreak，所有模式均返回秒和毫秒级时码及置信度。无法定位的 cue 标为 durationWeighted，强制模式另返回锚定与回退计数。时长分摊基线与 ASR 的差异只记为提示。
 
-`alignment:"forced"` 将定稿文案与本机 faster-whisper 的单调词级时码做字符匹配。高覆盖且两端能定位的行可容忍部分错字、漏字和多字。短边缘替换仅在能用相邻且时间接近的 ASR 词定位时纳入。置信度由匹配覆盖率与 ASR 词概率共同确定。低置信或无法定位两端的行在相邻锚点间按字数分摊，标为 `durationWeighted`。返回 `forcedAlignment.{anchoredCueCount,fallbackCueCount}`，成功锚定时顶层 `alignment:"forced"`，否则为 `"durationWeighted"`。强制模式的 cue 提供兼容的秒字段 `start,end` 和整数毫秒字段 `startMs,endMs`，以及 `confidence,timingSource,needsReview`。默认模式继续使用原有的精确 ASR 锚定。强制模式保留 `checkAsr` 行为。缺少音频路径时只做时长分摊，`checkAsr:true` 时仍要求音频及模型。
-
-强制模式有 ASR 结果时，`syncReview.baselineMaxErrorMs`、`baselineP95Ms` 和 cue 的 `asrBoundaryErrorsMs` 保留粗排基线偏移。偏移超过 300 ms 时记录 `baselineWarning:true`。全部 cue 均通过锚定置信度和覆盖率校验时，`maxErrorMs` 和 `p95Ms` 记录结果与 ASR 的边界差异。能唯一匹配完整台词时，另校验该 ASR 段的起止边界。只有词级锚点可用时，报告 0 ms 表示与锚点一致，人工听审仍必需。任何 cue 未锚定时 `maxErrorMs:null`、`hardThresholdExceeded:true`，需人工复核后提交审核值。可比对的 ASR 边界差超过 300 ms 时仍阻断。导出仍要求审核通过，并独立检查字幕越段、重叠及成片边界。强制模式的算法依赖 ASR 识别和词边界，词内时间按字符分摊。长停顿、词首尾漏读、发音替换和噪声仍须用人工标注样本验收，合成样本只能验证流程。
-
-本机冒烟用 Kokoro 合成三句普通话并插入静音，以拼接的有声区间为参考边界。faster-whisper small 实测六个边界的平均绝对误差为时长分摊 666.67 ms、默认 ASR 锚定 423.75 ms、强制对齐 134.71 ms。强制对齐最大误差为 260.00 ms，三句均获得锚点。该历史样本的基线与 ASR 锚点差异在当前版本记为警告。该样本也通过 `/voices` 和 NDJSON 任务验证了四条真实声线。证据见 `.tmp/sidecar-finish/final/voice-alignment.json`。
+四条实际 TTS 声线、四档语速共 512 个边界，平均绝对误差 14.73 ms，P95 8.83 ms，最大 720.00 ms。Piper 单声线和长样本的 P95 仍高于 100 ms。见[字幕对齐调研与基准](RESEARCH-subtitle.md)。
 
 ### 冻结版辅助运行时安装
 

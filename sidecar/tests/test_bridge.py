@@ -53,7 +53,7 @@ def test_asr_anchors_confirmed_text_without_replacing_it():
         {"text": "彩", "start": 0.4, "end": 0.8}, {"text": "色", "start": 1, "end": 1.4},
     ]}]
     assert anchor_to_asr(cues, transcript, 5, 3) == 1
-    assert cues == [{"text": "彩色。", "start": 5.4, "end": 6.4, "needsReview": True,
+    assert cues == [{"text": "彩色。", "start": 5.4, "end": 6.4, "needsReview": False,
                      "confidence": 0.8, "timingSource": "asrAnchor"}]
 
 
@@ -68,7 +68,7 @@ def test_review_uses_word_anchors_for_two_clauses_in_one_asr_segment():
     ]}]
     cues = baseline.copy()
     assert anchor_to_asr(cues, transcript, 0, 3) == 2
-    review = sync_review(baseline, transcript, 0, anchored_cues=cues)
-    assert review["matchedCueCount"] == 2 and review["maxErrorMs"] == 600
-    assert review["hardThresholdExceeded"]
+    review = sync_review(baseline, cues, transcript, 0, 2)
+    assert review["matchedCueCount"] == 2 and review["baselineMaxErrorMs"] == 600
+    assert review["segmentComparisonCount"] == 0 and not review["hardThresholdExceeded"]
     assert [cue["end"] for cue in cues] == [1.2, 2.4]

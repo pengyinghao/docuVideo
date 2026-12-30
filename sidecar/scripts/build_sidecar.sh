@@ -9,7 +9,7 @@ if [ "$version" != "6.22.3" ]; then
   exit 1
 fi
 .venv/bin/python -m PyInstaller --noconfirm --onedir --name docuvideo-engine \
-  --paths "$PWD" --add-data "$PWD/docuvideo_sidecar/models_manifest.json:docuvideo_sidecar" \
+  --paths "$PWD" --copy-metadata pypinyin --add-data "$PWD/docuvideo_sidecar/models_manifest.json:docuvideo_sidecar" \
   --workpath build/freeze --specpath build --distpath dist scripts/frozen_entry.py
 artifact=dist/docuvideo-engine
 if [ ! -x "$artifact/docuvideo-engine" ] || [ ! -s "$artifact/_internal/base_library.zip" ]; then

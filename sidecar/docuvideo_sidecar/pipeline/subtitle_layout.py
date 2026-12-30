@@ -83,21 +83,45 @@ def refine_boundaries(cues, intervals, offset, duration, speed):
 
     midpoints = [(a + b) / 2 for a, b in gaps]
     for left, right in zip(cues, cues[1:]):
-        if any(c["timingSource"] == "durationWeighted" for c in (left, right)):
+        left_known = left["timingSource"] != "durationWeighted"
+        right_known = right["timingSource"] != "durationWeighted"
+        if not (left_known or right_known):
             continue
         center = (left["end"] + right["start"]) / 2
-        lo, hi = (bisect_left(midpoints, center + sign * .65 / speed) for sign in (-1, 1))
+        lo, hi = (bisect_left(midpoints, center + sign * .85 / speed) for sign in (-1, 1))
         plausible = []
         for a, b in gaps[lo:hi]:
-            end_shift, start_shift = abs(left["end"] - a), abs(right["start"] - b)
-            if (max(end_shift, start_shift) <= .45 / speed
-                    and a - left["start"] >= min(.2, (left["end"] - left["start"]) * .6)
-                    and right["end"] - b >= min(.2, (right["end"] - right["start"]) * .6)):
-                plausible.append((end_shift + start_shift, a, b))
+            end_shift, start_shift = a - left["end"], b - right["start"]
+            # Within a phrase, Whisper often ends early or starts late. Permit
+            # more room to recover speech than to remove already anchored speech.
+            # A long gap can begin at both ASR boundaries when Whisper
+            # includes silence at a word edge. Trust the far side only if the
+            # other anchor independently corroborates the near side.
+            bridge_start = right_known and left_known and abs(end_shift) * speed <= .12 and (
+                right["start"] <= a + .08 / speed and 0 < start_shift * speed <= .85)
+            bridge_end = right_known and left_known and abs(start_shift) * speed <= .12 and (
+                left["end"] >= b - .08 / speed and -.85 <= end_shift * speed < 0)
+            if left_known and not (-.32 <= end_shift * speed <= .52 or bridge_end):
+                continue
+            if right_known and not (-.52 <= start_shift * speed <= .32 or bridge_start):
+                continue
+            if (a - left["start"] < min(.2, (left["end"] - left["start"]) * .6)
+                    or right["end"] - b < min(.2, (right["end"] - right["start"]) * .6)):
+                continue
+            if ((not left_known and abs(end_shift) > 1 / speed)
+                    or (not right_known and abs(start_shift) > 1 / speed)):
+                continue
+            cost = ((abs(end_shift) if left_known else 0) + (abs(start_shift) if right_known else 0))
+            # Short internal stops should only beat a longer pause when their
+            # timing evidence is substantially stronger.
+            if bridge_start or bridge_end:
+                cost = min(cost, abs(end_shift), abs(start_shift)) + .06 / speed
+            cost -= .65 * min(.45 / speed, b - a)
+            plausible.append((cost, a, b))
         if plausible:
             _, a, b = min(plausible)
-            _set_edge(left, "end", a, .45 / speed)
-            _set_edge(right, "start", b, .45 / speed)
+            _set_edge(left, "end", a, 1 / speed)
+            _set_edge(right, "start", b, 1 / speed)
 
 
 def _set_edge(cue, key, value, max_shift):

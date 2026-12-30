@@ -1768,8 +1768,9 @@ impl Repository {
         Ok(())
     }
 
-    /// Updates local voice availability, license status, and optional model/description metadata
-    /// from sidecar `GET /voices`. Preserves Huayan's license-review description on `voice-docu-male`.
+    /// Updates (or inserts on an unseeded/minimal database) local voice availability, license
+    /// status, and optional model/description metadata from sidecar `GET /voices`.
+    /// Preserves Huayan's license-review description on `voice-docu-male`.
     pub fn sync_voice_preset_metadata(
         &self,
         voice_id: &str,
@@ -1779,35 +1780,124 @@ impl Repository {
         source_model: Option<&str>,
         description: Option<&str>,
     ) -> AppResult<()> {
+        self.upsert_voice_preset_metadata(
+            voice_id,
+            None,
+            available,
+            rights_verified,
+            license_status,
+            source_model,
+            description,
+        )
+    }
+
+    /// Upserts voice preset metadata so an unseeded minimal SQLite database can still sync all
+    /// voice presets reported by sidecar `GET /voices`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_voice_preset_metadata(
+        &self,
+        voice_id: &str,
+        name: Option<&str>,
+        available: bool,
+        rights_verified: bool,
+        license_status: &str,
+        source_model: Option<&str>,
+        description: Option<&str>,
+    ) -> AppResult<()> {
+        let now = now_iso8601();
+        let avail_i = if available { 1_i32 } else { 0_i32 };
+        let verified_i = if rights_verified { 1_i32 } else { 0_i32 };
+        let model_val = source_model.map(str::trim).unwrap_or("");
+        let desc_val = description.map(str::trim).unwrap_or("");
+        let (default_name, default_model, default_desc, default_params) = match voice_id {
+            "voice-docu-male" => (
+                "纪录片沉稳男声",
+                "Piper zh_CN-huayan-medium",
+                "低频扎实、吐字克制，适合机械维修、自然探索与硬核深度解说。",
+                r#"{"speed":1.0,"pitch":0.0,"pauseMs":300}"#,
+            ),
+            "voice-warm-female" => (
+                "温暖治愈女声",
+                "CosyVoice2-0.5B",
+                "呼吸感自然、音色亲和，适合旅行风景、人文故事与慢节奏纪实。",
+                r#"{"speed":0.95,"pitch":0.0,"pauseMs":350}"#,
+            ),
+            "voice-casual-host" => (
+                "轻松解说男声",
+                "F5-TTS",
+                "语感松弛、口语自然，适合抖音长视频二创与趣味知识解说。",
+                r#"{"speed":1.05,"pitch":0.0,"pauseMs":250}"#,
+            ),
+            "voice-news-anchor" => (
+                "清晰新闻播报",
+                "kokoro:zm_010",
+                "断句精准、咬字清晰，适合工程盘点、工艺拆解与客观陈述段落（Kokoro Apache-2.0）。",
+                r#"{"speed":1.0,"pitch":0.0,"pauseMs":220}"#,
+            ),
+            _ => (voice_id, "unknown", "", r#"{"speed":1.0,"pitch":0.0,"pauseMs":300}"#),
+        };
+        let insert_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_name);
+        let insert_model = if model_val.is_empty() {
+            default_model
+        } else {
+            model_val
+        };
+        let insert_desc = if voice_id == "voice-docu-male" || desc_val.is_empty() {
+            default_desc
+        } else {
+            desc_val
+        };
+
         let conn = self.db.lock()?;
         if voice_id == "voice-docu-male" {
             conn.execute(
-                "UPDATE voice_presets
-                 SET available = ?1, rights_verified = ?2, license_status = ?3,
-                     source_model = COALESCE(NULLIF(?4, ''), source_model)
-                 WHERE id = ?5",
+                "INSERT INTO voice_presets
+                 (id, name, gender_label, style_tag, description, sample_text, source_model, is_builtin, available, rights_verified, license_status, params_json, created_at)
+                 VALUES (?1, ?2, '', '', ?3, '', ?4, 1, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(id) DO UPDATE SET
+                     available = excluded.available,
+                     rights_verified = excluded.rights_verified,
+                     license_status = excluded.license_status,
+                     source_model = COALESCE(NULLIF(?10, ''), voice_presets.source_model)",
                 params![
-                    if available { 1_i32 } else { 0_i32 },
-                    if rights_verified { 1_i32 } else { 0_i32 },
+                    voice_id,
+                    insert_name,
+                    insert_desc,
+                    insert_model,
+                    avail_i,
+                    verified_i,
                     license_status,
-                    source_model.unwrap_or(""),
-                    voice_id
+                    default_params,
+                    now,
+                    model_val,
                 ],
             )?;
         } else {
             conn.execute(
-                "UPDATE voice_presets
-                 SET available = ?1, rights_verified = ?2, license_status = ?3,
-                     source_model = COALESCE(NULLIF(?4, ''), source_model),
-                     description = COALESCE(NULLIF(?5, ''), description)
-                 WHERE id = ?6",
+                "INSERT INTO voice_presets
+                 (id, name, gender_label, style_tag, description, sample_text, source_model, is_builtin, available, rights_verified, license_status, params_json, created_at)
+                 VALUES (?1, ?2, '', '', ?3, '', ?4, 1, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(id) DO UPDATE SET
+                     available = excluded.available,
+                     rights_verified = excluded.rights_verified,
+                     license_status = excluded.license_status,
+                     source_model = COALESCE(NULLIF(?10, ''), voice_presets.source_model),
+                     description = COALESCE(NULLIF(?11, ''), voice_presets.description)",
                 params![
-                    if available { 1_i32 } else { 0_i32 },
-                    if rights_verified { 1_i32 } else { 0_i32 },
+                    voice_id,
+                    insert_name,
+                    insert_desc,
+                    insert_model,
+                    avail_i,
+                    verified_i,
                     license_status,
-                    source_model.unwrap_or(""),
-                    description.unwrap_or(""),
-                    voice_id
+                    default_params,
+                    now,
+                    model_val,
+                    desc_val,
                 ],
             )?;
         }

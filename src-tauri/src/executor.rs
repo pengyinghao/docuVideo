@@ -135,8 +135,9 @@ impl TaskExecutor {
             } else {
                 raw_lic
             };
-            let _ = self.repo.sync_voice_preset_metadata(
+            let _ = self.repo.upsert_voice_preset_metadata(
                 &v.id,
+                Some(v.name.as_str()).filter(|s| !s.trim().is_empty()),
                 v.available,
                 effective_verified,
                 effective_lic,
@@ -1120,6 +1121,7 @@ impl TaskExecutor {
                 .get("fallbackError")
                 .filter(|v| !v.is_null())
                 .cloned(),
+            cloud_usage: extract_cloud_usage(&result),
         })
     }
 
@@ -1974,7 +1976,7 @@ impl TaskExecutor {
                                 .get("packagePath")
                                 .and_then(|v| v.as_str())
                                 .map(|s| s.to_string()),
-                            metadata: result.get("metadata").cloned(),
+                            metadata: merge_inference_metadata(result.get("metadata"), result),
                         },
                     );
                 }
@@ -2032,6 +2034,73 @@ impl Drop for DispatchFlagGuard {
     }
 }
 
+/// Extracts optional cloud/token usage payload emitted by the Python sidecar
+/// (`cloudUsage` preferred, fallback to `usage`). Never fabricates monetary costs.
+fn extract_cloud_usage(result: &serde_json::Value) -> Option<serde_json::Value> {
+    result
+        .get("cloudUsage")
+        .or_else(|| result.get("usage"))
+        .filter(|v| !v.is_null())
+        .cloned()
+}
+
+/// Preserves inference provenance fields (`inferenceSource`, `routedFrom`, `fallbackError`,
+/// `cloudUsage`/`usage`) on export metadata without overwriting existing fields or fabricating cost.
+fn merge_inference_metadata(
+    base_meta: Option<&serde_json::Value>,
+    result: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let source = result.get("inferenceSource").filter(|v| !v.is_null());
+    let routed = result.get("routedFrom").filter(|v| !v.is_null());
+    let fallback_err = result.get("fallbackError").filter(|v| !v.is_null());
+    let usage = extract_cloud_usage(result);
+
+    if source.is_none() && routed.is_none() && fallback_err.is_none() && usage.is_none() {
+        return base_meta.cloned();
+    }
+
+    let mut obj = match base_meta {
+        Some(serde_json::Value::Object(map)) => map.clone(),
+        Some(other) => {
+            let mut m = serde_json::Map::new();
+            m.insert("raw".to_string(), other.clone());
+            m
+        }
+        None => serde_json::Map::new(),
+    };
+    if let Some(v) = source {
+        obj.entry("inferenceSource".to_string())
+            .or_insert_with(|| v.clone());
+    }
+    if let Some(v) = routed {
+        obj.entry("routedFrom".to_string())
+            .or_insert_with(|| v.clone());
+    }
+    if let Some(v) = fallback_err {
+        obj.entry("fallbackError".to_string())
+            .or_insert_with(|| v.clone());
+    }
+    if let Some(v) = usage {
+        obj.entry("cloudUsage".to_string()).or_insert(v);
+    }
+    Some(serde_json::Value::Object(obj))
+}
+
+fn log_inference_metadata(task_id: &str, result: &serde_json::Value) {
+    let source = result.get("inferenceSource").and_then(|v| v.as_str());
+    let routed = result.get("routedFrom").and_then(|v| v.as_str());
+    let usage = extract_cloud_usage(result);
+    if source.is_some() || routed.is_some() || usage.is_some() {
+        tracing::info!(
+            task_id = %task_id,
+            inference_source = source.unwrap_or("unknown"),
+            routed_from = routed.unwrap_or(""),
+            cloud_usage = ?usage,
+            "sidecar task completed with inference provenance"
+        );
+    }
+}
+
 fn apply_sidecar_event(
     repo: &Repository,
     tasks: &TaskService,
@@ -2041,6 +2110,9 @@ fn apply_sidecar_event(
     let _ = repo.update_task_sidecar_cursor(&task.id, evt.seq);
     match evt.status.as_str() {
         "completed" => {
+            if let Some(ref res) = evt.result {
+                log_inference_metadata(&task.id, res);
+            }
             let _ = tasks.apply_complete_callback(
                 &task.id,
                 TaskCompleteCallback {

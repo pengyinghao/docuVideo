@@ -9,7 +9,6 @@ import {
   INITIAL_PROJECTS,
   INITIAL_REFERENCE_VIDEOS,
   INITIAL_SETTINGS,
-  INITIAL_USER_PROFILE,
   INITIAL_VOICEOVER_SEGMENTS,
   INITIAL_WORKBENCH_SCRIPTS,
   DEMO_LOCAL_MODELS,
@@ -30,8 +29,6 @@ import type {
   AppInfo,
   BudgetSummary,
   CliQuotasResponse,
-  CreationStatsSummary,
-  CreatorProfile,
   DeviceInfo,
   ExportOptionsInput,
   ExportQualityReport,
@@ -86,7 +83,6 @@ import type {
   ProjectAccount,
   ReferenceVideo,
   ToastNotice,
-  UserProfile,
   VoiceoverSegment,
   VoicePresetItem,
   WorkbenchChapter,
@@ -121,8 +117,6 @@ export function useAppStore() {
   )
   const [exportsList, setExportsList] = React.useState<ExportRecord[]>([])
   const [budgetSummary, setBudgetSummary] = React.useState<BudgetSummary | null>(null)
-  const [creatorProfile, setCreatorProfile] = React.useState<CreatorProfile | null>(null)
-  const [creationStats, setCreationStats] = React.useState<CreationStatsSummary | null>(null)
   const [exportQuality, setExportQuality] = React.useState<ExportQualityReport | null>(null)
   const [sidecarStatus, setSidecarStatus] = React.useState<SidecarStatusInfo | null>(null)
   const [sidecarHealth, setSidecarHealth] = React.useState<SidecarHealth | null>(null)
@@ -232,7 +226,6 @@ export function useAppStore() {
         }
   )
   const [quotasLoading, setQuotasLoading] = React.useState(false)
-  const [userProfile, setUserProfile] = React.useState<UserProfile>(INITIAL_USER_PROFILE)
   const [toast, setToast] = React.useState<ToastNotice | null>(null)
   const routeRef = React.useRef(initialRoute)
   const applyingHashRef = React.useRef(false)
@@ -520,11 +513,7 @@ export function useAppStore() {
         notify(msg, 'error')
       }
 
-      // Refresh real project creation stats & budget summary in background
-      tauriApi
-        .getCreationStats(projectId)
-        .then((s) => setCreationStats(s))
-        .catch(() => {})
+      // Refresh real budget summary in background
       tauriApi
         .getBudgetSummary()
         .then((b) => setBudgetSummary(b))
@@ -568,7 +557,6 @@ export function useAppStore() {
           modelsListRes,
           modelStatusRes,
           budgetSumRes,
-          profileRes,
         ] = await Promise.allSettled([
           tauriApi.getAppInfo(),
           tauriApi.detectDevice(),
@@ -580,29 +568,12 @@ export function useAppStore() {
           tauriApi.listModels(),
           tauriApi.getModelStatus(),
           tauriApi.getBudgetSummary(),
-          tauriApi.getCreatorProfile(),
         ])
 
         if (cancelled) return
 
         if (budgetSumRes.status === 'fulfilled') {
           setBudgetSummary(budgetSumRes.value)
-        }
-        if (profileRes.status === 'fulfilled') {
-          const p = profileRes.value
-          setCreatorProfile(p)
-          setUserProfile((prev) => ({
-            ...prev,
-            uid: p.id,
-            nickname: p.nickname,
-            roleTitle: p.roleTitle,
-            bio: p.bio,
-            avatar: p.avatar,
-            location: p.location,
-            joinedDays: p.joinedDays,
-            defaultLandingPage: p.defaultLandingPage as PageId,
-            timezone: p.timezone,
-          }))
         }
 
         if (infoRes.status === 'fulfilled') {
@@ -719,10 +690,6 @@ export function useAppStore() {
             void tauriApi
               .listProjects()
               .then((list) => setProjects(list.map(mapProjectFromRust)))
-              .catch(() => {})
-            void tauriApi
-              .getCreationStats(activeProjectIdRef.current)
-              .then((s) => setCreationStats(s))
               .catch(() => {})
             const matId = activeMaterialIdRef.current
             const rawKind = prevRaw?.kind
@@ -1652,10 +1619,6 @@ export function useAppStore() {
       setCrawlTasks((prev) =>
         prev.map((t) => (t.id === id ? mapMaterialFromRust(updated) : t))
       )
-      void tauriApi
-        .getCreationStats(activeProjectIdRef.current)
-        .then((s) => setCreationStats(s))
-        .catch(() => {})
       notify(`已完成本地视频导入，素材「${updated.title}」已就绪`)
     }
     void run().catch((err) => notify(formatAppError(err, '手动上传导入失败'), 'error'))
@@ -1679,10 +1642,6 @@ export function useAppStore() {
       })
       rustMaterialsRef.current.set(created.id, created)
       setCrawlTasks((prev) => [mapMaterialFromRust(created), ...prev])
-      void tauriApi
-        .getCreationStats(activeProjectIdRef.current)
-        .then((s) => setCreationStats(s))
-        .catch(() => {})
       notify(`已导入本地视频「${created.title}」并加入素材池（就绪）`)
     }
     void run().catch((err) => notify(formatAppError(err, '导入本地视频失败'), 'error'))
@@ -2691,16 +2650,6 @@ export function useAppStore() {
     }
   }, [isTauri, notify])
 
-  const refreshCreationStats = React.useCallback(async () => {
-    if (!isTauri) return
-    try {
-      const s = await tauriApi.getCreationStats(activeProjectIdRef.current)
-      setCreationStats(s)
-    } catch {
-      // non-fatal
-    }
-  }, [isTauri])
-
   const refreshBudgetSummary = React.useCallback(async () => {
     if (!isTauri) return
     try {
@@ -2836,41 +2785,6 @@ export function useAppStore() {
     [episodes, activeEpisodeId]
   )
 
-  const updateProfile = (patch: Partial<UserProfile>, message?: string) => {
-    if (!isTauri) {
-      setUserProfile((prev) => ({ ...prev, ...patch }))
-      notify(message ?? '个人资料已更新（演示模式，仅内存中有效）', 'info')
-      return
-    }
-    tauriApi
-      .updateCreatorProfile({
-        nickname: patch.nickname,
-        roleTitle: patch.roleTitle,
-        bio: patch.bio,
-        avatar: patch.avatar,
-        location: patch.location,
-        defaultLandingPage: patch.defaultLandingPage,
-        timezone: patch.timezone,
-      })
-      .then((saved) => {
-        setCreatorProfile(saved)
-        setUserProfile((prev) => ({
-          ...prev,
-          uid: saved.id,
-          nickname: saved.nickname,
-          roleTitle: saved.roleTitle,
-          bio: saved.bio,
-          avatar: saved.avatar,
-          location: saved.location,
-          joinedDays: saved.joinedDays,
-          defaultLandingPage: saved.defaultLandingPage as PageId,
-          timezone: saved.timezone,
-        }))
-        notify(message ?? '本地创作者资料已保存至 SQLite')
-      })
-      .catch((err) => notify(formatAppError(err, '保存创作者资料失败'), 'error'))
-  }
-
   const retryLoadProjectData = React.useCallback(() => {
     if (!isTauri) return
     void loadProjectScopedData(activeProjectIdRef.current)
@@ -2907,11 +2821,8 @@ export function useAppStore() {
     setVoicePresets,
     exportsList,
     budgetSummary,
-    creatorProfile,
-    creationStats,
     exportQuality,
     refreshExportQuality,
-    refreshCreationStats,
     refreshBudgetSummary,
     generateScriptCandidatesForSegment,
     triggerWorkbenchAnalyze,
@@ -2965,7 +2876,6 @@ export function useAppStore() {
     cliQuotas,
     quotasLoading,
     refreshCliQuotas,
-    userProfile,
     toast,
     notify,
     selectProject,
@@ -3033,6 +2943,5 @@ export function useAppStore() {
     exportPlaceholder,
     updateExportMetadata,
     refreshWorkbench,
-    updateProfile,
   }
 }

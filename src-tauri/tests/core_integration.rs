@@ -2323,6 +2323,10 @@ fn test_managed_runtime_env_vars_and_stack_orchestration() {
         ollama_map.get("TMPDIR").map(String::as_str),
         Some(data_dir.join("tmp").to_string_lossy().as_ref())
     );
+    assert_eq!(
+        ollama_map.get("OLLAMA_MAX_LOADED_MODELS").map(String::as_str),
+        Some("2")
+    );
 
     let bridge_envs = build_bridge_env_vars(&data_dir, &settings, DEFAULT_OLLAMA_URL, None);
     let bridge_map: std::collections::HashMap<_, _> = bridge_envs.iter().cloned().collect();
@@ -2810,6 +2814,54 @@ async fn test_in03_ed03_and_style_training_with_stub_sidecar() {
 }
 
 #[test]
+fn unseeded_db_sync_voice_preset_metadata_upserts_all_four() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::open_in_dir(dir.path()).unwrap();
+    let repo = Repository::new(db);
+
+    assert!(repo.list_voice_presets().unwrap().is_empty());
+
+    let entries = [
+        ("voice-docu-male", true, true, "preset", Some("Piper zh_CN-huayan-medium"), Some("ignored desc")),
+        ("voice-warm-female", true, true, "verified", Some("kokoro:zf_001"), Some("温暖女声")),
+        ("voice-casual-host", true, true, "verified", Some("kokoro:zm_009"), Some("轻松男声")),
+        ("voice-news-anchor", true, true, "verified", Some("kokoro:zm_010"), Some("新闻播报")),
+    ];
+    for (id, avail, verified, lic, model, desc) in entries {
+        repo.sync_voice_preset_metadata(id, avail, verified, lic, model, desc)
+            .unwrap();
+    }
+
+    let list = repo.list_voice_presets().unwrap();
+    assert_eq!(list.len(), 4);
+    for v in &list {
+        assert!(v.available, "voice {} should be available", v.id);
+        assert!(v.rights_verified, "voice {} should be rights_verified", v.id);
+    }
+    let docu = list.iter().find(|v| v.id == "voice-docu-male").unwrap();
+    assert_ne!(docu.description, "ignored desc");
+    let anchor = list.iter().find(|v| v.id == "voice-news-anchor").unwrap();
+    assert_eq!(anchor.source_model, "kokoro:zm_010");
+    assert_eq!(anchor.description, "新闻播报");
+
+    // Re-sync preserves voice-docu-male description while updating status
+    repo.sync_voice_preset_metadata(
+        "voice-docu-male",
+        false,
+        false,
+        "unverified",
+        None,
+        Some("should still be ignored"),
+    )
+    .unwrap();
+    let docu_after = repo.get_voice_preset("voice-docu-male").unwrap();
+    assert!(!docu_after.available);
+    assert!(!docu_after.rights_verified);
+    assert_eq!(docu_after.license_status, "unverified");
+    assert_ne!(docu_after.description, "should still be ignored");
+}
+
+#[test]
 fn test_real_category_aggregation_and_no_seeded_fake_tasks() {
     let (_dir, repo) = setup_seeded_repo();
     assert!(
@@ -3050,6 +3102,7 @@ async fn test_stub_cloud_fallback_script_candidates_import_local_and_four_voices
                             "stub": false,
                             "modelVersion": "gpt-4o-mini",
                             "inferenceSource": "cloud",
+                            "usage": { "promptTokens": 120, "completionTokens": 45, "totalTokens": 165 },
                             "candidates": [
                                 { "text": "重卡停在坡边，师傅拿起撬棍检查断轴。", "deAi": { "hits": [], "needsReview": false }, "timing": { "estimatedSec": 4.2, "fits": true } }
                             ]
@@ -3110,6 +3163,10 @@ async fn test_stub_cloud_fallback_script_candidates_import_local_and_four_voices
         .await
         .unwrap();
     assert_eq!(cand_res.inference_source.as_deref(), Some("cloud"));
+    assert_eq!(
+        cand_res.cloud_usage.as_ref().and_then(|u| u.get("totalTokens")).and_then(|v| v.as_i64()),
+        Some(165)
+    );
     assert_eq!(cand_res.candidates.len(), 1);
     let sent = captured_script_payloads.lock().unwrap().first().unwrap().clone();
     assert_eq!(sent["useModel"], serde_json::json!(true));

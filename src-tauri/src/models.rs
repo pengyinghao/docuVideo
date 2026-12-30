@@ -1368,6 +1368,8 @@ pub struct ScriptCandidatesResult {
     pub routed_from: Option<String>,
     #[serde(default)]
     pub fallback_error: Option<serde_json::Value>,
+    #[serde(default)]
+    pub cloud_usage: Option<serde_json::Value>,
 }
 
 // ---------------------------------------------------------------------------

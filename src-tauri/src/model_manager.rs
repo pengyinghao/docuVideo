@@ -314,7 +314,11 @@ pub fn build_ollama_env_vars(
         ("HOME".to_string(), ollama_home.display().to_string()),
         ("TMPDIR".to_string(), work_dir.display().to_string()),
         ("OLLAMA_NO_CLOUD".to_string(), "1".to_string()),
-        ("OLLAMA_MAX_LOADED_MODELS".to_string(), "1".to_string()),
+        // Keep up to 2 models resident (e.g. Qwen3-VL + Qwen3 LLM) on 24GB Apple Silicon
+        // to avoid ~7.6s cold reload thrashing when alternating segmentation and script tasks.
+        // Memory trade-off: higher steady RSS (~5-8GB combined); lower-RAM hosts may override
+        // via external env or reduce this value.
+        ("OLLAMA_MAX_LOADED_MODELS".to_string(), "2".to_string()),
     ]
 }
 

@@ -1042,6 +1042,7 @@ export interface ScriptCandidatesResult {
   inferenceSource?: string | null
   routedFrom?: string | null
   fallbackError?: Record<string, unknown> | null
+  cloudUsage?: Record<string, unknown> | null
 }
 
 export interface ExportQualityReport {

@@ -64,6 +64,12 @@ pub fn validate_and_build_edl(
                 seg.id, seg.src_out_sec, material.duration_sec
             )));
         }
+        if !seg.speed.is_finite() || !(0.5..=2.0).contains(&seg.speed) {
+            return Err(AppError::validation(format!(
+                "Segment '{}' has invalid speed ({}); allowed range is 0.5–2.0",
+                seg.id, seg.speed
+            )));
+        }
     }
 
     // Validate no overlapping source ranges on the same track
@@ -87,7 +93,13 @@ pub fn validate_and_build_edl(
     let mut cursor = 0.0_f64;
     let mut clips = Vec::with_capacity(kept.len());
     for (i, seg) in kept.iter().enumerate() {
-        let dur = seg.src_out_sec - seg.src_in_sec;
+        let raw_dur = seg.src_out_sec - seg.src_in_sec;
+        let speed = if seg.speed.is_finite() && (0.5..=2.0).contains(&seg.speed) {
+            seg.speed
+        } else {
+            1.0
+        };
+        let dur = raw_dur / speed;
         let timeline_in = round_ms(cursor);
         let timeline_out = round_ms(cursor + dur);
         cursor += dur;
@@ -102,6 +114,7 @@ pub fn validate_and_build_edl(
             duration_sec: round_ms(dur),
             timeline_in_sec: timeline_in,
             timeline_out_sec: timeline_out,
+            speed,
         });
     }
 
@@ -122,18 +135,27 @@ pub fn validate_and_build_edl(
 /// Builds the JSON payload expected by the Python sidecar (`media.edl.from_request`),
 /// explicitly preserving the user's timeline `order` even when clips are reordered out of source order
 /// (e.g., `[4, 8)` with `order: 1` followed by `[0, 4)` with `order: 2`).
+///
+/// Only emits per-segment `"speed"` when customized away from `1.0` so a global export speed
+/// option still applies uniformly to segments left at default speed.
 pub fn build_sidecar_edl_payload(edl: &EdlDocument, full_fidelity: bool) -> serde_json::Value {
     let segments: Vec<serde_json::Value> = edl
         .clips
         .iter()
         .map(|clip| {
-            serde_json::json!({
+            let mut obj = serde_json::json!({
                 "id": clip.segment_id,
                 "order": clip.order,
                 "srcIn": clip.src_in_sec,
                 "srcOut": clip.src_out_sec,
                 "status": "keep",
-            })
+            });
+            if (clip.speed - 1.0).abs() > 1e-4 {
+                if let Some(m) = obj.as_object_mut() {
+                    m.insert("speed".to_string(), serde_json::json!(clip.speed));
+                }
+            }
+            obj
         })
         .collect();
     serde_json::json!({

@@ -1139,7 +1139,7 @@ impl Repository {
     pub fn list_workbench_segments(&self, material_id: &str) -> AppResult<Vec<WorkbenchSegment>> {
         let conn = self.db.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT id, project_id, material_id, idx, timeline_order, track, title, start_sec, end_sec, src_in_sec, src_out_sec, thumbnail, audio_src, scene_summary, reason_type, reason, confidence, estimated_saved_sec, ai_suggested_delete, is_kept, status, created_at, updated_at
+            "SELECT id, project_id, material_id, idx, timeline_order, track, title, start_sec, end_sec, src_in_sec, src_out_sec, thumbnail, audio_src, scene_summary, reason_type, reason, confidence, estimated_saved_sec, ai_suggested_delete, is_kept, status, created_at, updated_at, speed
              FROM workbench_segments
              WHERE material_id = ?1
              ORDER BY timeline_order ASC, idx ASC",
@@ -1154,7 +1154,7 @@ impl Repository {
     pub fn get_workbench_segment(&self, segment_id: &str) -> AppResult<WorkbenchSegment> {
         let conn = self.db.lock()?;
         conn.query_row(
-            "SELECT id, project_id, material_id, idx, timeline_order, track, title, start_sec, end_sec, src_in_sec, src_out_sec, thumbnail, audio_src, scene_summary, reason_type, reason, confidence, estimated_saved_sec, ai_suggested_delete, is_kept, status, created_at, updated_at
+            "SELECT id, project_id, material_id, idx, timeline_order, track, title, start_sec, end_sec, src_in_sec, src_out_sec, thumbnail, audio_src, scene_summary, reason_type, reason, confidence, estimated_saved_sec, ai_suggested_delete, is_kept, status, created_at, updated_at, speed
              FROM workbench_segments
              WHERE id = ?1",
             params![segment_id],
@@ -1206,6 +1206,24 @@ impl Repository {
 
     pub fn restore_segment(&self, segment_id: &str) -> AppResult<WorkbenchSummary> {
         self.set_segment_status(segment_id, SegmentStatus::Keep)
+    }
+
+    /// Updates a segment's independent playback speed (`0.5..=2.0`, ED-03).
+    pub fn update_segment_speed(&self, segment_id: &str, speed: f64) -> AppResult<WorkbenchSummary> {
+        if !speed.is_finite() || !(0.5..=2.0).contains(&speed) {
+            return Err(AppError::validation(format!(
+                "片段倍速必须在 0.5–2.0 之间（当前：{speed}）"
+            )));
+        }
+        let seg = self.get_workbench_segment(segment_id)?;
+        let rounded = (speed * 100.0).round() / 100.0;
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE workbench_segments SET speed = ?1, updated_at = ?2 WHERE id = ?3",
+            params![rounded, now_iso8601(), segment_id],
+        )?;
+        drop(conn);
+        self.get_workbench_summary(&seg.material_id)
     }
 
     /// Trims a segment's active source in/out points (`src_in_sec`, `src_out_sec`).
@@ -1325,8 +1343,8 @@ impl Repository {
         // Insert right half immediately after left half
         tx.execute(
             "INSERT INTO workbench_segments
-             (id, project_id, material_id, idx, timeline_order, track, title, start_sec, end_sec, src_in_sec, src_out_sec, thumbnail, audio_src, scene_summary, reason_type, reason, confidence, estimated_saved_sec, ai_suggested_delete, is_kept, status, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+             (id, project_id, material_id, idx, timeline_order, track, title, start_sec, end_sec, src_in_sec, src_out_sec, thumbnail, audio_src, scene_summary, reason_type, reason, confidence, estimated_saved_sec, ai_suggested_delete, is_kept, status, created_at, updated_at, speed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             params![
                 right_id,
                 seg.project_id,
@@ -1348,7 +1366,8 @@ impl Repository {
                 if seg.is_kept { 1_i32 } else { 0_i32 },
                 seg.status.as_str(),
                 now,
-                now
+                now,
+                seg.speed
             ],
         )?;
 
@@ -1539,14 +1558,19 @@ impl Repository {
             } else {
                 0_i32
             };
+            let clamped_speed = if seg.speed.is_finite() && (0.5..=2.0).contains(&seg.speed) {
+                (seg.speed * 100.0).round() / 100.0
+            } else {
+                1.0
+            };
             if existing_ids.contains(seg.id.as_str()) {
                 tx.execute(
                     "UPDATE workbench_segments
                      SET idx = ?1, timeline_order = ?1, track = ?2, title = ?3, start_sec = ?4, end_sec = ?5,
                          src_in_sec = ?6, src_out_sec = ?7, thumbnail = ?8, audio_src = ?9, scene_summary = ?10,
                          reason_type = ?11, reason = ?12, confidence = ?13, estimated_saved_sec = ?14,
-                         ai_suggested_delete = ?15, is_kept = ?16, status = ?17, updated_at = ?18
-                     WHERE id = ?19 AND material_id = ?20",
+                         ai_suggested_delete = ?15, is_kept = ?16, status = ?17, updated_at = ?18, speed = ?19
+                     WHERE id = ?20 AND material_id = ?21",
                     params![
                         order,
                         seg.track,
@@ -1566,6 +1590,7 @@ impl Repository {
                         is_kept,
                         seg.status.as_str(),
                         now,
+                        clamped_speed,
                         seg.id,
                         material_id
                     ],
@@ -1573,8 +1598,8 @@ impl Repository {
             } else {
                 tx.execute(
                     "INSERT INTO workbench_segments
-                     (id, project_id, material_id, idx, timeline_order, track, title, start_sec, end_sec, src_in_sec, src_out_sec, thumbnail, audio_src, scene_summary, reason_type, reason, confidence, estimated_saved_sec, ai_suggested_delete, is_kept, status, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                     (id, project_id, material_id, idx, timeline_order, track, title, start_sec, end_sec, src_in_sec, src_out_sec, thumbnail, audio_src, scene_summary, reason_type, reason, confidence, estimated_saved_sec, ai_suggested_delete, is_kept, status, created_at, updated_at, speed)
+                     VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
                     params![
                         seg.id,
                         material.project_id,
@@ -1597,7 +1622,8 @@ impl Repository {
                         is_kept,
                         seg.status.as_str(),
                         now,
-                        now
+                        now,
+                        clamped_speed
                     ],
                 )?;
             }
@@ -2420,6 +2446,16 @@ impl Repository {
         conn.execute(
             "UPDATE workbench_segments SET audio_src = ?1, updated_at = ?2 WHERE id = ?3",
             params![audio_src, now_iso8601(), segment_id],
+        )?;
+        drop(conn);
+        self.get_workbench_segment(segment_id)
+    }
+
+    pub fn update_segment_thumbnail(&self, segment_id: &str, thumbnail: &str) -> AppResult<WorkbenchSegment> {
+        let conn = self.db.lock()?;
+        conn.execute(
+            "UPDATE workbench_segments SET thumbnail = ?1, updated_at = ?2 WHERE id = ?3",
+            params![thumbnail, now_iso8601(), segment_id],
         )?;
         drop(conn);
         self.get_workbench_segment(segment_id)
@@ -4112,9 +4148,14 @@ pub fn build_workbench_summary(
 
     for seg in &segments {
         let active_dur = (seg.src_out_sec - seg.src_in_sec).max(0.0);
+        let speed = if seg.speed.is_finite() && (0.5..=2.0).contains(&seg.speed) {
+            seg.speed
+        } else {
+            1.0
+        };
         sum_all_segments += (seg.end_sec - seg.start_sec).max(active_dur);
         if seg.is_kept && seg.status == SegmentStatus::Keep {
-            kept_duration_sec += active_dur;
+            kept_duration_sec += active_dur / speed;
         }
         if seg.ai_suggested_delete {
             ai_suggested_delete_count += 1;
@@ -4152,10 +4193,15 @@ pub fn build_edit_summary(
 
     for seg in segments {
         let active_dur = (seg.src_out_sec - seg.src_in_sec).max(0.0);
+        let speed = if seg.speed.is_finite() && (0.5..=2.0).contains(&seg.speed) {
+            seg.speed
+        } else {
+            1.0
+        };
         sum_all += (seg.end_sec - seg.start_sec).max(active_dur);
         if seg.is_kept && seg.status == SegmentStatus::Keep {
             kept_segment_count += 1;
-            edited_duration_sec += active_dur;
+            edited_duration_sec += active_dur / speed;
         } else {
             deleted_segment_count += 1;
         }
@@ -4350,6 +4396,13 @@ fn map_segment(row: &Row<'_>) -> rusqlite::Result<AppResult<WorkbenchSegment>> {
         end_sec
     };
 
+    let raw_speed: f64 = row.get(23).unwrap_or(1.0);
+    let speed = if raw_speed.is_finite() && (0.5..=2.0).contains(&raw_speed) {
+        raw_speed
+    } else {
+        1.0
+    };
+
     Ok(Ok(WorkbenchSegment {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -4364,6 +4417,7 @@ fn map_segment(row: &Row<'_>) -> rusqlite::Result<AppResult<WorkbenchSegment>> {
         src_out_sec: active_out,
         time_range: format!("{}-{}", format_mmss(active_in), format_mmss(active_out)),
         duration_sec: (active_out - active_in).max(0.0),
+        speed,
         thumbnail: row.get(11)?,
         audio_src,
         scene_summary: row.get(13)?,

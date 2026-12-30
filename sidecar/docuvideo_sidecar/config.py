@@ -2,7 +2,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .models import default_model, models_root, model_status, ollama_directory
+from .models import default_model, manifest, models_root, model_status, ollama_directory
 
 
 @dataclass(frozen=True)
@@ -104,6 +104,16 @@ class Config:
                     "modelId": entry["id"], "installed": status["installed"], "status": status["status"],
                     "downloadRequired": not available and not status["installed"]}
 
+        def managed_entry(role, tag):
+            if not tag:
+                return None
+            tag = tag if ":" in tag.rsplit("/", 1)[-1] else tag + ":latest"
+            return next((entry for entry in manifest() if entry["role"] == role
+                         and entry.get("ollamaModel") == tag), None)
+
+        asr_path = asr.model_path
+        asr_entry = next((entry for entry in manifest() if entry["role"] == "asr"
+                          and asr_path == (self.models_dir / entry["files"][0]["path"]).parent), None)
         vlm = available(self.vlm_model, "segment") if self.vlm_model else None
         llm = available(self.llm_model, "script") if self.llm_model else None
         piper_ready = PiperProvider(self).ready()
@@ -114,9 +124,9 @@ class Config:
             tts = state("tts", self.piper_model or self.tts_url,
                         "piper:zh_CN-huayan-medium" if self.piper_model else None, piper_ready)
         return {
-            "vlm": state("vlm", self.inference_url and self.vlm_model, vlm or self.vlm_model, vlm),
-            "llm": state("llm", self.inference_url and self.llm_model, llm or self.llm_model, llm),
+            "vlm": state("vlm", self.inference_url and self.vlm_model, vlm or self.vlm_model, vlm, managed_entry("vlm", vlm or self.vlm_model)),
+            "llm": state("llm", self.inference_url and self.llm_model, llm or self.llm_model, llm, managed_entry("llm", llm or self.llm_model)),
             "asr": state("asr", self.whisper_path or self.asr_model, self.whisper_path or self.asr_model,
-                         asr.ready()),
+                         asr.ready(), asr_entry),
             "tts": tts,
         }

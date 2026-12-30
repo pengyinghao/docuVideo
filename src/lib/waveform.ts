@@ -40,13 +40,14 @@ export async function loadAudioPeaks(
   fallbackPeaksJson?: string,
   buckets = 320
 ): Promise<AudioPeaksData> {
-  const cacheKey = `${audioSrc}|${buckets}`
+  const resolved = resolveMediaSrc(audioSrc)
+  const cacheKey = `${resolved}|${fallbackPeaksJson ?? ''}|${buckets}`
   const existing = peaksCache.get(cacheKey)
   if (existing) return existing
 
   const promise = (async (): Promise<AudioPeaksData> => {
     try {
-      const res = await fetch(resolveMediaSrc(audioSrc))
+      const res = await fetch(resolved)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const arr = await res.arrayBuffer()
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext

@@ -283,8 +283,10 @@ def test_defaults_overrides_and_dynamic_legacy_fallback(tmp_path, monkeypatch):
     assert Config.from_env().piper_model == str(root / "other.onnx")
 
 
-def test_model_http_contract(tmp_path, weights):
+@pytest.mark.parametrize("required", [True, False])
+def test_model_http_contract(tmp_path, weights, required):
     model, _, _ = weights
+    model["required"] = required
     config = Config(port=0, token="test-token", models_dir=tmp_path, work_dir=tmp_path)
 
     def task(base, suffix, model_id):
@@ -297,7 +299,8 @@ def test_model_http_contract(tmp_path, weights):
         with pytest.raises(HTTPError) as error:
             get_json(base, "/models", token="")
         assert error.value.code == 401
-        assert get_json(base, "/models")["models"][0]["status"] == "missing"
+        listing = get_json(base, "/models")["models"][0]
+        assert listing["status"] == "missing" and listing["required"] is required
         assert task(base, "verify", "missing")[-1]["error"]["code"] == "MODEL_NOT_FOUND"
         assert task(base, "verify", "tiny")[-1]["error"]["detail"]["missingFiles"]
         events = task(base, "download", "tiny")
@@ -314,6 +317,41 @@ def test_model_http_contract(tmp_path, weights):
         (tmp_path / model["files"][0]["path"]).write_bytes(b"invalid")
         assert task(base, "verify", "tiny")[-1]["error"]["code"] == "CHECKSUM_MISMATCH"
         assert task(base, "delete", "tiny")[-1]["result"]["status"] == "missing"
+
+
+def test_configured_optional_model_health(tmp_path, monkeypatch):
+    from docuvideo_sidecar import bridge, config
+    from docuvideo_sidecar.pipeline import providers
+
+    optional = {**models.default_model("llm"), "required": False, "id": "optional-test",
+                "ollamaModel": "optional-test:latest"}
+    entries = [*models.manifest(), optional]
+    monkeypatch.setattr(config, "manifest", lambda: entries)
+    monkeypatch.setattr(bridge, "manifest", lambda: entries)
+    monkeypatch.setenv("DOCUVIDEO_WORK_DIR", str(tmp_path))
+    installed = {"optional-test:latest"}
+    monkeypatch.setattr(bridge, "local_request", lambda *_args, **_kwargs: {
+        "models": [{"name": tag} for tag in installed],
+    })
+    monkeypatch.setattr(bridge, "ollama_imported", lambda _root, model: model == optional)
+    assert bridge.OllamaBridge().installed() == ["optional-test:latest"]
+
+    def health(*_args, **_kwargs):
+        return {"installedModels": list(installed),
+                "modelCapabilities": {tag: ["completion"] for tag in installed},
+                "fallbacks": {"script": models.default_model("llm")["ollamaModel"]}}
+
+    monkeypatch.setattr(providers, "local_request", health)
+    cfg = Config(inference_url="http://127.0.0.1:9999/infer", llm_model="optional-test",
+                 models_dir=tmp_path, work_dir=tmp_path)
+    llm = cfg.models()["llm"]
+    assert llm["available"] and llm["modelId"] == optional["id"]
+    installed.clear()
+    llm = cfg.models()["llm"]
+    assert not llm["available"] and llm["modelId"] == optional["id"]
+    installed.add(models.default_model("llm")["ollamaModel"])
+    llm = cfg.models()["llm"]
+    assert llm["available"] and llm["modelId"] == models.default_model("llm")["id"]
 
 
 @pytest.mark.parametrize("failure", ["disk", "404"])

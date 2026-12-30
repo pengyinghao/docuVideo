@@ -337,7 +337,12 @@ export function mapSegmentsFromRust(
   return sorted.map((seg) => {
     const srcIn = seg.srcInSec
     const srcOut = seg.srcOutSec > seg.srcInSec ? seg.srcOutSec : seg.endSec
-    const dur = Math.max(0, srcOut - srcIn)
+    const rawDur = Math.max(0, srcOut - srcIn)
+    const speed =
+      typeof seg.speed === 'number' && Number.isFinite(seg.speed) && seg.speed >= 0.5 && seg.speed <= 2.0
+        ? Math.round(seg.speed * 100) / 100
+        : 1
+    const dur = rawDur / speed
     const isKeep = seg.isKept && seg.status === 'keep'
     const timelineStart = isKeep ? Math.round(cursor * 100) / 100 : 0
     if (isKeep) {
@@ -352,6 +357,7 @@ export function mapSegmentsFromRust(
       srcIn,
       srcOut,
       timelineStart,
+      speed,
       status: isKeep ? 'keep' : 'delete',
       thumbnail: seg.thumbnail || '/demo/frames/ch-1.jpg',
       sceneSummary: seg.sceneSummary,
@@ -380,6 +386,10 @@ export function mapChaptersToSnapshotInputs(
     endSec: ch.srcOut,
     timelineOrder: idx + 1,
     track: 'video',
+    speed:
+      typeof ch.speed === 'number' && Number.isFinite(ch.speed) && ch.speed >= 0.5 && ch.speed <= 2.0
+        ? Math.round(ch.speed * 100) / 100
+        : 1,
     thumbnail: ch.thumbnail,
     audioSrc: ch.audioSrc ?? '',
     sceneSummary: ch.sceneSummary,

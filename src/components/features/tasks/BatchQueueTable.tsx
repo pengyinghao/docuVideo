@@ -227,20 +227,38 @@ export function BatchQueueTable({
                   </td>
                   <td className="py-3.5 pl-3 pr-5">
                     <div className="flex items-center justify-end gap-1.5">
-                      {(isRunning || task.status === 'paused') && (
+                      {task.status === 'queued' && (
                         <>
                           <Button variant="secondary" size="sm" onClick={() => onTogglePause(task.id)}>
-                            {task.status === 'paused' ? (
-                              <>
-                                <Play className="h-3 w-3 fill-current" />
-                                继续
-                              </>
-                            ) : (
-                              <>
-                                <Pause className="h-3 w-3" />
-                                暂停
-                              </>
-                            )}
+                            <Pause className="h-3 w-3" />
+                            暂停
+                          </Button>
+                          <Button variant="outline" size="sm" onClick={() => onCancel(task.id)}>
+                            取消
+                          </Button>
+                        </>
+                      )}
+                      {task.status === 'paused' && (
+                        <>
+                          <Button variant="secondary" size="sm" onClick={() => onTogglePause(task.id)}>
+                            <Play className="h-3 w-3 fill-current" />
+                            继续
+                          </Button>
+                          <Button variant="outline" size="sm" onClick={() => onCancel(task.id)}>
+                            取消
+                          </Button>
+                        </>
+                      )}
+                      {isRunning && (
+                        <>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled
+                            title="运行中任务暂不支持原地暂停，请先取消后重试"
+                          >
+                            <Pause className="h-3 w-3" />
+                            不可暂停
                           </Button>
                           <Button variant="outline" size="sm" onClick={() => onCancel(task.id)}>
                             取消

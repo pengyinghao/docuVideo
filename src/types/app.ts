@@ -129,6 +129,7 @@ export interface WorkbenchChapter {
   srcIn: number
   srcOut: number
   timelineStart: number
+  speed?: number
   status: 'keep' | 'delete'
   thumbnail: string
   sceneSummary: string

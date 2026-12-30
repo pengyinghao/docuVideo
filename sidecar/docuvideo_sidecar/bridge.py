@@ -12,7 +12,7 @@ from threading import Event, Lock, Thread
 from urllib.parse import parse_qs, urlsplit
 
 from .errors import SidecarError, require
-from .models import change_model, default_model, models_root, ollama_directory, ollama_imported, ollama_manifest
+from .models import change_model, default_model, manifest, models_root, ollama_directory, ollama_imported, ollama_manifest
 from .pipeline.providers import local_request, provider_error
 from .runner import check_cancel
 
@@ -87,6 +87,11 @@ def inference_prompt(operation, payload):
                   "遵守 budgetChars 字数限制，不添加无法确认的事实。返回 candidates 字符串数组。")
         user = {key: payload[key] for key in ("sceneSummary", "authorizedNotes", "draft", "budgetChars")
                 if key in payload}
+        if "styleProfile" in payload:
+            from .pipeline.script import STYLE_RULES
+
+            system += STYLE_RULES
+            user.update({key: payload[key] for key in ("styleProfile", "charsPerSec", "pauseSec") if key in payload})
         fields = SCRIPT
     message = {"role": "user", "content": json.dumps(user, ensure_ascii=False)}
     return system, message, images, fields
@@ -119,7 +124,7 @@ class OllamaBridge:
 
     def installed(self):
         response = local_request(self.base + "/api/tags", None, timeout=2, work_dir=self.work)
-        managed = {model["ollamaModel"]: model for model in map(default_model, ("vlm", "llm"))}
+        managed = {model["ollamaModel"]: model for model in manifest() if "ollamaModel" in model}
         tags = (item["name"] for item in response.get("models", []))
         return sorted(tag for tag in tags
                       if ":" in tag and tag.rsplit(":", 1)[-1] != "cloud"

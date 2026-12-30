@@ -200,12 +200,16 @@ export const tauriApi = {
   // Workbench & Dynamic EDL
   listWorkbenchSegments: (materialId: string): Promise<WorkbenchSummary> =>
     tauriInvoke('list_workbench_segments', { materialId }),
+  ensureSegmentThumbnails: (materialId: string): Promise<WorkbenchSummary> =>
+    tauriInvoke('ensure_segment_thumbnails', { materialId }),
   setSegmentStatus: (segmentId: string, status: SegmentStatus): Promise<WorkbenchSummary> =>
     tauriInvoke('set_segment_status', { segmentId, status }),
   deleteSegment: (segmentId: string): Promise<WorkbenchSummary> =>
     tauriInvoke('delete_segment', { segmentId }),
   restoreSegment: (segmentId: string): Promise<WorkbenchSummary> =>
     tauriInvoke('restore_segment', { segmentId }),
+  updateSegmentSpeed: (segmentId: string, speed: number): Promise<WorkbenchSummary> =>
+    tauriInvoke('update_segment_speed', { segmentId, speed }),
   trimSegment: (
     segmentId: string,
     srcInSec: number,

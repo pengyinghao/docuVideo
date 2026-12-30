@@ -1,14 +1,19 @@
-import { formatMmSs } from '@/lib/workbench'
-import type { WorkbenchChapter } from '@/types/app'
+import { formatMmSs } from './workbench.ts'
+import type { WorkbenchChapter } from '../types/app.ts'
 
 export const MIN_CLIP_SEC = 0.5
 export const DEFAULT_DEMO_DURATION_SEC = 64
+export const MIN_CLIP_SPEED = 0.5
+export const MAX_CLIP_SPEED = 2.0
+export const SEGMENT_SPEED_PRESETS = [0.5, 1, 1.5, 2] as const
 
 export interface KeepClipSlice {
   chapter: WorkbenchChapter
   index: number
   srcIn: number
   srcOut: number
+  speed: number
+  rawDuration: number
   duration: number
   timelineStart: number
   timelineEnd: number
@@ -34,8 +39,22 @@ export function roundSec(val: number): number {
   return Math.round(val * 100) / 100
 }
 
+export function getClipSpeed(ch: Pick<WorkbenchChapter, 'speed'>): number {
+  const s = ch.speed
+  if (typeof s !== 'number' || !Number.isFinite(s)) return 1
+  return roundSec(Math.max(MIN_CLIP_SPEED, Math.min(MAX_CLIP_SPEED, s)))
+}
+
 export function getClipDuration(ch: Pick<WorkbenchChapter, 'srcIn' | 'srcOut'>): number {
   return Math.max(0, roundSec(ch.srcOut - ch.srcIn))
+}
+
+export function getClipOutputDuration(
+  ch: Pick<WorkbenchChapter, 'srcIn' | 'srcOut' | 'speed'>
+): number {
+  const raw = getClipDuration(ch)
+  const speed = getClipSpeed(ch)
+  return Math.max(0, roundSec(raw / speed))
 }
 
 export function formatPreciseTimecode(totalSeconds: number): string {
@@ -48,26 +67,29 @@ export function formatPreciseTimecode(totalSeconds: number): string {
 
 /**
  * Recomputes `timelineStart`, `range`, and `estimatedSavedSec` sequentially for all chapters.
- * Kept clips are always packed tightly with zero gaps.
+ * Kept clips are always packed tightly with zero gaps, accounting for each clip's `speed`.
  */
 export function recomputeEdl(chapters: WorkbenchChapter[]): WorkbenchChapter[] {
   let cursor = 0
   return chapters.map((ch) => {
     const srcIn = roundSec(Math.max(0, ch.srcIn))
     const srcOut = roundSec(Math.max(srcIn + MIN_CLIP_SEC, ch.srcOut))
-    const dur = roundSec(srcOut - srcIn)
+    const speed = getClipSpeed(ch)
+    const rawDur = roundSec(srcOut - srcIn)
+    const outDur = roundSec(rawDur / speed)
     const range = `${formatMmSs(srcIn)}-${formatMmSs(srcOut)}`
     const timelineStart = ch.status === 'keep' ? roundSec(cursor) : 0
     if (ch.status === 'keep') {
-      cursor += dur
+      cursor += outDur
     }
     return {
       ...ch,
       srcIn,
       srcOut,
+      speed,
       timelineStart,
       range,
-      estimatedSavedSec: ch.aiSuggestedDelete ? Math.round(dur) : 0,
+      estimatedSavedSec: ch.aiSuggestedDelete ? Math.round(rawDur) : 0,
     }
   })
 }
@@ -77,8 +99,10 @@ export function getKeepClips(chapters: WorkbenchChapter[]): KeepClipSlice[] {
   let cursor = 0
   chapters.forEach((chapter) => {
     if (chapter.status !== 'keep') return
-    const dur = getClipDuration(chapter)
-    if (dur <= 0) return
+    const rawDur = getClipDuration(chapter)
+    if (rawDur <= 0) return
+    const speed = getClipSpeed(chapter)
+    const dur = roundSec(rawDur / speed)
     const start = roundSec(cursor)
     const end = roundSec(cursor + dur)
     slices.push({
@@ -86,6 +110,8 @@ export function getKeepClips(chapters: WorkbenchChapter[]): KeepClipSlice[] {
       index: slices.length,
       srcIn: chapter.srcIn,
       srcOut: chapter.srcOut,
+      speed,
+      rawDuration: rawDur,
       duration: dur,
       timelineStart: start,
       timelineEnd: end,
@@ -105,7 +131,7 @@ export function getEdlTotals(
   const keptTotalSec = roundSec(
     chapters
       .filter((ch) => ch.status === 'keep')
-      .reduce((acc, ch) => acc + getClipDuration(ch), 0)
+      .reduce((acc, ch) => acc + getClipOutputDuration(ch), 0)
   )
   const maxSrcOut = chapters.reduce((acc, ch) => Math.max(acc, ch.srcOut), 0)
   const sourceTotalSec = roundSec(
@@ -148,9 +174,10 @@ export function mapTimelineToSource(
     const isLast = i === clips.length - 1
     if (clamped >= clip.timelineStart && (clamped < clip.timelineEnd || isLast)) {
       const offset = roundSec(Math.max(0, Math.min(clip.duration, clamped - clip.timelineStart)))
+      const srcOffset = offset * clip.speed
       return {
         clip,
-        srcTime: roundSec(Math.min(clip.srcOut, clip.srcIn + offset)),
+        srcTime: roundSec(Math.min(clip.srcOut, clip.srcIn + srcOffset)),
         offsetInClip: offset,
       }
     }
@@ -176,7 +203,8 @@ export function trimChapterEdges(
   nextSrcOut: number,
   sourceDurationSec: number
 ): WorkbenchChapter[] {
-  const maxDur = Math.max(sourceDurationSec, DEFAULT_DEMO_DURATION_SEC)
+  const maxSrcOut = chapters.reduce((acc, ch) => Math.max(acc, ch.srcOut), 0)
+  const maxDur = Math.max(sourceDurationSec || 0, maxSrcOut, MIN_CLIP_SEC)
   const updated = chapters.map((ch) => {
     if (ch.id !== id) return ch
     let clampedIn = Math.max(0, Math.min(maxDur - MIN_CLIP_SEC, nextSrcIn))
@@ -227,17 +255,18 @@ export function splitChapterAtTimeline(
   if (!hit) {
     return { chapters, newChapterId: null, splitError: '当前没有可分割的保留片段' }
   }
-  const { clip, offsetInClip, srcTime } = hit
-  if (offsetInClip < MIN_CLIP_SEC || clip.duration - offsetInClip < MIN_CLIP_SEC) {
+  const { clip, srcTime } = hit
+  const srcOffset = srcTime - clip.srcIn
+  if (srcOffset < MIN_CLIP_SEC || clip.rawDuration - srcOffset < MIN_CLIP_SEC) {
     // Fall back to midpoint if playhead is right on a boundary
-    if (clip.duration < MIN_CLIP_SEC * 2) {
+    if (clip.rawDuration < MIN_CLIP_SEC * 2) {
       return {
         chapters,
         newChapterId: null,
         splitError: `片段时长小于 ${(MIN_CLIP_SEC * 2).toFixed(1)}s，无法继续分割`,
       }
     }
-    const midSrc = roundSec(clip.srcIn + clip.duration / 2)
+    const midSrc = roundSec(clip.srcIn + clip.rawDuration / 2)
     return splitChapterByIdAtSrc(chapters, clip.chapter.id, midSrc)
   }
   return splitChapterByIdAtSrc(chapters, clip.chapter.id, srcTime)
@@ -272,6 +301,7 @@ export function splitChapterByIdAtSrc(
     title: `${baseTitle}（A）`,
     srcOut: clampedSplit,
     scriptText: leftScript,
+    speed: getClipSpeed(target),
   }
   const right: WorkbenchChapter = {
     ...target,
@@ -279,11 +309,23 @@ export function splitChapterByIdAtSrc(
     title: `${baseTitle}（B）`,
     srcIn: clampedSplit,
     scriptText: rightScript,
+    speed: getClipSpeed(target),
     aiSuggestedDelete: target.aiSuggestedDelete,
   }
 
   const next = [...chapters.slice(0, idx), left, right, ...chapters.slice(idx + 1)]
   return { chapters: recomputeEdl(next), newChapterId: newId }
+}
+
+export function updateChapterSpeedById(
+  chapters: WorkbenchChapter[],
+  chapterId: string,
+  speed: number
+): WorkbenchChapter[] {
+  const clamped = roundSec(Math.max(MIN_CLIP_SPEED, Math.min(MAX_CLIP_SPEED, speed)))
+  return recomputeEdl(
+    chapters.map((ch) => (ch.id === chapterId ? { ...ch, speed: clamped } : ch))
+  )
 }
 
 export function reorderChaptersById(

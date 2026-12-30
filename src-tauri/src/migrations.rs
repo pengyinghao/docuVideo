@@ -56,10 +56,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0009_creator_profile",
         sql: include_str!("migrations/0009_creator_profile.sql"),
     },
+    Migration {
+        version: 10,
+        name: "0010_segment_speed",
+        sql: include_str!("migrations/0010_segment_speed.sql"),
+    },
 ];
 
 /// Latest schema version defined by embedded migrations.
-pub const LATEST_SCHEMA_VERSION: i64 = 9;
+pub const LATEST_SCHEMA_VERSION: i64 = 10;
 
 /// Runs all unapplied migrations inside transactions and returns the latest schema version.
 pub fn run_migrations(conn: &mut Connection) -> AppResult<i64> {

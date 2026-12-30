@@ -7,10 +7,12 @@ interface WorkbenchHeaderProps {
   title: string
   projectName: string
   styleLabel: string
+  styleVersion?: number
   sourceTotalSec: number
   keptTotalSec: number
   compressionRatio: number
   isPlaying: boolean
+  lastSavedLabel?: string
   onTitleChange: (val: string) => void
   onTogglePreview: () => void
   onGoExport: () => void
@@ -20,10 +22,12 @@ export function WorkbenchHeader({
   title,
   projectName,
   styleLabel,
+  styleVersion,
   sourceTotalSec,
   keptTotalSec,
   compressionRatio,
   isPlaying,
+  lastSavedLabel,
   onTitleChange,
   onTogglePreview,
   onGoExport,
@@ -69,7 +73,18 @@ export function WorkbenchHeader({
           <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#617981] tabular-nums">
             <span>项目：{projectName}</span>
             <span className="text-[#c7ddd3]">|</span>
-            <span>风格：{styleLabel}</span>
+            <span className="inline-flex items-center gap-1">
+              风格：{styleLabel}
+              {styleVersion && styleVersion > 0 ? (
+                <Badge variant="default" className="px-1.5 py-0 text-[10px]">
+                  档案 v{styleVersion} 生效中
+                </Badge>
+              ) : (
+                <Badge variant="neutral" className="px-1.5 py-0 text-[10px]">
+                  默认风格
+                </Badge>
+              )}
+            </span>
             <span className="text-[#c7ddd3]">|</span>
             <span className="font-semibold text-[#0b6b5c]">
               原片 {formatMmSs(sourceTotalSec)} → 删减后 {formatMmSs(keptTotalSec)}（压缩{' '}
@@ -82,7 +97,7 @@ export function WorkbenchHeader({
       <div className="flex flex-wrap items-center gap-2.5">
         <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#0e9f8a] tabular-nums">
           <CheckCircle2 className="h-4 w-4" />
-          已自动保存 14:32
+          {lastSavedLabel ?? '已实时同步本地数据库'}
         </span>
         <Button variant="outline" onClick={onTogglePreview}>
           <Eye className="h-4 w-4 text-[#0e9f8a]" />

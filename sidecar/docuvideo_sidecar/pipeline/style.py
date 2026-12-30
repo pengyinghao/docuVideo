@@ -3,6 +3,7 @@
 import re
 from pathlib import Path
 
+from ..contracts import number
 from ..errors import SidecarError, require
 from ..lifecycle import task_scratch
 from ..media.edl import interval_union
@@ -13,7 +14,7 @@ SCENE_THRESHOLD = 0.30
 FALLBACK_CODES = {"MODEL_MISSING", "INFERENCE_UNAVAILABLE", "MEMORY_INSUFFICIENT"}
 
 
-def _video_stats(media, path, info, cancel):
+def _video_stats(media, path, info, threshold, cancel):
     # Downscale for scene scoring, retaining the original frame cadence.
     cuts = 0
 
@@ -24,14 +25,14 @@ def _video_stats(media, path, info, cancel):
 
     media.ffmpeg([
         "-xerror", "-progress", "pipe:1", *media.local_input(path), "-map", f"0:{info['videoStreamIndex']}", "-an", "-vf",
-        f"scale=160:-2,select='gt(scene,{SCENE_THRESHOLD})',"
+        f"scale=160:-2,select='gt(scene,{threshold})',"
         "metadata=mode=print:key=lavfi.scene_score:file=-",
         "-f", "null", "-",
     ], on_line=count_cut, cancel_event=cancel)
     return cuts
 
 
-def _active_audio(media, path, duration, cancel):
+def _active_audio(media, path, duration, silence_db, silence_sec, cancel):
     silence = 0
     start = None
 
@@ -47,7 +48,7 @@ def _active_audio(media, path, duration, cancel):
     media.ffmpeg([
         "-xerror", "-progress", "pipe:1", *media.local_input(path), "-map", "0:a:0", "-vn", "-af",
         f"aresample=16000:first_pts=0,apad=whole_dur={duration},atrim=duration={duration},"
-        "silencedetect=noise=-40dB:duration=0.25,ametadata=mode=print:file=-",
+        f"silencedetect=noise={silence_db}dB:duration={silence_sec},ametadata=mode=print:file=-",
         "-f", "null", "-",
     ], on_line=accumulate_silence, cancel_event=cancel)
     if start is not None:
@@ -90,14 +91,18 @@ def analyze_style(media, payload, *, provider=None, progress=None, cancel_event=
     require(isinstance(sample_text, str) and len(sample_text) <= 20000,
             "sampleText must contain at most 20000 characters")
 
+    scene_threshold = number(payload.get("sceneThreshold", SCENE_THRESHOLD), 0, 1, "sceneThreshold")
+    silence_db = number(payload.get("silenceDb", -40), -90, -1, "silenceDb")
+    silence_sec = number(payload.get("silenceMinSec", 0.25), 0.01, 10, "silenceMinSec")
     videos, fallback_codes = [], set()
     for index, path in enumerate(paths):
         check_cancel(cancel_event)
         info = media.probe(path, cancel_event)
         require(info["hasVideo"], "Reference must have a playable video stream", "INVALID_MEDIA")
         duration = info["duration"]
-        cuts = _video_stats(media, path, info, cancel_event)
-        active = _active_audio(media, path, duration, cancel_event) if info["hasAudio"] else 0
+        cuts = _video_stats(media, path, info, scene_threshold, cancel_event)
+        active = (_active_audio(media, path, duration, silence_db, silence_sec, cancel_event)
+                  if info["hasAudio"] else 0)
         chars, speech = None, None
         if use_model and active > 0:
             try:
@@ -132,7 +137,7 @@ def analyze_style(media, payload, *, provider=None, progress=None, cancel_event=
     speech_score = _score(speech_rate, 8) if speech_rate is not None else None
     notes = [
         "画面切点与音频活动由 FFmpeg 启发式估计。得分表示节奏或活动强度。",
-        "ASR 检出的语音可能包含对白。环境声、音乐和解说角色分离缺少可核验的分类数据。",
+        "ASR 只估计语音，包含对白。当前没有音乐、环境声或解说角色分类器，这三项占比为 null。",
     ]
     if not asr_videos:
         notes.append("本次使用离线启发式，语音统计缺失或参考片无可检测音频。")
@@ -159,7 +164,8 @@ def analyze_style(media, payload, *, provider=None, progress=None, cancel_event=
                 0, active - sum(min(v["activeAudioSec"], v["speechSec"]) for v in asr_videos)
             ) / total,
             "narrationRatio": None, "ambientRatio": None, "musicRatio": None,
-            "subtitles": "missing", "visualStyle": "missing", "sceneThreshold": SCENE_THRESHOLD,
+            "subtitles": "missing", "visualStyle": "missing", "sceneThreshold": scene_threshold,
+            "silenceDb": silence_db, "silenceMinSec": silence_sec,
             "sampleTextStats": sample_stats if "sampleText" in payload else None,
             "videos": videos,
         },

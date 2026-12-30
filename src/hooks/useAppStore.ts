@@ -23,6 +23,7 @@ import {
   roundSec,
   splitChapterAtTimeline,
   trimChapterEdges,
+  updateChapterSpeedById,
 } from '@/lib/edl'
 import { isTauriRuntime, tauriApi } from '@/lib/tauriBridge'
 import type {
@@ -112,6 +113,7 @@ export function useAppStore() {
   const [activeMaterialId, setActiveMaterialId] = React.useState<string | null>(
     initialRoute.materialId ?? (isTauri ? null : 'mat-batie-27')
   )
+  const [materialsVersion, setMaterialsVersion] = React.useState(0)
   const [voicePresets, setVoicePresets] = React.useState<VoicePresetItem[]>(
     isTauri ? [] : VOICE_PRESETS
   )
@@ -362,6 +364,7 @@ export function useAppStore() {
       ])
       setActiveMaterialId(materialId)
       activeMaterialIdRef.current = materialId
+      setMaterialsVersion((v) => v + 1)
       applyWorkbenchFromRust(summary, scripts)
       setEdlPast([])
       setEdlFuture([])
@@ -369,6 +372,29 @@ export function useAppStore() {
         .getExportQualityReport(materialId)
         .then((q) => setExportQuality(q))
         .catch(() => {})
+      // Lazily extract & cache real segment thumbnails for non-demo local videos (non-blocking)
+      const mat = rustMaterialsRef.current.get(materialId)
+      const isRealLocal = Boolean(mat?.filePath && !mat.filePath.startsWith('/demo/'))
+      const needsThumbs = summary.segments.some(
+        (seg) => !seg.thumbnail || seg.thumbnail.startsWith('/demo/')
+      )
+      if (isRealLocal && needsThumbs) {
+        void tauriApi
+          .ensureSegmentThumbnails(materialId)
+          .then((updated) => {
+            if (activeMaterialIdRef.current !== materialId) return
+            const changed = updated.segments.some((seg, idx) => {
+              const prev = summary.segments[idx]
+              return !prev || prev.thumbnail !== seg.thumbnail
+            })
+            if (changed) {
+              applyWorkbenchFromRust(updated)
+            }
+          })
+          .catch(() => {
+            // Non-blocking fallback to placeholder thumbnail
+          })
+      }
     },
     [applyWorkbenchFromRust]
   )
@@ -461,6 +487,7 @@ export function useAppStore() {
         const nextMap = new Map<string, Material>()
         for (const m of matsRes.value) nextMap.set(m.id, m)
         rustMaterialsRef.current = nextMap
+        setMaterialsVersion((v) => v + 1)
         setCrawlTasks(matsRes.value.map(mapMaterialFromRust))
 
         const routeMat = routeRef.current.materialId
@@ -1616,6 +1643,7 @@ export function useAppStore() {
         evidenceRef: 'local-manual-upload',
       })
       rustMaterialsRef.current.set(updated.id, updated)
+      setMaterialsVersion((v) => v + 1)
       setCrawlTasks((prev) =>
         prev.map((t) => (t.id === id ? mapMaterialFromRust(updated) : t))
       )
@@ -1641,6 +1669,7 @@ export function useAppStore() {
         evidenceRef: 'local-manual-upload',
       })
       rustMaterialsRef.current.set(created.id, created)
+      setMaterialsVersion((v) => v + 1)
       setCrawlTasks((prev) => [mapMaterialFromRust(created), ...prev])
       notify(`已导入本地视频「${created.title}」并加入素材池（就绪）`)
     }
@@ -1701,6 +1730,7 @@ export function useAppStore() {
         status: 'discarded',
       })
       rustMaterialsRef.current.set(updated.id, updated)
+      setMaterialsVersion((v) => v + 1)
       setCrawlTasks((prev) =>
         prev.map((t) => (t.id === id ? mapMaterialFromRust(updated) : t))
       )
@@ -1847,6 +1877,30 @@ export function useAppStore() {
     }
     notify('已重做时间轴编辑', 'info')
   }, [applyWorkbenchFromRust, edlFuture, isTauri, notify])
+
+  const updateChapterSpeed = (id: string, speed: number) => {
+    const current = chaptersRef.current
+    const target = current.find((c) => c.id === id)
+    if (!target) return
+    const clamped = roundSec(Math.max(0.5, Math.min(2.0, speed)))
+    const prevSnapshot = commitChaptersLocal(updateChapterSpeedById(current, id, clamped))
+
+    if (!isTauri) {
+      notify(`已将「${target.title}」倍速调整为 ${clamped}×`)
+      return
+    }
+
+    tauriApi
+      .updateSegmentSpeed(id, clamped)
+      .then((summary) => {
+        applyWorkbenchFromRust(summary)
+        notify(`已将「${target.title}」倍速调整为 ${clamped}×（已落库）`)
+      })
+      .catch((err) => {
+        rollbackChapters(prevSnapshot)
+        notify(formatAppError(err, '更新片段倍速失败'), 'error')
+      })
+  }
 
   const toggleChapter = (id: string) => {
     const current = chaptersRef.current
@@ -2151,18 +2205,29 @@ export function useAppStore() {
 
   const togglePauseTask = (id: string) => {
     if (!isTauri) {
+      const target = batchTasks.find((t) => t.id === id)
+      if (!target) return
+      if (target.status !== 'queued' && target.status !== 'paused') {
+        notify('运行中任务暂不支持原地暂停，请先取消后重试', 'warning')
+        return
+      }
       setBatchTasks((prev) =>
         prev.map((t) =>
           t.id === id
             ? t.status === 'paused'
-              ? { ...t, status: 'crawling', statusText: '抓取中' }
+              ? { ...t, status: 'queued', statusText: '排队中' }
               : { ...t, status: 'paused', statusText: '已暂停' }
             : t
         )
       )
+      notify(target.status === 'paused' ? '任务已重新加入队列' : '排队任务已暂停调度')
       return
     }
     const raw = rustTasksRef.current.get(id)
+    if (raw && raw.status !== 'queued' && raw.status !== 'paused') {
+      notify('运行中任务暂不支持原地暂停，请先取消后重试', 'warning')
+      return
+    }
     const req = raw?.status === 'paused' ? tauriApi.resumeTask(id) : tauriApi.pauseTask(id)
     req
       .then((updated) => {
@@ -2170,7 +2235,7 @@ export function useAppStore() {
         setBatchTasks((prev) =>
           prev.map((t) => (t.id === id ? mapTaskFromRust(updated) : t))
         )
-        notify(updated.status === 'paused' ? '任务已暂停' : '任务已恢复运行')
+        notify(updated.status === 'paused' ? '排队任务已暂停调度' : '任务已重新加入队列')
       })
       .catch((err) => notify(formatAppError(err, '切换任务状态失败'), 'error'))
   }
@@ -2790,10 +2855,10 @@ export function useAppStore() {
     void loadProjectScopedData(activeProjectIdRef.current)
   }, [isTauri, loadProjectScopedData])
 
-  const activeMaterial = activeMaterialId
-    ? rustMaterialsRef.current.get(activeMaterialId) ??
-      null
-    : null
+  const activeMaterial = React.useMemo(
+    () => (activeMaterialId ? rustMaterialsRef.current.get(activeMaterialId) ?? null : null),
+    [activeMaterialId, materialsVersion]
+  )
   const activeMaterialRightsStatus: 'unknown' | 'cc' | 'authorized' | 'restricted' =
     activeMaterial?.rightsStatus ??
     (crawlTasks.find((m) => m.id === activeMaterialId)?.rightsStatus as
@@ -2813,6 +2878,7 @@ export function useAppStore() {
     appInfo,
     deviceInfo,
     activeMaterialId,
+    activeMaterial,
     activeMaterialRightsStatus,
     activeEpisodeId,
     activeEpisode,
@@ -2904,6 +2970,7 @@ export function useAppStore() {
     restoreCrawlTask,
     updateCrawlCollection,
     toggleChapter,
+    updateChapterSpeed,
     applyAllCutSuggestions,
     restoreAllChapters,
     splitChapterAtPlayhead,

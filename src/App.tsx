@@ -1,16 +1,44 @@
+import * as React from 'react'
 import { AlertTriangle, Download, X } from 'lucide-react'
 import { Button, TooltipProvider } from '@/components/ui'
 import { AppShell } from '@/components/layout/AppShell'
 import { useAppStore } from '@/hooks/useAppStore'
-import { CategoriesOverviewPage } from '@/pages/CategoriesOverviewPage'
-import { CategoryVideosPage } from '@/pages/CategoryVideosPage'
-import { StyleTrainingPage } from '@/pages/StyleTrainingPage'
-import { TrainingResultPage } from '@/pages/TrainingResultPage'
-import { AssetsCenterPage } from '@/pages/AssetsCenterPage'
-import { WorkbenchPage } from '@/pages/WorkbenchPage'
-import { ExportGatePage } from '@/pages/ExportGatePage'
-import { TaskCenterPage } from '@/pages/TaskCenterPage'
-import { SettingsPage } from '@/pages/SettingsPage'
+
+const CategoriesOverviewPage = React.lazy(() =>
+  import('@/pages/CategoriesOverviewPage').then((m) => ({ default: m.CategoriesOverviewPage }))
+)
+const CategoryVideosPage = React.lazy(() =>
+  import('@/pages/CategoryVideosPage').then((m) => ({ default: m.CategoryVideosPage }))
+)
+const StyleTrainingPage = React.lazy(() =>
+  import('@/pages/StyleTrainingPage').then((m) => ({ default: m.StyleTrainingPage }))
+)
+const TrainingResultPage = React.lazy(() =>
+  import('@/pages/TrainingResultPage').then((m) => ({ default: m.TrainingResultPage }))
+)
+const AssetsCenterPage = React.lazy(() =>
+  import('@/pages/AssetsCenterPage').then((m) => ({ default: m.AssetsCenterPage }))
+)
+const WorkbenchPage = React.lazy(() =>
+  import('@/pages/WorkbenchPage').then((m) => ({ default: m.WorkbenchPage }))
+)
+const ExportGatePage = React.lazy(() =>
+  import('@/pages/ExportGatePage').then((m) => ({ default: m.ExportGatePage }))
+)
+const TaskCenterPage = React.lazy(() =>
+  import('@/pages/TaskCenterPage').then((m) => ({ default: m.TaskCenterPage }))
+)
+const SettingsPage = React.lazy(() =>
+  import('@/pages/SettingsPage').then((m) => ({ default: m.SettingsPage }))
+)
+
+function PageFallback() {
+  return (
+    <div className="mx-auto max-w-[1440px] rounded-2xl border border-[#e0efe8] bg-white/80 px-5 py-8 text-center text-xs font-medium text-[#617981]">
+      正在加载页面...
+    </div>
+  )
+}
 
 export function App() {
   const store = useAppStore()
@@ -87,6 +115,7 @@ export function App() {
               </div>
             </div>
           )}
+        <React.Suspense fallback={<PageFallback />}>
         {store.activePage === 'categories' && (
           <CategoriesOverviewPage
             categories={store.categories}
@@ -199,7 +228,16 @@ export function App() {
           <WorkbenchPage
             projectName={store.activeProject.name}
             categoryName={store.activeCategory.name}
-            episodeTitle={store.activeEpisode?.title}
+            episodeTitle={store.activeEpisode?.title ?? store.activeMaterial?.title}
+            videoSrc={store.activeMaterial?.filePath || undefined}
+            sourceDurationSec={store.activeMaterial?.durationSec || undefined}
+            isDemoMedia={
+              !store.activeMaterial?.filePath ||
+              store.activeMaterial.filePath.startsWith('/demo/')
+            }
+            styleVersion={
+              store.selectedStyleProfile?.version ?? store.activeProject.styleVersion
+            }
             defaultVoiceId={store.settings.defaultVoiceId}
             defaultVoiceSpeed={store.settings.voiceSpeed ? parseFloat(store.settings.voiceSpeed) || 1.0 : 1.0}
             defaultPauseLevel={store.settings.defaultPauseLevel}
@@ -222,6 +260,7 @@ export function App() {
             onUndo={store.undoEdl}
             onRedo={store.redoEdl}
             onToggleChapter={store.toggleChapter}
+            onChangeChapterSpeed={store.updateChapterSpeed}
             onApplyAllCuts={store.applyAllCutSuggestions}
             onRestoreAllChapters={store.restoreAllChapters}
             onSplitAtTimeline={store.splitChapterAtPlayhead}
@@ -330,6 +369,7 @@ export function App() {
             onNotify={store.notify}
           />
         )}
+        </React.Suspense>
       </AppShell>
     </TooltipProvider>
   )

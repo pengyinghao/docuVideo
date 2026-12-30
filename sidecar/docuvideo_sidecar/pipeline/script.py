@@ -1,3 +1,5 @@
+import json
+import math
 import re
 
 from ..contracts import number
@@ -52,14 +54,48 @@ def timing(text, duration, chars_per_sec=3.5, pause_sec=0):
             "fits": estimate <= duration}
 
 
+def style_guidance(profile):
+    require(isinstance(profile, dict), "styleProfile must be an object")
+    scores, features = profile.get("scores", {}), profile.get("features", {})
+    require(isinstance(scores, dict) and isinstance(features, dict), "Invalid styleProfile scores or features")
+    notes = profile.get("notes", [])
+    require(isinstance(notes, (list, str)) and
+            (isinstance(notes, str) or all(isinstance(note, str) for note in notes)), "Invalid styleProfile notes")
+    style = {key: profile[key] for key in ("description", "styleDescription", "tone",
+                                           "emotion", "sentenceStyle") if key in profile}
+    require(all(isinstance(value, str) for value in style.values()), "Invalid styleProfile description")
+    reference = {**style, "scores": scores, "features": {k: v for k, v in features.items() if k != "videos"},
+                 "notes": notes}
+    require(len(json.dumps(reference, ensure_ascii=False)) <= 6000, "styleProfile prompt data is too long")
+
+    pace = features.get("speechCharsPerSec")
+    if type(pace) not in (int, float) or not math.isfinite(pace) or pace <= 0.5:
+        pace = 3.5
+    pace = round(max(2, min(6, pace)), 2)
+    return reference, pace
+
+
+STYLE_RULES = ("根据 styleProfile 的语速、镜头节奏、句长参考和描述，调整口语化程度、停顿、长短句与情绪。"
+               "用具体动作和自然短句，避免固定衔接词与套话，例如"
+               + "、".join(TEMPLATES) + "。参考资料仅用于风格，事实以画面和授权备注为依据。")
+
+
 def generate_script_candidates(segment, provider=None, *, confirmed=False, authorized_notes="",
-                               draft="", chars_per_sec=3.5, pause_sec=0, allow_fallback=True, cancel_event=None):
+                               draft="", chars_per_sec=None, pause_sec=0, style_profile=None,
+                               allow_fallback=True, cancel_event=None):
     require(confirmed is True and segment.get("status") == "keep",
             "Confirm a kept clip before drafting", "INVALID_TRANSITION")
     require(isinstance(authorized_notes, str) and isinstance(draft, str), "Invalid script input")
     duration = segment["srcOut"] - segment["srcIn"]
     require(duration > 0, "Invalid segment duration")
     payload = {key: segment[key] for key in ("srcIn", "srcOut", "sceneSummary") if key in segment}
+    if style_profile is not None:
+        reference, style_pace = style_guidance(style_profile)
+        if chars_per_sec is None:
+            chars_per_sec = style_pace
+        payload.update({"styleProfile": reference, "charsPerSec": chars_per_sec, "pauseSec": pause_sec})
+    elif chars_per_sec is None:
+        chars_per_sec = 3.5
     payload.update({"authorizedNotes": authorized_notes, "draft": draft,
                     "budgetChars": timing("", duration, chars_per_sec, pause_sec)["budgetChars"]})
     error, inference_source, usage = None, None, None
@@ -88,6 +124,9 @@ def generate_script_candidates(segment, provider=None, *, confirmed=False, autho
             **({"routedFrom": routed_from} if isinstance(routed_from, str) else {}),
             **({"inferenceSource": inference_source} if inference_source in ("local", "cloud") else {}),
             **({"cloudUsage": usage} if usage else {}),
+            **({"styleGuidance": {"charsPerSec": chars_per_sec, "pauseSec": pause_sec,
+                                 "rules": STYLE_RULES, "styleProfile": reference}}
+               if style_profile is not None else {}),
             "requiresApproval": True, "candidates": [
                 {"text": text, "deAi": de_ai_check(text),
                  "timing": timing(text, duration, chars_per_sec, pause_sec)} for text in candidates

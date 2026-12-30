@@ -13,6 +13,10 @@ interface WorkbenchPageProps {
   projectName: string
   categoryName: string
   episodeTitle?: string
+  videoSrc?: string
+  sourceDurationSec?: number
+  isDemoMedia?: boolean
+  styleVersion?: number
   defaultVoiceId: string
   defaultVoiceSpeed?: number
   defaultPauseLevel?: number
@@ -45,6 +49,7 @@ interface WorkbenchPageProps {
   onUndo: () => void
   onRedo: () => void
   onToggleChapter: (id: string) => void
+  onChangeChapterSpeed?: (id: string, speed: number) => void
   onApplyAllCuts: () => void
   onRestoreAllChapters: () => void
   onSplitAtTimeline: (timelineSec: number) => {
@@ -81,6 +86,10 @@ export function WorkbenchPage({
   projectName,
   categoryName,
   episodeTitle,
+  videoSrc,
+  sourceDurationSec,
+  isDemoMedia = true,
+  styleVersion,
   defaultVoiceId,
   defaultVoiceSpeed,
   defaultPauseLevel,
@@ -101,6 +110,7 @@ export function WorkbenchPage({
   onUndo,
   onRedo,
   onToggleChapter,
+  onChangeChapterSpeed,
   onApplyAllCuts,
   onRestoreAllChapters,
   onSplitAtTimeline,
@@ -131,6 +141,8 @@ export function WorkbenchPage({
 
   const player = useTimelinePlayer({
     chapters,
+    videoSrc,
+    initialSourceDurationSec: sourceDurationSec,
     narrationVolume,
     originalVolume,
     originalMuted,
@@ -194,6 +206,7 @@ export function WorkbenchPage({
         title={title}
         projectName={projectName}
         styleLabel={categoryName}
+        styleVersion={styleVersion}
         sourceTotalSec={edlTotals.sourceTotalSec}
         keptTotalSec={edlTotals.keptTotalSec}
         compressionRatio={edlTotals.compressionRatio}
@@ -219,6 +232,7 @@ export function WorkbenchPage({
           deletedSec={edlTotals.deletedSec}
           onSelectChapter={handleSelectChapter}
           onToggleChapter={onToggleChapter}
+          onChangeChapterSpeed={onChangeChapterSpeed}
           onApplyAllCuts={onApplyAllCuts}
           onRestoreAll={onRestoreAllChapters}
           onAddChapter={handleSplitAtPlayhead}
@@ -230,6 +244,8 @@ export function WorkbenchPage({
           activeVideoSlot={player.activeVideoSlot}
           narrationRef={player.narrationRef}
           narrationBRef={player.narrationBRef}
+          videoSrc={videoSrc}
+          isDemoMedia={isDemoMedia}
           subtitle={activeChapter?.scriptText ?? ''}
           sceneSummary={
             activeChapter?.sceneSummary ?? '请点击左侧分段以查看该段画面的简述信息。'
@@ -263,6 +279,7 @@ export function WorkbenchPage({
           defaultVoiceSpeed={defaultVoiceSpeed}
           defaultPauseLevel={defaultPauseLevel}
           defaultEmotionLevel={defaultEmotionLevel}
+          styleVersion={styleVersion}
           voicePresets={voicePresets}
           auditioningChapterId={player.auditioningChapterId}
           isTauri={isTauri}
@@ -287,6 +304,8 @@ export function WorkbenchPage({
         sourceTotalSec={edlTotals.sourceTotalSec}
         keptTotalSec={edlTotals.keptTotalSec}
         sourceDurationSec={player.sourceDurationSec}
+        sourceAudioSrc={videoSrc}
+        isDemoMedia={isDemoMedia}
         deletedCount={edlTotals.deletedCount}
         compressionRatio={edlTotals.compressionRatio}
         isPlaying={player.isPlaying}

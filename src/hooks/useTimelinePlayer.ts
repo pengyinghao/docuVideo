@@ -1,6 +1,7 @@
 import * as React from 'react'
 import {
   DEFAULT_DEMO_DURATION_SEC,
+  getClipSpeed,
   getKeepClips,
   mapTimelineToSource,
   roundSec,
@@ -23,6 +24,8 @@ export type MediaSlot = 'A' | 'B'
 
 interface UseTimelinePlayerOptions {
   chapters: WorkbenchChapter[]
+  videoSrc?: string
+  initialSourceDurationSec?: number
   narrationVolume: number
   originalVolume: number
   originalMuted: boolean
@@ -63,6 +66,8 @@ const PRELOAD_SEEK_TOLERANCE_SEC = 0.2
 
 export function useTimelinePlayer({
   chapters,
+  videoSrc,
+  initialSourceDurationSec,
   narrationVolume,
   originalVolume,
   originalMuted,
@@ -77,7 +82,11 @@ export function useTimelinePlayer({
 
   const [isPlaying, setIsPlaying] = React.useState(false)
   const [timelineSec, setTimelineSec] = React.useState(0)
-  const [sourceDurationSec, setSourceDurationSec] = React.useState(DEFAULT_DEMO_DURATION_SEC)
+  const [sourceDurationSec, setSourceDurationSec] = React.useState(() =>
+    initialSourceDurationSec && initialSourceDurationSec > 0
+      ? roundSec(initialSourceDurationSec)
+      : DEFAULT_DEMO_DURATION_SEC
+  )
   const [activeVideoSlot, setActiveVideoSlot] = React.useState<MediaSlot>('A')
   const [activeClipId, setActiveClipId] = React.useState<string>(() => {
     const first = getKeepClips(chapters)[0]
@@ -159,18 +168,21 @@ export function useTimelinePlayer({
 
   const enforceSingleVideoAudio = React.useCallback(
     (activeSlot: MediaSlot) => {
+      const activeClip = chaptersRef.current.find((c) => c.id === activeClipIdRef.current)
+      const clipSpeed = activeClip ? getClipSpeed(activeClip) : 1
+      const effRate = clampPlaybackRate(playbackRateRef.current * clipSpeed)
       const activeEl = getVideoEl(activeSlot)
       const standbyEl = getVideoEl(OTHER_SLOT[activeSlot])
       if (activeEl) {
         activeEl.muted = originalMutedRef.current
         activeEl.volume = clampUnit(originalVolumeRef.current / 100)
-        activeEl.playbackRate = playbackRateRef.current
+        activeEl.playbackRate = effRate
       }
       if (standbyEl) {
         // Strictly guarantee only the active video slot can emit audio.
         standbyEl.muted = true
         standbyEl.volume = 0
-        standbyEl.playbackRate = playbackRateRef.current
+        standbyEl.playbackRate = effRate
       }
     },
     [getVideoEl]
@@ -629,8 +641,9 @@ export function useTimelinePlayer({
       }
 
       // Activate preloaded slot synchronously before React re-renders.
+      const effRate = clampPlaybackRate(playbackRateRef.current * nextClip.speed)
       activeVideoSlotRef.current = newSlot
-      newVideo.playbackRate = playbackRateRef.current
+      newVideo.playbackRate = effRate
       newVideo.muted = originalMutedRef.current
       newVideo.volume = clampUnit(originalVolumeRef.current / 100)
       applyVideoStack(newSlot, false)
@@ -850,7 +863,34 @@ export function useTimelinePlayer({
   // Sync volumes and playbackRate to actual HTMLMediaElement instances
   React.useEffect(() => {
     enforceSingleVideoAudio(activeVideoSlotRef.current)
-  }, [enforceSingleVideoAudio, originalMuted, originalVolume, playbackRate, activeVideoSlot])
+  }, [enforceSingleVideoAudio, originalMuted, originalVolume, playbackRate, activeVideoSlot, activeClipId, chapters])
+
+  // Reset source duration and preloads cleanly when switching material videoSrc
+  const prevVideoSrcRef = React.useRef<string | undefined>(videoSrc)
+  React.useEffect(() => {
+    if (initialSourceDurationSec && initialSourceDurationSec > 0) {
+      setSourceDurationSec(roundSec(initialSourceDurationSec))
+    }
+    if (prevVideoSrcRef.current === videoSrc) return
+    prevVideoSrcRef.current = videoSrc
+    invalidateVideoPreload()
+    pendingSwapRef.current = null
+    setIsPlaying(false)
+    isPlayingRef.current = false
+    setTimelineSec(0)
+    timelineSecRef.current = 0
+    pauseAllVideos()
+    pauseAllNarration(false)
+    if (!initialSourceDurationSec || initialSourceDurationSec <= 0) {
+      setSourceDurationSec(DEFAULT_DEMO_DURATION_SEC)
+    }
+  }, [
+    initialSourceDurationSec,
+    invalidateVideoPreload,
+    pauseAllNarration,
+    pauseAllVideos,
+    videoSrc,
+  ])
 
   React.useEffect(() => {
     const rate = clampPlaybackRate(playbackRate)
@@ -1102,9 +1142,13 @@ export function useTimelinePlayer({
         }
         const clip = clips[clipIdx]
         const nextClip = clips[clipIdx + 1] ?? null
+        const effRate = clampPlaybackRate(rate * clip.speed)
+        if (Math.abs(video.playbackRate - effRate) > 0.01) {
+          video.playbackRate = effRate
+        }
         const curSrc = video.currentTime
-        const seamLead = getSeamLeadSec(clip.duration, rate)
-        const fadeLead = getNarrationFadeLeadSec(clip.duration, rate)
+        const seamLead = getSeamLeadSec(clip.rawDuration, effRate)
+        const fadeLead = getNarrationFadeLeadSec(clip.rawDuration, effRate)
 
         // Ensure standby preload stays aligned if needed (e.g. after rapid transitions).
         if (hasDualVideo) {
@@ -1143,9 +1187,13 @@ export function useTimelinePlayer({
           if (nextClip) {
             // Contiguous clip: keep active video playing uninterrupted with zero seek or frame drop!
             if (isContiguousClip(clip, nextClip) && !video.ended) {
-              const offset = Math.max(0, Math.min(nextClip.duration, curSrc - nextClip.srcIn))
+              const offset = Math.max(
+                0,
+                Math.min(nextClip.duration, (curSrc - nextClip.srcIn) / nextClip.speed)
+              )
               const composed = roundSec(nextClip.timelineStart + offset)
               setActiveClipImmediate(nextClip.chapter.id)
+              video.playbackRate = clampPlaybackRate(rate * nextClip.speed)
               timelineSecRef.current = composed
               setTimelineSec(composed)
               lastUiSyncRef.current = now
@@ -1212,7 +1260,7 @@ export function useTimelinePlayer({
             return
           }
         } else {
-          const offset = Math.max(0, Math.min(clip.duration, curSrc - clip.srcIn))
+          const offset = Math.max(0, Math.min(clip.duration, (curSrc - clip.srcIn) / clip.speed))
           const composed = roundSec(clip.timelineStart + offset)
           timelineSecRef.current = composed
           if (now - lastUiSyncRef.current >= UI_SYNC_INTERVAL_MS) {

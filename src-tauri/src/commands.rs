@@ -453,11 +453,36 @@ pub async fn generate_segment_voice(
         .ensure_roles_ready(&client, &["tts"], "配音合成")
         .await?;
     let seg = state.repo.get_workbench_segment(&segment_id)?;
-    let eff_speed = speed.unwrap_or(settings.default_voice_speed).clamp(0.25, 4.0);
+    let style_profile = state
+        .repo
+        .get_latest_style_profile(&seg.project_id)
+        .ok()
+        .flatten();
+    let style_ctx = crate::executor::build_style_context(style_profile.as_ref(), "", None);
+    let eff_speed = speed
+        .or(style_ctx.voice_speed_default)
+        .unwrap_or(settings.default_voice_speed)
+        .clamp(0.25, 4.0);
     let eff_pitch = pitch.unwrap_or(0.0).clamp(-24.0, 24.0);
     let eff_pause_ms = pause_ms
+        .or(style_ctx.voice_pause_ms_default)
         .unwrap_or_else(|| (settings.default_pause_level.clamp(0, 100)) * 8)
         .clamp(0, 5000);
+    let style_version = style_profile.as_ref().map(|p| p.version);
+    let mut payload = serde_json::json!({
+        "segmentId": segment_id,
+        "text": text,
+        "voiceId": preset.id,
+        "regenerate": regenerate.unwrap_or(false),
+        "speed": eff_speed,
+        "pitch": eff_pitch,
+        "pauseMs": eff_pause_ms,
+    });
+    if let Some(ver) = style_version {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("styleVersion".to_string(), serde_json::json!(ver));
+        }
+    }
     let task = state.tasks.enqueue(CreateTaskInput {
         project_id: seg.project_id,
         material_id: Some(seg.material_id),
@@ -465,15 +490,7 @@ pub async fn generate_segment_voice(
         stage: Some("配音合成".to_string()),
         model_used: Some(preset.source_model),
         idempotency_key: Some(format!("voice:{}:{}", segment_id, uuid::Uuid::new_v4().simple())),
-        payload: Some(serde_json::json!({
-            "segmentId": segment_id,
-            "text": text,
-            "voiceId": preset.id,
-            "regenerate": regenerate.unwrap_or(false),
-            "speed": eff_speed,
-            "pitch": eff_pitch,
-            "pauseMs": eff_pause_ms,
-        })),
+        payload: Some(payload),
         priority: Some(65),
         estimated_cost: None,
     })?;
@@ -491,6 +508,23 @@ pub fn list_workbench_segments(
     material_id: String,
 ) -> AppResult<WorkbenchSummary> {
     state.repo.get_workbench_summary(&material_id)
+}
+
+#[tauri::command]
+pub async fn ensure_segment_thumbnails(
+    state: State<'_, AppState>,
+    material_id: String,
+) -> AppResult<WorkbenchSummary> {
+    state.executor.ensure_segment_thumbnails(&material_id).await
+}
+
+#[tauri::command]
+pub fn update_segment_speed(
+    state: State<'_, AppState>,
+    segment_id: String,
+    speed: f64,
+) -> AppResult<WorkbenchSummary> {
+    state.repo.update_segment_speed(&segment_id, speed)
 }
 
 #[tauri::command]

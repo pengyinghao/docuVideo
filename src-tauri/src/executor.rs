@@ -458,19 +458,35 @@ impl TaskExecutor {
                                 && h.cloud_configured.unwrap_or(false)
                         })
                         .unwrap_or(false);
+        let style_profile = self
+                    .repo
+                    .get_latest_style_profile(&task.project_id)
+                    .ok()
+                    .flatten();
+                let seg_dur = segment_val
+                    .get("availableSec")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite() && *v > 0.0);
+                let style_ctx = build_style_context(style_profile.as_ref(), &instruction, seg_dur);
+                let mut payload = serde_json::json!({
+                    "segment": segment_val,
+                    "planConfirmed": true,
+                    "authorizedNotes": style_ctx.authorized_notes,
+                    "draft": draft,
+                    "charsPerSec": style_ctx.chars_per_sec,
+                    "pauseSec": style_ctx.pause_sec,
+                    "useModel": llm_ready || cloud_active,
+                    "allowCloudFallback": true,
+                    "allowFallback": true,
+                });
+                if let Some(sp_json) = style_ctx.style_profile_json {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("styleProfile".to_string(), sp_json);
+                    }
+                }
                 Ok(SidecarTaskRequest {
                     kind: "pipeline.script",
-                    payload: serde_json::json!({
-                        "segment": segment_val,
-                        "planConfirmed": true,
-                        "authorizedNotes": instruction,
-                        "draft": draft,
-                        "charsPerSec": 3.5,
-                        "pauseSec": 0.3,
-                        "useModel": llm_ready || cloud_active,
-                        "allowCloudFallback": true,
-                        "allowFallback": true,
-                    }),
+                    payload,
                 })
             }
             TaskKind::Voice => {
@@ -502,14 +518,29 @@ impl TaskExecutor {
                         sanitize_path_component(seg_id),
                         &Uuid::new_v4().simple().to_string()[..8]
                     ));
+                let style_profile = self
+                    .repo
+                    .get_latest_style_profile(&task.project_id)
+                    .ok()
+                    .flatten();
+                let style_ctx = build_style_context(style_profile.as_ref(), "", None);
+                let effective_speed = task
+                    .payload
+                    .get("speed")
+                    .and_then(|v| v.as_f64())
+                    .or(style_ctx.voice_speed_default)
+                    .or(Some(settings.default_voice_speed));
+                let effective_pause_ms = task
+                    .payload
+                    .get("pauseMs")
+                    .and_then(|v| v.as_i64())
+                    .map(|v| v as i32)
+                    .or(style_ctx.voice_pause_ms_default);
                 let params = Self::build_canonical_voice_params(
-                    task.payload
-                        .get("speed")
-                        .and_then(|v| v.as_f64())
-                        .or(Some(settings.default_voice_speed)),
+                    effective_speed,
                     task.payload.get("pitch").and_then(|v| v.as_f64()),
                     Some(settings.default_pause_level),
-                    task.payload.get("pauseMs").and_then(|v| v.as_i64()).map(|v| v as i32),
+                    effective_pause_ms,
                     task.payload.get("pronunciations").cloned(),
                 );
                 let kind = if task
@@ -799,6 +830,17 @@ impl TaskExecutor {
                     if let Some(result) = evt.result {
                         let _ = self.apply_terminal_artifacts(task, &result);
                     }
+                    if matches!(task.kind, TaskKind::Analyze | TaskKind::Suggest | TaskKind::Prune) {
+                        if let Some(ref mat_id) = task.material_id {
+                            if let Err(err) = self.ensure_segment_thumbnails(mat_id).await {
+                                tracing::warn!(
+                                    material_id = %mat_id,
+                                    error = %err,
+                                    "failed to generate segment thumbnails after analysis (non-blocking)"
+                                );
+                            }
+                        }
+                    }
                 } else if evt.status == "failed" {
                     self.apply_failure_artifacts(task, evt.error.as_ref());
                 }
@@ -953,25 +995,41 @@ impl TaskExecutor {
             || (health.cloud_enabled.unwrap_or(false) && health.cloud_configured.unwrap_or(false));
         let use_model = health.llm_ready.unwrap_or(health.models_ready) || cloud_active;
 
+        let style_profile = self
+            .repo
+            .get_latest_style_profile(&seg.project_id)
+            .ok()
+            .flatten();
+        let seg_dur = (seg.src_out_sec - seg.src_in_sec).max(0.5);
+        let style_ctx = build_style_context(
+            style_profile.as_ref(),
+            instruction.as_deref().unwrap_or(""),
+            Some(seg_dur),
+        );
         let task_id = format!("script-{}", &Uuid::new_v4().simple().to_string()[..8]);
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "segment": {
                 "id": seg.id,
                 "title": seg.title,
                 "sceneSummary": seg.scene_summary,
                 "srcIn": seg.src_in_sec,
                 "srcOut": seg.src_out_sec,
-                "availableSec": (seg.src_out_sec - seg.src_in_sec).max(0.5),
+                "availableSec": seg_dur,
             },
             "planConfirmed": true,
-            "authorizedNotes": instruction.unwrap_or_default(),
+            "authorizedNotes": style_ctx.authorized_notes,
             "draft": line.text,
-            "charsPerSec": 3.5,
-            "pauseSec": 0.3,
+            "charsPerSec": style_ctx.chars_per_sec,
+            "pauseSec": style_ctx.pause_sec,
             "useModel": use_model,
             "allowCloudFallback": true,
             "allowFallback": true,
         });
+        if let Some(sp_json) = style_ctx.style_profile_json {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("styleProfile".to_string(), sp_json);
+            }
+        }
 
         let snap = client.submit_task(&task_id, "pipeline.script", payload).await?;
         let final_evt = client.stream_events(&snap.task_id, 0, |_| {}).await?;
@@ -1024,8 +1082,19 @@ impl TaskExecutor {
             || (health.cloud_enabled.unwrap_or(false) && health.cloud_configured.unwrap_or(false));
         let use_model = health.llm_ready.unwrap_or(health.models_ready) || cloud_active;
 
+        let style_profile = self
+            .repo
+            .get_latest_style_profile(&seg.project_id)
+            .ok()
+            .flatten();
+        let seg_dur = (seg.src_out_sec - seg.src_in_sec).max(0.5);
+        let style_ctx = build_style_context(
+            style_profile.as_ref(),
+            instruction.as_deref().unwrap_or(""),
+            Some(seg_dur),
+        );
         let task_id = format!("polish-{}", &Uuid::new_v4().simple().to_string()[..8]);
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "segment": {
                 "id": seg.id,
                 "title": seg.title,
@@ -1033,17 +1102,22 @@ impl TaskExecutor {
                 "sceneSummary": seg.scene_summary,
                 "srcIn": seg.src_in_sec,
                 "srcOut": seg.src_out_sec,
-                "availableSec": (seg.src_out_sec - seg.src_in_sec).max(0.5),
+                "availableSec": seg_dur,
             },
             "planConfirmed": true,
-            "authorizedNotes": instruction.unwrap_or_default(),
+            "authorizedNotes": style_ctx.authorized_notes,
             "draft": draft,
-            "charsPerSec": 3.5,
-            "pauseSec": 0.3,
+            "charsPerSec": style_ctx.chars_per_sec,
+            "pauseSec": style_ctx.pause_sec,
             "useModel": use_model,
             "allowCloudFallback": true,
             "allowFallback": true,
         });
+        if let Some(sp_json) = style_ctx.style_profile_json {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("styleProfile".to_string(), sp_json);
+            }
+        }
 
         let snap = client.submit_task(&task_id, "pipeline.script", payload).await?;
         let final_evt = client.stream_events(&snap.task_id, 0, |_| {}).await?;
@@ -1847,6 +1921,20 @@ impl TaskExecutor {
         );
         let package_dir = format!("{}/{pkg_name}", base_dir.trim_end_matches('/'));
 
+        let output_duration_sec: f64 = edl
+            .clips
+            .iter()
+            .map(|c| {
+                let raw = (c.src_out_sec - c.src_in_sec).max(0.0);
+                let eff_speed = if (c.speed - 1.0).abs() > 1e-4 {
+                    c.speed
+                } else {
+                    speed
+                };
+                raw / eff_speed.max(0.5)
+            })
+            .sum();
+
         let export = self.repo.create_export_record(
             project_id,
             material_id,
@@ -1856,7 +1944,7 @@ impl TaskExecutor {
             serde_json::json!({
                 "originalDurationSec": edl.original_duration_sec,
                 "keptDurationSec": edl.edited_duration_sec,
-                "outputDurationSec": edl.edited_duration_sec / speed,
+                "outputDurationSec": (output_duration_sec * 1000.0).round() / 1000.0,
                 "deletedDurationSec": edl.deleted_duration_sec,
                 "revision": revision,
                 "packageName": pkg_name,
@@ -1903,6 +1991,141 @@ impl TaskExecutor {
             task,
             package_dir,
         })
+    }
+
+    /// Extracts and caches real segment thumbnail frames via sidecar `media.thumbnails`
+    /// into `<app_data>/cache/thumbs/<materialId>/seg-<id>.jpg`.
+    /// Existing cached thumbnail files are reused without invoking the sidecar.
+    /// Non-blocking: missing files, unavailable sidecar, or ffmpeg failures log warnings and return current segments.
+    pub async fn ensure_segment_thumbnails(
+        &self,
+        material_id: &str,
+    ) -> AppResult<crate::models::WorkbenchSummary> {
+        let mat = self.repo.get_material(material_id)?;
+        let segments = self.repo.list_workbench_segments(material_id)?;
+        let Some(ref source_path) = mat.file_path else {
+            return self.repo.get_workbench_summary(material_id);
+        };
+        if source_path.trim().is_empty()
+            || source_path.starts_with("/demo/")
+            || !Path::new(source_path).is_file()
+            || segments.is_empty()
+        {
+            return self.repo.get_workbench_summary(material_id);
+        }
+
+        let thumb_root = self
+            .data_dir
+            .join("cache")
+            .join("thumbs")
+            .join(sanitize_path_component(material_id));
+        let mut missing: Vec<(String, f64, PathBuf)> = Vec::new();
+        for seg in &segments {
+            let has_real_file = !seg.thumbnail.is_empty()
+                && !seg.thumbnail.starts_with("/demo/")
+                && Path::new(&seg.thumbnail).is_file();
+            if has_real_file {
+                continue;
+            }
+            let cached_path = thumb_root.join(format!("seg-{}.jpg", sanitize_path_component(&seg.id)));
+            if cached_path.is_file() {
+                let _ = self
+                    .repo
+                    .update_segment_thumbnail(&seg.id, &cached_path.display().to_string());
+                continue;
+            }
+            let mut mid = ((seg.src_in_sec + seg.src_out_sec) / 2.0).max(0.0);
+            if mat.duration_sec > 0.2 {
+                mid = mid.min((mat.duration_sec - 0.1).max(0.0));
+            }
+            missing.push((seg.id.clone(), (mid * 1000.0).round() / 1000.0, cached_path));
+        }
+
+        if missing.is_empty() {
+            return self.repo.get_workbench_summary(material_id);
+        }
+
+        let client = match self.sidecar_client() {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::warn!(material_id = %material_id, error = %err, "sidecar unavailable for thumbnails");
+                return self.repo.get_workbench_summary(material_id);
+            }
+        };
+
+        if let Err(err) = std::fs::create_dir_all(&thumb_root) {
+            tracing::warn!(material_id = %material_id, error = %err, "failed to create thumbnail cache dir");
+            return self.repo.get_workbench_summary(material_id);
+        }
+
+        let batch_dir = thumb_root.join(format!("batch-{}", &Uuid::new_v4().simple().to_string()[..8]));
+        let times: Vec<f64> = missing.iter().map(|(_, t, _)| *t).collect();
+        let task_id = format!("thumbs-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let payload = serde_json::json!({
+            "path": source_path,
+            "times": times,
+            "outputDir": batch_dir.display().to_string(),
+            "width": 320,
+            "imageFormat": "jpg",
+        });
+
+        let snap = match client.submit_task(&task_id, "media.thumbnails", payload).await {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::warn!(material_id = %material_id, error = %err, "media.thumbnails submit failed");
+                return self.repo.get_workbench_summary(material_id);
+            }
+        };
+
+        let stream_res = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            client.stream_events(&snap.task_id, 0, |_| {}),
+        )
+        .await;
+
+        let evt = match stream_res {
+            Ok(Ok(Some(e))) if e.status == "completed" => e,
+            other => {
+                tracing::warn!(material_id = %material_id, outcome = ?other, "media.thumbnails did not complete");
+                let _ = std::fs::remove_dir_all(&batch_dir);
+                return self.repo.get_workbench_summary(material_id);
+            }
+        };
+
+        let items = evt
+            .result
+            .as_ref()
+            .and_then(|v| {
+                v.as_array()
+                    .or_else(|| v.get("thumbnails").and_then(|t| t.as_array()))
+                    .or_else(|| v.get("frames").and_then(|t| t.as_array()))
+            })
+            .cloned()
+            .unwrap_or_default();
+
+        for (idx, (seg_id, _, dest_path)) in missing.iter().enumerate() {
+            let src_from_result = items
+                .get(idx)
+                .and_then(|item| item.get("path"))
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from)
+                .filter(|p| p.is_file());
+            let fallback_src = batch_dir.join(format!("frame-{idx:04}.jpg"));
+            let chosen = src_from_result.or_else(|| fallback_src.is_file().then_some(fallback_src));
+            if let Some(src_file) = chosen {
+                let moved = std::fs::rename(&src_file, dest_path).or_else(|_| {
+                    std::fs::copy(&src_file, dest_path).map(|_| ())
+                });
+                if moved.is_ok() {
+                    let _ = self
+                        .repo
+                        .update_segment_thumbnail(seg_id, &dest_path.display().to_string());
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&batch_dir);
+
+        self.repo.get_workbench_summary(material_id)
     }
 
     fn apply_terminal_artifacts(&self, task: &TaskRecord, result: &serde_json::Value) -> AppResult<()> {
@@ -2363,6 +2586,145 @@ pub fn fnv1a_64_hex(input: &str) -> String {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     format!("{hash:016x}")
+}
+
+/// Derived script & voice generation defaults computed from the project's latest `StyleProfile`.
+#[derive(Debug, Clone)]
+pub struct StyleGenerationContext {
+    pub authorized_notes: String,
+    pub style_profile_json: Option<serde_json::Value>,
+    pub chars_per_sec: f64,
+    pub pause_sec: f64,
+    pub voice_speed_default: Option<f64>,
+    pub voice_pause_ms_default: Option<i32>,
+}
+
+/// Maps a project's latest `StyleProfile` (if any) into concrete script/voice payload defaults
+/// plus a structured `styleProfile` object and readable `authorizedNotes` summary.
+pub fn build_style_context(
+    profile: Option<&StyleProfile>,
+    base_notes: &str,
+    seg_duration: Option<f64>,
+) -> StyleGenerationContext {
+    let base_trimmed = base_notes.trim();
+    let Some(p) = profile else {
+        let pause_sec = match seg_duration {
+            Some(dur) if dur.is_finite() && dur > 0.0 => 0.3_f64.min((dur * 0.4).max(0.0)),
+            _ => 0.3,
+        };
+        return StyleGenerationContext {
+            authorized_notes: base_trimmed.to_string(),
+            style_profile_json: None,
+            chars_per_sec: 3.5,
+            pause_sec,
+            voice_speed_default: None,
+            voice_pause_ms_default: None,
+        };
+    };
+
+    let speech_cps = p
+        .features
+        .get("speechCharsPerSec")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.5);
+    let avg_shot_sec = p
+        .features
+        .get("avgShotDurationSec")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let pacing_score = p
+        .scores
+        .get("speechPacing")
+        .and_then(|v| v.as_f64())
+        .or_else(|| p.scores.get("pacing").and_then(|v| v.as_f64()))
+        .filter(|v| v.is_finite());
+
+    let chars_per_sec = speech_cps
+        .map(|v| ((v.clamp(2.0, 6.0)) * 100.0).round() / 100.0)
+        .unwrap_or(3.5);
+
+    let raw_pause_sec: f64 = match pacing_score {
+        Some(score) if score >= 75.0 => 0.15,
+        Some(score) if score >= 50.0 => 0.25,
+        Some(_) => 0.40,
+        None => 0.30,
+    };
+    let pause_sec = match seg_duration {
+        Some(dur) if dur.is_finite() && dur > 0.0 => raw_pause_sec.min((dur * 0.4).max(0.0)),
+        _ => raw_pause_sec,
+    };
+    let pause_sec = (pause_sec * 100.0).round() / 100.0;
+
+    let voice_speed_default = speech_cps.map(|cps| {
+        let ratio = (cps / 3.5).clamp(0.85, 1.25);
+        (ratio * 100.0).round() / 100.0
+    });
+    let voice_pause_ms_default = pacing_score.map(|_| ((raw_pause_sec * 1000.0).round() as i32).clamp(100, 600));
+
+    let mut summary_parts = Vec::new();
+    summary_parts.push(format!("档案 v{}", p.version));
+    if let Some(score) = pacing_score {
+        let pace_label = if score >= 75.0 {
+            "紧凑快节奏"
+        } else if score >= 50.0 {
+            "适中节奏"
+        } else {
+            "舒缓稳重"
+        };
+        summary_parts.push(format!("节奏：{pace_label}（{:.0}）", score));
+    }
+    if let Some(cps) = speech_cps {
+        summary_parts.push(format!("口播语速约 {:.1} 字/秒", cps));
+    }
+    if let Some(shot) = avg_shot_sec {
+        summary_parts.push(format!("平均镜头 {:.1}s", shot));
+    }
+    let note_snippets: Vec<&str> = p
+        .notes
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .take(2)
+        .collect();
+    if !note_snippets.is_empty() {
+        summary_parts.push(note_snippets.join("；"));
+    }
+
+    let style_line = format!("风格要求：{}", summary_parts.join("，"));
+    let authorized_notes = if base_trimmed.is_empty() {
+        style_line
+    } else {
+        format!("{base_trimmed}\n{style_line}")
+    };
+
+    let compact_features = serde_json::json!({
+        "speechCharsPerSec": p.features.get("speechCharsPerSec").cloned().unwrap_or(serde_json::Value::Null),
+        "avgShotDurationSec": p.features.get("avgShotDurationSec").cloned().unwrap_or(serde_json::Value::Null),
+        "activeAudioRatio": p.features.get("activeAudioRatio").cloned().unwrap_or(serde_json::Value::Null),
+        "silenceRatio": p.features.get("silenceRatio").cloned().unwrap_or(serde_json::Value::Null),
+        "sampleTextStats": p.features.get("sampleTextStats").cloned().unwrap_or(serde_json::Value::Null),
+    });
+
+    let style_profile_json = serde_json::json!({
+        "id": p.id,
+        "version": p.version,
+        "engine": p.engine,
+        "confidence": p.confidence,
+        "scores": p.scores,
+        "features": compact_features,
+        "notes": p.notes,
+        "derivedCharsPerSec": chars_per_sec,
+        "derivedPauseSec": pause_sec,
+    });
+
+    StyleGenerationContext {
+        authorized_notes,
+        style_profile_json: Some(style_profile_json),
+        chars_per_sec,
+        pause_sec,
+        voice_speed_default,
+        voice_pause_ms_default,
+    }
 }
 
 /// Parses an export resolution setting (`"1920x1080"`, `"1080x1920"`, `"3840x2160"`, or label strings)

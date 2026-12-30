@@ -62,9 +62,12 @@ pub fn validate_material_transition(from: MaterialStatus, to: MaterialStatus) ->
 
 /// Validates allowed task lifecycle transitions (aligned with docs/14 & RV-04 single-slot scheduler).
 ///
+/// Honest pause semantics: sidecar execution cannot pause in-place, so only `queued` tasks
+/// can be paused (removed from dispatch). Running tasks must be cancelled and retried.
+///
 /// Allowed transitions:
-/// - queued    -> running | cancelled
-/// - running   -> paused | completed | failed | cancelled
+/// - queued    -> running | paused | cancelled
+/// - running   -> completed | failed | cancelled
 /// - paused    -> queued | cancelled (resume MUST re-enter the queue, never bypass the scheduler)
 /// - completed -> (terminal)
 /// - failed    -> (terminal; retry spawns a new attempt record keeping history intact)
@@ -75,10 +78,13 @@ pub fn validate_task_transition(from: TaskStatus, to: TaskStatus) -> AppResult<(
     }
 
     let allowed = match from {
-        TaskStatus::Queued => matches!(to, TaskStatus::Running | TaskStatus::Cancelled),
+        TaskStatus::Queued => matches!(
+            to,
+            TaskStatus::Running | TaskStatus::Paused | TaskStatus::Cancelled
+        ),
         TaskStatus::Running => matches!(
             to,
-            TaskStatus::Paused | TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
+            TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
         ),
         TaskStatus::Paused => matches!(to, TaskStatus::Queued | TaskStatus::Cancelled),
         TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled => false,
@@ -86,6 +92,11 @@ pub fn validate_task_transition(from: TaskStatus, to: TaskStatus) -> AppResult<(
 
     if allowed {
         Ok(())
+    } else if from == TaskStatus::Running && to == TaskStatus::Paused {
+        Err(AppError::new(
+            crate::error::ErrorCode::InvalidTransition,
+            "运行中任务暂不支持原地暂停，请先取消后重试",
+        ))
     } else {
         Err(AppError::invalid_transition(
             "task",

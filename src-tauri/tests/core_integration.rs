@@ -43,7 +43,7 @@ fn test_migrations_wal_foreign_keys_and_seed_idempotency() {
 
     assert_eq!(db.journal_mode().unwrap().to_lowercase(), "wal");
     assert!(db.foreign_keys_enabled().unwrap());
-    assert_eq!(db.schema_version().unwrap(), 9);
+    assert_eq!(db.schema_version().unwrap(), 10);
 
     assert!(seed_demo_data(&db).unwrap());
     assert!(!seed_demo_data(&db).unwrap(), "second seed must be a no-op");
@@ -270,6 +270,7 @@ fn test_dynamic_edl_trim_split_reorder_delete_and_build_edl() {
             end_sec: s.end_sec,
             timeline_order: s.timeline_order,
             track: s.track,
+            speed: s.speed,
             thumbnail: s.thumbnail,
             audio_src: s.audio_src,
             scene_summary: s.scene_summary,
@@ -460,17 +461,17 @@ fn test_tasks_lifecycle_retry_and_export_rights_gate() {
         .unwrap();
     assert_eq!(t.status, TaskStatus::Queued);
 
-    // queued -> paused is invalid
-    assert_eq!(
-        tasks.pause(&t.id).unwrap_err().code,
-        ErrorCode::InvalidTransition
-    );
+    // Honest pause semantics: queued -> paused -> queued is valid; running -> paused is rejected
+    let paused = tasks.pause(&t.id).unwrap();
+    assert_eq!(paused.status, TaskStatus::Paused);
+    assert_eq!(tasks.resume(&t.id).unwrap().status, TaskStatus::Queued);
 
-    // Transition queued -> running -> paused -> queued (single-slot resume) -> cancelled
+    // Transition queued -> running; running -> paused must fail cleanly
     repo.transition_task_status(&t.id, TaskStatus::Running, Some(20), None, None)
         .unwrap();
-    assert_eq!(tasks.pause(&t.id).unwrap().status, TaskStatus::Paused);
-    assert_eq!(tasks.resume(&t.id).unwrap().status, TaskStatus::Queued);
+    let running_pause_err = tasks.pause(&t.id).unwrap_err();
+    assert_eq!(running_pause_err.code, ErrorCode::InvalidTransition);
+    assert!(running_pause_err.message.contains("取消"));
     assert_eq!(tasks.cancel(&t.id).unwrap().status, TaskStatus::Cancelled);
 
     // Retry creates a NEW task attempt=2 and preserves old cancelled task
@@ -1026,10 +1027,8 @@ fn test_batch_queue_episodes_and_export_publish_metadata() {
     assert!(queued.iter().all(|t| t.status == TaskStatus::Queued));
     assert!(queued.iter().all(|t| t.payload["batch"] == true));
 
-    // Verify queued batch task integrates with pause/resume/cancel/retry lifecycle
+    // Verify queued batch task integrates with honest pause/resume/cancel/retry lifecycle
     let first_id = queued[0].id.clone();
-    repo.transition_task_status(&first_id, TaskStatus::Running, Some(15), None, None)
-        .unwrap();
     assert_eq!(tasks.pause(&first_id).unwrap().status, TaskStatus::Paused);
     assert_eq!(tasks.cancel(&first_id).unwrap().status, TaskStatus::Cancelled);
     let retried = tasks.retry(&first_id).unwrap();
@@ -1089,7 +1088,7 @@ fn test_rs04_wal_checkpoint_backup_and_restore_including_corruption_rejection() 
         .create_backup(Some("测试 WAL 检查点备份".to_string()), None)
         .unwrap();
     assert_eq!(bkp.integrity_status, "ok");
-    assert_eq!(bkp.schema_version, 9);
+    assert_eq!(bkp.schema_version, 10);
     assert!(bkp.size_bytes > 0);
     assert!(std::path::Path::new(&bkp.file_path).is_file());
 
@@ -1156,7 +1155,7 @@ fn test_rs04_wal_checkpoint_backup_and_restore_including_corruption_rejection() 
 
     // Restore valid backup -> data reverts to backup point, rollback snapshot created.
     let restored = backups.restore_backup(&bkp.id).unwrap();
-    assert_eq!(restored.schema_version, 9);
+    assert_eq!(restored.schema_version, 10);
     assert_eq!(repo.list_projects().unwrap().len(), 3);
     assert_eq!(
         repo.get_script("ws-1").unwrap().text,
@@ -1400,13 +1399,17 @@ fn test_rs07_single_slot_queue_priority_recovery_and_budget_idempotency() {
     assert!((bs3.budget_used - 0.5).abs() < 1e-6);
     assert!((bs3.budget_reserved - 0.6).abs() < 1e-6);
 
-    // Pause / resume / cancel on t_low releases its $0.60 reservation cleanly
-    let third = tasks.dispatch_next().unwrap().unwrap();
-    assert_eq!(third.id, t_low.id);
+    // Honest pause semantics: queued tasks pause/resume cleanly, while running tasks must cancel instead.
     let paused = tasks.pause(&t_low.id).unwrap();
     assert_eq!(paused.status, TaskStatus::Paused);
     assert!(paused.checkpoint.get("pausedAt").is_some());
     assert_eq!(tasks.resume(&t_low.id).unwrap().status, TaskStatus::Queued);
+    let third = tasks.dispatch_next().unwrap().unwrap();
+    assert_eq!(third.id, t_low.id);
+    assert_eq!(
+        tasks.pause(&t_low.id).unwrap_err().code,
+        ErrorCode::InvalidTransition
+    );
     tasks.cancel(&t_low.id).unwrap();
     let bs4 = tasks.get_budget_state(&proj.id).unwrap();
     assert!((bs4.budget_used - 0.5).abs() < 1e-6);
@@ -3210,4 +3213,295 @@ async fn test_stub_cloud_fallback_script_candidates_import_local_and_four_voices
     assert_eq!(imported.duration_sec, 42.5);
 
     stub_handle.abort();
+}
+
+#[test]
+fn test_segment_speed_edl_split_snapshot_and_validation() {
+    let (_dir, repo) = setup_seeded_repo();
+    let segs = repo.list_workbench_segments("mat-batie-27").unwrap();
+    let first_id = segs[0].id.clone();
+
+    // Validation rejects out-of-range / non-finite speeds
+    assert_eq!(
+        repo.update_segment_speed(&first_id, 0.25).unwrap_err().code,
+        ErrorCode::ValidationError
+    );
+    assert_eq!(
+        repo.update_segment_speed(&first_id, 2.5).unwrap_err().code,
+        ErrorCode::ValidationError
+    );
+    assert_eq!(
+        repo.update_segment_speed(&first_id, f64::NAN).unwrap_err().code,
+        ErrorCode::ValidationError
+    );
+
+    // Update speed to 2.0 -> output duration halves
+    let orig_dur = segs[0].src_out_sec - segs[0].src_in_sec;
+    let updated_summary = repo.update_segment_speed(&first_id, 2.0).unwrap();
+    let updated_first = updated_summary
+        .segments
+        .iter()
+        .find(|s| s.id == first_id)
+        .unwrap();
+    assert!((updated_first.speed - 2.0).abs() < 1e-6);
+
+    let edl = build_edl_for_material(&repo, "mat-batie-27").unwrap();
+    let first_clip = edl.clips.iter().find(|c| c.segment_id == first_id).unwrap();
+    assert!((first_clip.speed - 2.0).abs() < 1e-6);
+    assert!((first_clip.duration_sec - orig_dur / 2.0).abs() < 0.01);
+
+    // Sidecar payload emits custom speed only when != 1.0 (preserves global speed fallback)
+    let sidecar_edl = build_sidecar_edl_payload(&edl, false);
+    let sidecar_segs = sidecar_edl["segments"].as_array().unwrap();
+    let sc_first = sidecar_segs
+        .iter()
+        .find(|s| s["id"] == first_id)
+        .unwrap();
+    assert_eq!(sc_first["speed"], serde_json::json!(2.0));
+    let default_seg = sidecar_segs.iter().find(|s| s["id"] != first_id).unwrap();
+    assert!(default_seg.get("speed").is_none());
+
+    // Split propagates speed to both halves
+    let mid = (segs[0].src_in_sec + segs[0].src_out_sec) / 2.0;
+    let split = repo.split_segment(&first_id, mid).unwrap();
+    assert!((split.left.speed - 2.0).abs() < 1e-6);
+    assert!((split.right.speed - 2.0).abs() < 1e-6);
+
+    // Restore snapshot preserves speed field
+    let snap: Vec<docuvideo_lib::models::SegmentSnapshotInput> = split
+        .summary
+        .segments
+        .iter()
+        .map(|s| docuvideo_lib::models::SegmentSnapshotInput {
+            id: s.id.clone(),
+            title: s.title.clone(),
+            src_in_sec: s.src_in_sec,
+            src_out_sec: s.src_out_sec,
+            start_sec: s.start_sec,
+            end_sec: s.end_sec,
+            timeline_order: s.timeline_order,
+            track: s.track.clone(),
+            speed: if s.id == split.left.id { 0.5 } else { s.speed },
+            thumbnail: s.thumbnail.clone(),
+            audio_src: s.audio_src.clone(),
+            scene_summary: s.scene_summary.clone(),
+            reason_type: s.reason_type,
+            reason: s.reason.clone(),
+            confidence: s.confidence,
+            estimated_saved_sec: s.estimated_saved_sec,
+            ai_suggested_delete: s.ai_suggested_delete,
+            status: s.status,
+        })
+        .collect();
+    let restored = repo.restore_workbench_snapshot("mat-batie-27", &snap).unwrap();
+    let restored_left = restored
+        .segments
+        .iter()
+        .find(|s| s.id == split.left.id)
+        .unwrap();
+    assert!((restored_left.speed - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn test_style_profile_applied_to_script_and_voice_requests() {
+    let (dir, repo) = setup_seeded_repo();
+    let emitter = Arc::new(RecordingEmitter::new());
+    let tasks = TaskService::new(repo.clone(), emitter);
+    let exec = TaskExecutor::new(repo.clone(), tasks, dir.path().to_path_buf(), "tok".to_string());
+
+    // Save a fast-paced style profile for proj-batie
+    let profile = repo
+        .save_style_profile(
+            "proj-batie",
+            serde_json::json!({ "pacing": 82.0, "shotPacing": 80.0, "speechPacing": 84.0, "audioStyle": 70.0 }),
+            serde_json::json!({ "speechCharsPerSec": 4.2, "avgShotDurationSec": 2.3 }),
+            0.78,
+            "ffmpeg-heuristic+faster-whisper",
+            vec!["短句节奏紧凑".to_string(), "减少无效铺垫".to_string()],
+            vec![],
+            vec!["/tmp/ref.mp4".to_string()],
+        )
+        .unwrap();
+    assert_eq!(profile.version, 1);
+
+    let segs = repo.list_workbench_segments("mat-batie-27").unwrap();
+    let script_task = repo
+        .create_task(CreateTaskInput {
+            project_id: "proj-batie".to_string(),
+            material_id: Some("mat-batie-27".to_string()),
+            kind: TaskKind::Script,
+            stage: Some("文案生成".to_string()),
+            model_used: None,
+            idempotency_key: None,
+            payload: Some(serde_json::json!({
+                "segment": {
+                    "id": segs[0].id,
+                    "title": segs[0].title,
+                    "status": "keep",
+                    "srcIn": segs[0].src_in_sec,
+                    "srcOut": segs[0].src_out_sec,
+                    "availableSec": 6.0
+                },
+                "instruction": "保持纪实风格"
+            })),
+            priority: None,
+            estimated_cost: None,
+        })
+        .unwrap();
+
+    let script_req = exec.build_sidecar_request(&script_task).unwrap();
+    assert_eq!(script_req.kind, "pipeline.script");
+    assert!((script_req.payload["charsPerSec"].as_f64().unwrap() - 4.2).abs() < 1e-6);
+    assert!((script_req.payload["pauseSec"].as_f64().unwrap() - 0.15).abs() < 1e-6);
+    let notes = script_req.payload["authorizedNotes"].as_str().unwrap();
+    assert!(notes.contains("保持纪实风格"));
+    assert!(notes.contains("风格要求："));
+    assert!(notes.contains("档案 v1"));
+    assert_eq!(script_req.payload["styleProfile"]["version"], serde_json::json!(1));
+
+    // Voice task without explicit speed/pauseMs adopts style-derived defaults
+    let voice_task = repo
+        .create_task(CreateTaskInput {
+            project_id: "proj-batie".to_string(),
+            material_id: Some("mat-batie-27".to_string()),
+            kind: TaskKind::Voice,
+            stage: Some("配音合成".to_string()),
+            model_used: None,
+            idempotency_key: None,
+            payload: Some(serde_json::json!({
+                "segmentId": segs[0].id,
+                "text": "测试风格语速缺省"
+            })),
+            priority: None,
+            estimated_cost: None,
+        })
+        .unwrap();
+    // Ensure default voice preset is allowed in test repo
+    repo.sync_voice_preset_status("voice-docu-male", true, true, "verified")
+        .unwrap();
+    let voice_req = exec.build_sidecar_request(&voice_task).unwrap();
+    assert_eq!(voice_req.payload["params"]["speed"], serde_json::json!(1.2));
+    assert_eq!(voice_req.payload["params"]["pauseMs"], serde_json::json!(150));
+}
+
+#[tokio::test]
+async fn test_ensure_segment_thumbnails_extracts_caches_and_tolerates_failure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let (dir, repo) = setup_seeded_repo();
+    let real_video = dir.path().join("real-input.mp4");
+    std::fs::write(&real_video, b"fake-mp4-data").unwrap();
+
+    let mat = repo
+        .add_material_to_pool(AddMaterialInput {
+            project_id: "proj-batie".to_string(),
+            category_id: Some("cat-truck".to_string()),
+            episode_id: None,
+            source_url: "local://real-input.mp4".to_string(),
+            title: "真实缩略图测试".to_string(),
+            duration_sec: Some(20.0),
+            thumbnail: None,
+            status: Some(MaterialStatus::Ready),
+            rights_status: Some(RightsStatus::Authorized),
+            file_path: Some(real_video.display().to_string()),
+            metadata: None,
+        })
+        .unwrap();
+
+    repo.apply_analysis_segments(
+        &mat.id,
+        &[
+            serde_json::json!({ "id": "rseg-1", "title": "段1", "srcIn": 0.0, "srcOut": 10.0 }),
+            serde_json::json!({ "id": "rseg-2", "title": "段2", "srcIn": 10.0, "srcOut": 20.0 }),
+        ],
+    )
+    .unwrap();
+
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let call_count_clone = call_count.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}");
+    let last_output_dir: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new(String::new()));
+    let last_dir_clone = last_output_dir.clone();
+
+    let stub_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let cc = call_count_clone.clone();
+            let lod = last_dir_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let body = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+
+                if path == "/tasks" {
+                    cc.fetch_add(1, Ordering::SeqCst);
+                    let req: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                    let tid = req["taskId"].as_str().unwrap_or("thumbs-1").to_string();
+                    let out_dir = req["payload"]["outputDir"].as_str().unwrap_or("").to_string();
+                    *lod.lock().unwrap() = out_dir;
+                    let resp = serde_json::json!({ "taskId": tid, "status": "queued", "seq": 0 }).to_string();
+                    let http = format!("HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", resp.len(), resp);
+                    let _ = socket.write_all(http.as_bytes()).await;
+                } else if path.contains("/events") {
+                    let out_dir = lod.lock().unwrap().clone();
+                    let _ = std::fs::create_dir_all(&out_dir);
+                    let f0 = format!("{out_dir}/frame-0000.jpg");
+                    let f1 = format!("{out_dir}/frame-0001.jpg");
+                    let _ = std::fs::write(&f0, b"jpg0");
+                    let _ = std::fs::write(&f1, b"jpg1");
+                    let evt = serde_json::json!({
+                        "taskId": "thumbs-1",
+                        "seq": 1,
+                        "status": "completed",
+                        "stage": "thumbnails",
+                        "progress": 100,
+                        "result": [
+                            { "time": 5.0, "path": f0 },
+                            { "time": 15.0, "path": f1 }
+                        ]
+                    })
+                    .to_string();
+                    let http = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}\n", evt.len() + 1, evt);
+                    let _ = socket.write_all(http.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let emitter = Arc::new(RecordingEmitter::new());
+    let tasks = TaskService::new(repo.clone(), emitter);
+    let exec = TaskExecutor::new(repo.clone(), tasks, dir.path().to_path_buf(), "tok".to_string())
+        .with_base_url(&base_url);
+
+    // First call invokes sidecar media.thumbnails and writes absolute cached paths to DB
+    let summary = exec.ensure_segment_thumbnails(&mat.id).await.unwrap();
+    assert_eq!(call_count.load(Ordering::SeqCst), 1);
+    assert!(summary.segments[0].thumbnail.ends_with("seg-rseg-1.jpg"));
+    assert!(std::path::Path::new(&summary.segments[0].thumbnail).is_file());
+    assert!(summary.segments[1].thumbnail.ends_with("seg-rseg-2.jpg"));
+    assert!(std::path::Path::new(&summary.segments[1].thumbnail).is_file());
+
+    // Second call hits cache and does NOT call sidecar again
+    let _cached = exec.ensure_segment_thumbnails(&mat.id).await.unwrap();
+    assert_eq!(call_count.load(Ordering::SeqCst), 1);
+
+    stub_handle.abort();
+
+    // Unavailable sidecar is non-blocking when thumbnail is missing
+    repo.update_segment_thumbnail("rseg-1", "").unwrap();
+    let _ = std::fs::remove_file(&summary.segments[0].thumbnail);
+    let non_blocking = exec.ensure_segment_thumbnails(&mat.id).await.unwrap();
+    assert_eq!(non_blocking.segments.len(), 2);
 }

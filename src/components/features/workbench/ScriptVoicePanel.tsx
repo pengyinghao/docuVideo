@@ -32,7 +32,7 @@ import {
   Textarea,
 } from '@/components/ui'
 import { AudioWaveform } from '@/components/charts'
-import { getClipDuration } from '@/lib/edl'
+import { getClipOutputDuration, getClipSpeed } from '@/lib/edl'
 import { formatAppError } from '@/lib/tauriMappers'
 import {
   applyDeAiReplacements,
@@ -55,6 +55,7 @@ interface ScriptVoicePanelProps {
   defaultVoiceSpeed?: number
   defaultPauseLevel?: number
   defaultEmotionLevel?: number
+  styleVersion?: number
   onGoSettings?: () => void
   onSelectVoiceId: (voiceId: string) => void
   onSelectChapter: (id: string) => void
@@ -130,6 +131,7 @@ export function ScriptVoicePanel({
   defaultVoiceSpeed = 1.0,
   defaultPauseLevel = 55,
   defaultEmotionLevel = 60,
+  styleVersion,
   onGoSettings,
   onSelectVoiceId,
   onSelectChapter,
@@ -398,7 +400,8 @@ export function ScriptVoicePanel({
               const isEditing = editingId === ch.id
               const text = ch.scriptText ?? ''
               const flags = detectDeAiFlags(text)
-              const realClipSec = getClipDuration(ch)
+              const realClipSec = getClipOutputDuration(ch)
+              const clipSpeed = getClipSpeed(ch)
               const estSec = estimateSpeechSeconds(text, speechRate)
               const match = getDurationMatchStatus(estSec, realClipSec)
               const draft = polishDrafts[ch.id]
@@ -467,7 +470,8 @@ export function ScriptVoicePanel({
                           {text.replace(/\s+/g, '').length} 字
                         </Badge>
                         <Badge variant={match.variant} className="px-1.5 py-0 text-[10px]">
-                          朗读 {estSec}s / 片段 {realClipSec.toFixed(1)}s · {match.label}
+                          朗读 {estSec}s / 片段 {realClipSec.toFixed(1)}s
+                          {Math.abs(clipSpeed - 1) > 0.01 ? `(${clipSpeed}×)` : ''} · {match.label}
                         </Badge>
                         <Badge variant="default" className="px-1.5 py-0 text-[10px]">
                           原创 {ch.originalityScore ?? 94}%
@@ -684,7 +688,10 @@ export function ScriptVoicePanel({
               onClick={() => setShowStyleParams((v) => !v)}
               className="flex w-full cursor-pointer items-center justify-between text-[11px] font-medium text-[#5a7280]"
             >
-              <span>可选解说风格参数（称呼：{protagonist} · {narrationStyle}）</span>
+              <span>
+                可选解说风格参数（称呼：{protagonist} · {narrationStyle}
+                {styleVersion && styleVersion > 0 ? ` · 档案 v${styleVersion}` : ''}）
+              </span>
               {showStyleParams ? (
                 <ChevronUp className="h-3.5 w-3.5" />
               ) : (

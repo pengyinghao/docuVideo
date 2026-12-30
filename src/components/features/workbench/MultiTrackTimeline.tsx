@@ -27,7 +27,7 @@ import {
   getClipDuration,
   type KeepClipSlice,
 } from '@/lib/edl'
-import { DEMO_AUDIO_SRC, DEMO_PEAKS_SRC } from '@/lib/media'
+import { DEMO_AUDIO_SRC, DEMO_PEAKS_SRC, resolveMediaSrc } from '@/lib/media'
 import { loadAudioPeaks, slicePeaksForRange, type AudioPeaksData } from '@/lib/waveform'
 import { formatMmSs } from '@/lib/workbench'
 import type { WorkbenchChapter } from '@/types/app'
@@ -40,6 +40,8 @@ interface MultiTrackTimelineProps {
   sourceTotalSec: number
   keptTotalSec: number
   sourceDurationSec: number
+  sourceAudioSrc?: string
+  isDemoMedia?: boolean
   deletedCount: number
   compressionRatio: number
   isPlaying: boolean
@@ -83,6 +85,8 @@ export function MultiTrackTimeline({
   sourceTotalSec,
   keptTotalSec,
   sourceDurationSec,
+  sourceAudioSrc,
+  isDemoMedia = true,
   deletedCount,
   compressionRatio,
   isPlaying,
@@ -127,31 +131,49 @@ export function MultiTrackTimeline({
 
   const scrollContainerRef = React.useRef<HTMLDivElement | null>(null)
   const scrubbingRef = React.useRef(false)
-  const maxDuration = Math.max(sourceDurationSec || DEFAULT_DEMO_DURATION_SEC, DEFAULT_DEMO_DURATION_SEC)
+  const attemptedPeaksRef = React.useRef<Set<string>>(new Set())
+  const maxSrcOut = React.useMemo(
+    () => chapters.reduce((acc, ch) => Math.max(acc, ch.srcOut), 0),
+    [chapters]
+  )
+  const maxDuration = Math.max(
+    sourceDurationSec || 0,
+    maxSrcOut,
+    isDemoMedia ? DEFAULT_DEMO_DURATION_SEC : 1
+  )
   const deletedChapters = React.useMemo(
     () => chapters.filter((c) => c.status === 'delete'),
     [chapters]
   )
 
-  // Load real source audio waveform via WebAudio decodeAudioData (with real demo-peaks.json fallback)
+  // Load real source audio waveform via WebAudio decodeAudioData (demo-peaks.json fallback only for demo media)
   React.useEffect(() => {
     let active = true
-    loadAudioPeaks(DEMO_AUDIO_SRC, DEMO_PEAKS_SRC, 320).then((data) => {
+    const targetSrc = sourceAudioSrc || (isDemoMedia ? DEMO_AUDIO_SRC : '')
+    if (!targetSrc) {
+      setSourcePeaks(null)
+      return () => {
+        active = false
+      }
+    }
+    const fallbackJson = isDemoMedia ? DEMO_PEAKS_SRC : undefined
+    loadAudioPeaks(targetSrc, fallbackJson, 320).then((data) => {
       if (active) setSourcePeaks(data)
     })
     return () => {
       active = false
     }
-  }, [])
+  }, [isDemoMedia, sourceAudioSrc])
 
-  // Load real Chinese narration audio waveforms for each clip's audioSrc
+  // Load real narration audio waveforms for each clip's audioSrc (attempted cache prevents retry storms)
   React.useEffect(() => {
     let active = true
     const uniqueSrcs = Array.from(
       new Set(chapters.map((c) => c.audioSrc).filter((s): s is string => Boolean(s)))
     )
     uniqueSrcs.forEach((src) => {
-      if (narrationPeaks[src]) return
+      if (narrationPeaks[src] || attemptedPeaksRef.current.has(src)) return
+      attemptedPeaksRef.current.add(src)
       loadAudioPeaks(src, undefined, 96).then((data) => {
         if (!active || data.peaks.length === 0) return
         setNarrationPeaks((prev) => (prev[src] ? prev : { ...prev, [src]: data }))
@@ -643,11 +665,20 @@ export function MultiTrackTimeline({
                             } ${isDragOver ? 'ring-2 ring-[#3b7de0]' : ''} ${
                               draggingId === ch.id ? 'opacity-50' : ''
                             }`}
-                            title={`${ch.title}（源 ${ch.range} · ${clip.duration.toFixed(1)}s）— 拖左右边缘裁边，拖主体重排`}
+                            title={`${ch.title}（源 ${ch.range} · ${clip.duration.toFixed(1)}s${Math.abs(clip.speed - 1) > 0.01 ? ` · ${clip.speed}×` : ''}）— 拖左右边缘裁边，拖主体重排`}
                           >
                             {/* Background thumbnail tile */}
-                            <img loading="lazy" decoding="async"
-                              src={ch.thumbnail}
+                            <img
+                              loading="lazy"
+                              decoding="async"
+                              src={resolveMediaSrc(ch.thumbnail) || '/demo/frames/ch-1.jpg'}
+                              onError={(e) => {
+                                const img = e.currentTarget
+                                if (!img.dataset.fallback) {
+                                  img.dataset.fallback = '1'
+                                  img.src = '/demo/frames/ch-1.jpg'
+                                }
+                              }}
                               alt=""
                               draggable={false}
                               className="pointer-events-none h-full w-full object-cover opacity-85"
@@ -660,6 +691,7 @@ export function MultiTrackTimeline({
                               </span>
                               {widthPx >= 74 && (
                                 <span className="shrink-0 rounded bg-black/55 px-1 py-0.5 text-[9px] font-medium tabular-nums">
+                                  {Math.abs(clip.speed - 1) > 0.01 ? `${clip.speed}× · ` : ''}
                                   {clip.duration.toFixed(1)}s
                                 </span>
                               )}

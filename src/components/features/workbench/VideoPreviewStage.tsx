@@ -28,6 +28,7 @@ interface VideoPreviewStageProps {
   narrationRef: React.RefObject<HTMLAudioElement | null>
   narrationBRef?: React.RefObject<HTMLAudioElement | null>
   videoSrc?: string
+  isDemoMedia?: boolean
   subtitle: string
   sceneSummary: string
   activeChapterTitle: string
@@ -61,6 +62,7 @@ export function VideoPreviewStage({
   narrationRef,
   narrationBRef,
   videoSrc = DEMO_VIDEO_SRC,
+  isDemoMedia = false,
   subtitle,
   sceneSummary,
   activeChapterTitle,
@@ -189,7 +191,7 @@ export function VideoPreviewStage({
           </div>
 
           <span className="pointer-events-none absolute right-2.5 top-2.5 rounded-md bg-black/60 px-2 py-0.5 text-[10px] font-medium text-white/90">
-            纯画面模式 · EDL 动态预览
+            {isDemoMedia ? '演示素材 · 纯画面模式' : '纯画面模式 · EDL 动态预览'}
           </span>
         </div>
 

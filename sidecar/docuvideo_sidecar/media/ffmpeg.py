@@ -2,9 +2,11 @@ import fcntl
 import json
 import math
 import os
+import re
 import shutil
 import sys
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 from time import monotonic
@@ -14,6 +16,11 @@ from ..contracts import local_file, number, seconds_to_us
 from ..errors import SidecarError, require
 from ..lifecycle import staging_directory
 from ..runner import ProcessRunner, check_cancel
+
+TARGET_LUFS = -14
+TARGET_TRUE_PEAK = -1.5
+TARGET_LRA = 11
+LOUDNORM = f"loudnorm=I={TARGET_LUFS}:TP={TARGET_TRUE_PEAK}:LRA={TARGET_LRA}"
 
 
 class Media:
@@ -70,6 +77,7 @@ class Media:
         require(type(width) is int and 16 <= width <= 4096, "Invalid thumbnail width")
         require(image_format in ("jpg", "png"), "Expected jpg or png")
         require(isinstance(times, list) and 0 < len(times) <= 1000, "Invalid times array")
+        input_args = self.local_input(path)
         info = self.probe(path, cancel_event)
         require(info["hasVideo"], "Video stream required", "INVALID_MEDIA")
         times = [seconds_to_us(t) / 1e6 for t in times]
@@ -80,18 +88,35 @@ class Media:
         with staging_directory(self.config.work_dir, dest.parent) as work:
             staged = Path(work) / "frames"
             staged.mkdir()
-            results = []
-            for i, timestamp in enumerate(times):
-                name = f"frame-{i:04d}.{image_format}"
+            def extract(timestamp, target):
                 self.ffmpeg([
-                    "-ss", str(timestamp), *self.local_input(path), "-map",
-                    f"0:{info['videoStreamIndex']}", "-frames:v", "1", "-vf",
-                    f"scale={width}:-2", "-update", "1", str(staged / name),
+                    "-ss", str(timestamp), "-threads", "1", *input_args, "-map",
+                    f"0:{info['videoStreamIndex']}", "-frames:v", "1", "-filter_threads", "1",
+                    "-vf", f"scale={width}:-2", "-threads:v", "1",
+                    "-update", "1", str(target),
                 ], cancel_event=cancel_event)
-                require((staged / name).is_file(), "No frame at requested time", "INVALID_MEDIA")
-                results.append({"time": timestamp, "path": str(dest / name)})
-                if progress:
-                    progress("thumbnails", 100 * (i + 1) / len(times), "Extracted frame")
+                require(target.is_file(), "No frame at requested time", "INVALID_MEDIA")
+
+            results = []
+            targets = [staged / f"frame-{i:04d}.{image_format}" for i in range(len(times))]
+            extracted = {}
+            pool = ThreadPoolExecutor(max_workers=min(3, len(set(times))))
+            try:
+                for timestamp, target in zip(times, targets):
+                    check_cancel(cancel_event)
+                    if timestamp not in extracted:
+                        extracted[timestamp] = (target, pool.submit(extract, timestamp, target))
+                for i, (timestamp, target) in enumerate(zip(times, targets), 1):
+                    check_cancel(cancel_event)
+                    original, task = extracted[timestamp]
+                    task.result()
+                    if original != target:
+                        target.hardlink_to(original)
+                    results.append({"time": timestamp, "path": str(dest / target.name)})
+                    if progress:
+                        progress("thumbnails", 100 * i / len(times), "Extracted frame")
+            finally:
+                pool.shutdown(cancel_futures=True)
             check_cancel(cancel_event)
             publish_directory(staged, dest)
         return results
@@ -153,7 +178,8 @@ class Media:
                           source_volume=0, narration_volume=1, source_audio_authorized=False,
                           srt_file=None, burn_subtitles=False, fade_sec=0, vertical=False,
                           retime_narration=False, bgm_path=None, bgm_volume=0.15, bgm_fade_sec=0,
-                          bgm_authorized=False, cancel_event=None):
+                          bgm_authorized=False, loudness_norm=True, bgm_ducking=True,
+                          encoder="libx264", cancel_event=None):
         info = self.probe(source, cancel_event)
         require(info["hasVideo"], "Video stream required", "INVALID_MEDIA")
         duration = edl["outputDuration"]
@@ -166,6 +192,20 @@ class Media:
         number(bgm_volume, 0, 1, "bgmVolume")
         number(bgm_fade_sec, 0, duration / 2, "bgmFadeSec")
         require(type(vertical) is bool, "vertical must be a boolean")
+        require(type(loudness_norm) is bool, "loudnessNorm must be a boolean")
+        require(encoder in ("libx264", "h264_videotoolbox"), "Invalid render encoder")
+        require(type(bgm_ducking) is bool or isinstance(bgm_ducking, dict), "Invalid bgmDucking")
+        duck_options = bgm_ducking if isinstance(bgm_ducking, dict) else {"enabled": bgm_ducking}
+        enabled = duck_options.get("enabled", True)
+        require(type(enabled) is bool, "bgmDucking.enabled must be a boolean")
+        ducking = {
+            "enabled": enabled,
+            "applied": bool(enabled and bgm_path is not None and bgm_volume and narration_path and narration_volume),
+            "threshold": number(duck_options.get("threshold", 0.025), 0.00097563, 1, "bgmDucking.threshold"),
+            "ratio": number(duck_options.get("ratio", 8), 1, 20, "bgmDucking.ratio"),
+            "attackMs": number(duck_options.get("attackMs", 20), 0.01, 2000, "bgmDucking.attackMs"),
+            "releaseMs": number(duck_options.get("releaseMs", 250), 0.01, 9000, "bgmDucking.releaseMs"),
+        }
         if bgm_path is not None:
             require(bgm_authorized is True, "BGM requires authorization", "RIGHTS_BLOCKED")
             bgm = self.probe(bgm_path, cancel_event)
@@ -184,10 +224,11 @@ class Media:
         bgm_index = 1 + bool(narration_path)
         if bgm_path is not None:
             args += ["-stream_loop", "-1", *self.local_input(bgm_path)]
+        audio_inputs = args.copy()
         if srt_file and not burn_subtitles:
             args += self.local_input(srt_file)
 
-        graph, videos, audios = [], [], []
+        video_graph, audio_graph, videos, audios = [], [], [], []
         use_source_audio = bool(source_volume and info["hasAudio"])
         rate = Fraction(info["nominalFrameRate"])
         if not 1 <= rate <= 120 or rate.denominator not in (1, 1001):
@@ -205,27 +246,27 @@ class Media:
             if clip_index < clip_count - 1:
                 fades += f",afade=t=out:st={length - edge:.6f}:d={edge:.6f}"
             tempo = f",atempo={speed}" if speed != 1 else ""
-            graph.append(
+            audio_graph.append(
                 f"{input_label}atrim=start={start}:end={end},asetpts=PTS-STARTPTS{tempo},"
                 f"apad=whole_dur={length},atrim=duration={length}{fades}{label}"
             )
 
         if use_source_audio:
-            graph.append(f"[0:a:0]aresample=48000:first_pts=0,apad=whole_dur={info['duration']}[sourceAudio]")
+            audio_graph.append(f"[0:a:0]aresample=48000:first_pts=0,apad=whole_dur={info['duration']}[sourceAudio]")
         split_narration = narration_path and retime_narration and any(
             clip.get("speed", 1) != 1 for clip in edl["clips"]
         )
         if split_narration:
             baseline_duration = round(sum(c["srcOut"] - c["srcIn"] for c in edl["clips"]), 6)
-            graph.append(f"[1:a:0]asetpts=PTS-STARTPTS,aresample=48000:first_pts=0,"
+            audio_graph.append(f"[1:a:0]asetpts=PTS-STARTPTS,aresample=48000:first_pts=0,"
                          f"apad=whole_dur={baseline_duration}[narrationInput]")
         # Each filter output pad has one consumer.
         clip_count = len(edl["clips"])
         if use_source_audio:
-            graph.append(f"[sourceAudio]asplit={clip_count}" + "".join(
+            audio_graph.append(f"[sourceAudio]asplit={clip_count}" + "".join(
                 f"[sourceAudio{i}]" for i in range(clip_count)))
         if split_narration:
-            graph.append(f"[narrationInput]asplit={clip_count}" + "".join(
+            audio_graph.append(f"[narrationInput]asplit={clip_count}" + "".join(
                 f"[narrationInput{i}]" for i in range(clip_count)))
 
         narration_cursor = 0
@@ -252,7 +293,7 @@ class Media:
                 require(start < video_end, "Kept clip has no source video", "INVALID_MEDIA")
                 tail_frames = math.ceil((end - video_end) / speed * rate) + 1
                 tail = f",tpad=stop_mode=clone:stop={tail_frames}"
-            graph.append(
+            video_graph.append(
                 f"[0:{info['videoStreamIndex']}]setpts=PTS-STARTPTS,settb=AVTB,"
                 f"trim=start={start}:end={end},"
                 f"setpts=(PTS-{seconds_to_us(start)})/{speed}+({phase_us:.9f}),"
@@ -272,7 +313,7 @@ class Media:
                 narration_cursor = narration_end
 
         # Compute video timestamps on the cumulative output frame grid.
-        graph.append("".join(videos) + f"concat=n={len(videos)}:v=1:a=0[vjoined]")
+        video_graph.append("".join(videos) + f"concat=n={len(videos)}:v=1:a=0[vjoined]")
         filters = [f"settb={tick}", "setpts=N"]
         if vertical:
             filters += [
@@ -286,30 +327,41 @@ class Media:
         if burn_subtitles:
             # render() copies the file into its private cwd under this fixed name.
             filters.append("subtitles=captions.srt")
-        graph.append("[vjoined]" + ",".join(filters) + "[video]")
+        video_graph.append("[vjoined]" + ",".join(filters) + "[video]")
         audio_labels = []
         if audios:
-            graph.append("".join(audios) + f"concat=n={len(audios)}:v=0:a=1,"
+            audio_graph.append("".join(audios) + f"concat=n={len(audios)}:v=0:a=1,"
                          f"volume={source_volume}[original]")
             audio_labels.append("[original]")
         if narration_path:
             narration_input = "[1:a:0]asetpts=PTS-STARTPTS"
             if narration_clips:
                 narration_input = "".join(narration_clips) + f"concat=n={clip_count}:v=0:a=1"
-            graph.append(f"{narration_input},volume={narration_volume},"
+            audio_graph.append(f"{narration_input},volume={narration_volume},"
                          f"apad,atrim=duration={duration}[narration]")
-            audio_labels.insert(0, "[narration]")
+            if ducking["applied"]:
+                audio_graph.append("[narration]asplit[narrationMix][voiceKey]")
+                audio_labels.insert(0, "[narrationMix]")
+            else:
+                audio_labels.insert(0, "[narration]")
         if bgm_path is not None:
             bgm_filter = f"[{bgm_index}:a:0]asetpts=PTS-STARTPTS,volume={bgm_volume},atrim=duration={duration}"
             if bgm_fade_sec:
                 bgm_filter += (f",afade=t=in:d={bgm_fade_sec},"
                                f"afade=t=out:st={duration - bgm_fade_sec}:d={bgm_fade_sec}")
-            graph.append(bgm_filter + "[bgm]")
-            audio_labels.append("[bgm]")
+            audio_graph.append(bgm_filter + "[bgm]")
+            if ducking["applied"]:
+                audio_graph.append("[bgm][voiceKey]sidechaincompress="
+                             f"threshold={ducking['threshold']}:ratio={ducking['ratio']}:"
+                             f"attack={ducking['attackMs']}:release={ducking['releaseMs']}[ducked]")
+            audio_labels.append("[ducked]" if ducking["applied"] else "[bgm]")
         if len(audio_labels) > 1:
-            graph.append("".join(audio_labels) +
+            audio_graph.append("".join(audio_labels) +
                          f"amix=inputs={len(audio_labels)}:duration=longest:normalize=0[mix]")
             audio_labels = ["[mix]"]
+        loudness = {"enabled": loudness_norm, "applied": bool(audio_labels and loudness_norm),
+                    "mode": None, "targetLufs": TARGET_LUFS, "targetTruePeakDbtp": TARGET_TRUE_PEAK,
+                    "targetLraLu": TARGET_LRA}
         if audio_labels:
             audio_filters = [f"atrim=duration={duration}"]
             if bgm_path is not None:
@@ -318,23 +370,63 @@ class Media:
                 audio_filters += [
                     f"afade=t=in:d={fade_sec}", f"afade=t=out:st={duration - fade_sec}:d={fade_sec}"
                 ]
-            graph.append(audio_labels[0] + ",".join(audio_filters) + "[audio]")
+            audio_graph.append(audio_labels[0] + ",".join(audio_filters) + "[audio]")
+        analysis_args = None
+        if loudness["applied"]:
+            analysis_graph = ";".join(audio_graph + ["[audio]" + LOUDNORM + ":print_format=json[measured]"])
+            analysis_args = audio_inputs + [
+                "-filter_complex_threads", "1", "-filter_complex", analysis_graph,
+                "-map", "[measured]", "-f", "null", "-",
+            ]
+            audio_graph.append("[audio]" + LOUDNORM + ",aresample=48000,"
+                               f"apad=whole_dur={duration},atrim=duration={duration}[normalized]")
 
-        filtergraph = ";".join(graph)
+        filtergraph = ";".join(video_graph + audio_graph)
         # Limit filter worker overhead. The encoder uses its own worker pool.
         args += ["-filter_complex_threads", "1", "-filter_complex", filtergraph, "-map", "[video]",
-                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-fps_mode", "passthrough",
+                 "-c:v", encoder, "-pix_fmt", "yuv420p", "-fps_mode", "passthrough",
                  "-enc_time_base", str(tick)]
+        if encoder == "h264_videotoolbox":
+            args += ["-allow_sw", "0", "-b:v", str(max(400_000, (
+                (1080 * 1920 if vertical else info["width"] * info["height"]) * rate
+            ) // 10))]
         if audio_labels:
-            args += ["-map", "[audio]", "-c:a", "aac"]
+            args += ["-map", "[normalized]" if loudness["applied"] else "[audio]", "-c:a", "aac"]
         if srt_file and not burn_subtitles:
             args += ["-map", f"{bgm_index + (bgm_path is not None)}:s:0", "-c:s", "mov_text",
                      "-metadata:s:s:0", "language=zho"]
+        # MP4 edit lists otherwise round B-frame track duration to milliseconds.
         args += ["-map_metadata", "-1", "-map_chapters", "-1", "-movflags", "+faststart",
+                 "-movie_timescale", "1000000",
                  "-t", str(max(duration, float(frame_count * tick))), str(Path(output).resolve())]
         return {"args": args, "filterGraph": filtergraph, "outputDuration": duration,
                 "frameCount": frame_count, "frameRate": str(rate),
+                "loudnessNorm": loudness, "bgmDucking": ducking, "analysisArgs": analysis_args,
                 "stagedSubtitle": str(local_file(srt_file)) if burn_subtitles else None}
+
+    def measure_loudness(self, plan, *, cancel_event, deadline):
+        # FFmpeg releases without loudnorm stats_file still emit JSON on stderr.
+        log = self.run([
+            self.config.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "info", *plan["analysisArgs"],
+        ], cancel_event=cancel_event, timeout=deadline - monotonic(),
+            on_line=lambda _line: None, stderr_output=True).decode("utf-8", errors="replace")
+        match = re.search(r'\{\s*"input_i"[^{}]*\}', log)
+        require(match, "FFmpeg did not report loudness measurements", "PROCESS_FAILED")
+        stats = json.loads(match[0])
+        fields = {"measured_I": "input_i", "measured_TP": "input_tp", "measured_LRA": "input_lra",
+                  "measured_thresh": "input_thresh", "offset": "target_offset"}
+        values = {key: float(stats[value]) for key, value in fields.items()}
+        loudness = plan["loudnessNorm"]
+        loudness["inputLufs"] = values["measured_I"] if math.isfinite(values["measured_I"]) else None
+        loudness["inputTruePeakDbtp"] = values["measured_TP"] if math.isfinite(values["measured_TP"]) else None
+        if (all(math.isfinite(v) for v in values.values()) and -99 <= values["measured_I"] <= 0
+                and -99 <= values["measured_TP"] <= 99 and -99 <= values["offset"] <= 99):
+            loudness["mode"] = "twoPass"
+            measured = ":".join(f"{key}={value}" for key, value in values.items())
+            index = plan["args"].index("-filter_complex") + 1
+            plan["args"][index] = plan["filterGraph"].replace(LOUDNORM, f"{LOUDNORM}:{measured}", 1)
+        else:
+            loudness["mode"] = "singlePassUnmeasurable"
 
     def render(self, source, edl, output, *, progress=None, cancel_event=None, **options):
         destination = Path(output).resolve()
@@ -358,32 +450,58 @@ class Media:
                         progress("render", reported, "Rendering video")
 
             deadline = monotonic() + 3600
-            for attempt in range(2):
-                try:
-                    self.ffmpeg(plan["args"], cancel_event=cancel_event, on_line=on_line, cwd=work,
-                                timeout=deadline - monotonic())
-                    break
-                except SidecarError as exc:
-                    if exc.code != "PROCESS_STALLED" or attempt:
-                        raise
-                    check_cancel(cancel_event)
-                    staged.unlink(missing_ok=True)
-                    if progress:
-                        progress("render", reported, "Retrying after FFmpeg progress stalled")
-            info = self.validate_video(staged, cancel_event)
-            require(info["frameRate"] == plan["frameRate"]
-                    and info["nominalFrameRate"] == plan["frameRate"]
-                    and info["frameCount"] == plan["frameCount"],
-                    "Rendered frame grid differs from EDL", "INVALID_MEDIA")
-            expected_video_duration = plan["frameCount"] / info["fps"]
-            require(info["videoDuration"] is not None
-                    and abs(info["videoDuration"] - expected_video_duration) <= 0.000001,
-                    "Rendered video duration differs from frame grid", "INVALID_MEDIA")
-            require(abs(info["duration"] - plan["outputDuration"]) <= 1 / info["fps"] + 0.000001,
-                    "Rendered duration differs from EDL by more than one frame", "INVALID_MEDIA")
+            if plan["analysisArgs"]:
+                if progress:
+                    progress("render", reported, "Measuring final mix loudness")
+                self.measure_loudness(plan, cancel_event=cancel_event, deadline=deadline)
+
+            def encode(args):
+                for attempt in range(2):
+                    try:
+                        self.ffmpeg(args, cancel_event=cancel_event, on_line=on_line, cwd=work,
+                                    timeout=deadline - monotonic())
+                        break
+                    except SidecarError as exc:
+                        if exc.code != "PROCESS_STALLED" or attempt:
+                            raise
+                        check_cancel(cancel_event)
+                        staged.unlink(missing_ok=True)
+                        if progress:
+                            progress("render", reported, "Retrying after FFmpeg progress stalled")
+                info = self.validate_video(staged, cancel_event)
+                require(info["frameRate"] == plan["frameRate"]
+                        and info["nominalFrameRate"] == plan["frameRate"]
+                        and info["frameCount"] == plan["frameCount"],
+                        "Rendered frame grid differs from EDL", "INVALID_MEDIA")
+                expected_video_duration = plan["frameCount"] / info["fps"]
+                require(info["videoDuration"] is not None
+                        and abs(info["videoDuration"] - expected_video_duration) <= 0.000001,
+                        "Rendered video duration differs from frame grid", "INVALID_MEDIA")
+                require(abs(info["duration"] - plan["outputDuration"]) <= 1 / info["fps"] + 0.000001,
+                        "Rendered duration differs from EDL by more than one frame", "INVALID_MEDIA")
+                return info
+
+            requested = options.get("encoder", "libx264")
+            encoder = {"requested": requested, "used": requested, "fallbackCode": None}
+            try:
+                info = encode(plan["args"])
+            except SidecarError as exc:
+                if requested != "h264_videotoolbox" or exc.code not in ("PROCESS_FAILED", "INVALID_MEDIA"):
+                    raise
+                check_cancel(cancel_event)
+                encoder.update(used="libx264", fallbackCode=exc.code)
+                staged.unlink(missing_ok=True)
+                fallback_args = plan["args"].copy()
+                fallback_args[fallback_args.index("-c:v") + 1] = "libx264"
+                hardware_flags = fallback_args.index("-allow_sw")
+                del fallback_args[hardware_flags:hardware_flags + 4]
+                if progress:
+                    progress("render", reported, "Retrying with libx264")
+                info = encode(fallback_args)
             check_cancel(cancel_event)
             publish_file(staged, destination)
-        return {"path": str(destination), **info}
+        return {"path": str(destination), **info, "encoder": encoder,
+                "loudnessNorm": plan["loudnessNorm"], "bgmDucking": plan["bgmDucking"]}
 
 
 def publish_file(staged, destination):

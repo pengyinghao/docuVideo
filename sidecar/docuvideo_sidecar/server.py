@@ -99,10 +99,13 @@ def operations(media, cloud=None):
         )
 
     def script(payload, _progress, cancel):
+        if "charsPerSec" in payload:
+            require(payload["charsPerSec"] is not None, "Invalid charsPerSec")
         return generate_script_candidates(
             payload["segment"], model_provider(llm, payload), confirmed=payload.get("planConfirmed"),
             authorized_notes=payload.get("authorizedNotes", ""), draft=payload.get("draft", ""),
-            chars_per_sec=payload.get("charsPerSec", 3.5), pause_sec=payload.get("pauseSec", 0),
+            chars_per_sec=payload.get("charsPerSec"), pause_sec=payload.get("pauseSec", 0),
+            style_profile=payload.get("styleProfile"),
             allow_fallback=payload.get("allowFallback", True), cancel_event=cancel,
         )
 

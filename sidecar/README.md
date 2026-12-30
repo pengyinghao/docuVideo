@@ -78,16 +78,16 @@ FFmpeg 测试需要 `libx264`、AAC 与 libass（烧录字幕）。测试生成�
 |---|---|
 | `models.download`、`models.verify`、`models.delete` | `{modelId}`，返回模型状态或带错误码的终态。下载阶段为 `download`、`verify`、`import` |
 | `media.probe` | `path`，返回 `duration,width,height,fps,frameRate,hasAudio,hasVideo,codec,audioCodec,videoStreamIndex,timeBase,nominalFrameRate,frameCount,videoDuration` |
-| `media.thumbnails` | `path,times,outputDir`，可选 `width,imageFormat`，新目录内返回每帧 `time,path` |
+| `media.thumbnails` | `path,times,outputDir`，可选 `width,imageFormat`，新目录内生成帧，返回与输入顺序一致的 `[{time,path}]`（1–1000 个时间点） |
 | `media.peaks` | `path,buckets`，返回 `peaks`，无音轨为空数组 |
 | `edl.preview` | `sourceDuration,segments` 或 Rust `originalDurationSec,clips`，可选 `fullFidelity,sourceTimes,outputTimes`，返回摘要、连续 `clips` 和双向 seek 查询结果 |
 | `ingest.parse` | `url`，返回白名单中的候选元数据 |
 | `ingest.search` | `query`，可选 `limit,projectId`，返回 `{candidates:[...]}` |
 | `ingest.download` | `url,dest,rights`，`dest` 使用新 `.mkv` 路径，可选 `materialId,knownSourceIds,knownFingerprints,knownRawFingerprints,resumeIdentity` |
 | `ingest.importLocal` | `path,dest,rights`，可选 `materialId,knownFingerprints`，校验并复制本地文件 |
-| `pipeline.style` | `videoPaths`，可选 `sampleText,useModel,allowFallback`，返回 `{styleProfile:{...}}` |
+| `pipeline.style` | `videoPaths`，可选 `sampleText,useModel,allowFallback,sceneThreshold,silenceDb,silenceMinSec`，返回 `{styleProfile:{...}}` |
 | `pipeline.segment` | `path`，可选 `materialId,sampleInterval,useModel,maxModelSegments,allowFallback`，返回新建议修订，状态初始均为 `keep` |
-| `pipeline.script` | `segment,planConfirmed`，可选 `authorizedNotes,draft,charsPerSec,pauseSec,useModel,allowFallback,allowCloudFallback,useCloud`，返回段级候选、规则提示及字速预算 |
+| `pipeline.script` | `segment,planConfirmed`，可选 `styleProfile,authorizedNotes,draft,charsPerSec,pauseSec,useModel,allowFallback,allowCloudFallback,useCloud`，返回段级候选、规则提示及字速预算 |
 | `pipeline.voice`、`pipeline.voiceRegenerate` | `segment:{id,text,confirmed,locked?,availableSec?},voiceId,outPath`，可选 `params,fallbackVoiceId,voiceRightsApproved`。每次生成仅写本段新 WAV/MP3 路径 |
 | `pipeline.naturalness` | `path`，可选 `text`，返回静音比例、响度范围、削波、估计字速与试听提示 |
 | `pipeline.subtitle` | `text,confirmed` 与 `audioPath` 或 `audioDuration`，可选 `outputStart,clipDuration` 或 `edl,sourceStart`，可选 `checkAsr,alignment`。返回 `cues,srt,asrCues,syncReview` |
@@ -136,14 +136,22 @@ Piper 中文目录还有小雅和超文。小雅的训练数据限非商业使�
 - `render.bgmPath` 为允许根内的本地音频绝对路径，须提供 `rights.bgmApproved:true`，随原有权利快照一起审核。短配乐循环至成片长度。`render.bgmVolume` 范围 0–1，默认 0.15，`render.bgmFadeSec` 范围 0–成片时长的一半，默认 0，首尾对称淡变。配乐与解说和获准原声音量相加并限峰，默认以解说为主。 `metadata.bgm` 与包内 `meta.json` 记录 `{path,volume,fadeSec,rights}`。有变速时 `metadata.clips` 记录实际映射。
 - 非法速度、布尔值、时码模式、音量和淡变参数返回 `BAD_REQUEST`。配乐未授权返回 `RIGHTS_BLOCKED`，文件缺失返回 `NOT_FOUND`，非音频素材返回 `INVALID_MEDIA` 或媒体探测的 `PROCESS_FAILED`，路径越界由 HTTP 403 `PATH_FORBIDDEN` 阻断。字幕越段、重叠或审核未通过仍返回 `QUALITY_BLOCKED`。
 
+- `render.loudnessNorm` 默认为 `true`。FFmpeg 先测量最终混音，再用 EBU R128 `loudnorm` 输出至约 −14 LUFS，真峰值目标为 −1.5 dBTP，为 AAC 留出余量。第二遍优先线性调整，需要限峰或降低响度范围时由 FFmpeg 使用动态模式。静音或太短的混音可能测不出有限值，此时使用单遍滤镜。无输出音轨时跳过。 `metadata.render.loudnessNorm` 记录开关、应用状态、目标、模式和可用的输入测量值。
+- `render.bgmDucking` 默认为 `true`，可传布尔值或对象。对象字段为 `enabled`、线性振幅阈值 `threshold`（默认 0.025）、压缩 `ratio`（默认 8）、`attackMs`（默认 20）和 `releaseMs`（默认 250）。以重定时后的旁白驱动配乐侧链压缩，配置和应用状态记入 `metadata.render.bgmDucking`。
+- `render.encoder` 接受 `libx264`（默认）或 `h264_videotoolbox`。硬件编码或成片帧网格校验失败时重试软件编码。 `metadata.render.encoder` 记录 `requested,used,fallbackCode`，参数无效时返回 `BAD_REQUEST`。
+
 #### 参考视频风格分析
 
 `pipeline.style` 接收 1–10 个有权分析的本地视频绝对路径，可选 `sampleText`（最多 20,000 字符）。`useModel` 和 `allowFallback` 均默认为 `true`。请求使用本机 faster-whisper 权重和运行时，权重缺失、推理不可用或内存不足时允许回退；显式 `allowFallback:false` 会返回相应错误。 `useModel:false` 直接使用 FFmpeg。路径越权、文件缺失、无视频及媒体解码失败分别使用 `PATH_FORBIDDEN`、`NOT_FOUND`、`INVALID_MEDIA`、`PROCESS_FAILED`。无音轨或未检测到可分析音频时跳过 ASR。
 
 - `styleProfile.engine` 为 `ffmpeg-heuristic` 或 `ffmpeg-heuristic+faster-whisper`，`confidence` 是 0–1 的启发式置信度，`fallbackCodes` 和 `notes` 说明分析限制。
 - `scores.{pacing,speechPacing,shotPacing,audioStyle}` 为 0–100 的强度指标。镜头节奏以每秒 1 个切点为满刻度，口播节奏以有声区间每秒 8 字为满刻度，综合节奏平均可用项，音频风格当前反映音频活动占比。缺少口播估计时 `speechPacing:null`。
-- `features` 含 `durationSec,cutCount,shotCount,avgShotDurationSec,activeAudioRatio,silenceRatio,speechCharsPerSec,speechRatio,speechCoverageRatio,unclassifiedActiveAudioRatio,sceneThreshold,videos`。切点使用场景分数 0.30 阈值，音频活动用 -40 dB / 250 ms 静音检测。 `videos[]` 含按输入顺序排列的各片时长、切点、镜头数和平均镜头时长，以及 `hasAudioTrack,activeAudioSec,speechSec,speechCharCount,speechCharsPerSec,speechDetected,speechEngine`。总体镜头均长按镜头数加权，音频比率按相应有效时长加权，字速按 ASR 语音区间加权。语音比例仅覆盖已分析的时间，覆盖率单独报告。环境声、音乐和解说角色的占比为 `null`，字幕和构图分析标为 `missing`。
+- `features` 含 `durationSec,cutCount,shotCount,avgShotDurationSec,activeAudioRatio,silenceRatio,speechCharsPerSec,speechRatio,speechCoverageRatio,unclassifiedActiveAudioRatio,sceneThreshold,videos`。切点阈值 `sceneThreshold` 默认 0.30（范围 0–1）。音频活动检测阈值 `silenceDb` 默认 −40 dB（范围 −90 至 −1），`silenceMinSec` 默认 0.25 秒（范围 0.01–10 秒）。 `videos[]` 含按输入顺序排列的各片时长、切点、镜头数和平均镜头时长，以及 `hasAudioTrack,activeAudioSec,speechSec,speechCharCount,speechCharsPerSec,speechDetected,speechEngine`。总体镜头均长按镜头数加权，音频比率按相应有效时长加权，字速按 ASR 语音区间加权。语音比例仅覆盖已分析的时间，覆盖率单独报告。环境声、音乐和解说角色的占比为 `null`，字幕和构图分析标为 `missing`。
 - `sampleTextStats` 含 `charCount,sentenceCount,avgSentenceChars`，仅用于样本长度统计。返回结果及回调不含样本文本、ASR 原文和原始媒体。此任务复用任务队列、鉴权、NDJSON、取消和状态回调。
+
+#### 风格约束与文案
+
+`pipeline.script` 可接收 `styleProfile` 的 `scores,features,notes` 和可选文本描述（`description` 或 `styleDescription`，另支持 `tone,emotion,sentenceStyle`），并继续传递 `authorizedNotes`。显式 `charsPerSec` 优先，否则将 `features.speechCharsPerSec` 限制至 2–6 字/秒，无有效语速时使用 3.5。字数预算同时扣除 `pauseSec`。模型提示和有风格档案时的 `styleGuidance` 包含风格数据和规则，原有结构校验、占位和 `inferenceSource` 字段继续适用。
 
 进阶任务复用宿主 yt-dlp、FFmpeg/ffprobe 和现有可选 faster-whisper 运行时。未新增 Python 依赖。
 

@@ -116,6 +116,8 @@ def export_package(media, payload, *, progress=None, cancel_event=None):
             retime_narration=timing == "beforeSpeed",
             bgm_path=bgm_path, bgm_volume=bgm_volume, bgm_fade_sec=options.get("bgmFadeSec", 0),
             bgm_authorized=rights.get("bgmApproved") is True,
+            loudness_norm=options.get("loudnessNorm", True),
+            bgm_ducking=options.get("bgmDucking", True), encoder=options.get("encoder", "libx264"),
             progress=progress, cancel_event=cancel_event,
         )
         metadata = {
@@ -125,6 +127,7 @@ def export_package(media, payload, *, progress=None, cancel_event=None):
             "rights": rights, "quality": quality,
             "render": options | {key: output[key] for key in (
                 "width", "height", "fps", "frameRate", "frameCount", "videoDuration",
+                "loudnessNorm", "bgmDucking", "encoder",
             )},
             "rightsSnapshotSha256": snapshot_sha256,
             **{key: snapshot[key] for key in ("projectId", "materialId", "exportId") if key in snapshot},

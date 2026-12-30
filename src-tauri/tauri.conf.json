@@ -39,6 +39,7 @@
           "$APPDATA/**",
           "$MOVIE/**",
           "$DOCUMENT/**",
+          "$DOWNLOAD/**",
           "$TEMP/**"
         ]
       },

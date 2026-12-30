@@ -6,6 +6,7 @@ export interface PlaybackSliceLike {
   chapter: {
     id: string
     audioSrc?: string
+    speed?: number
   }
   srcIn: number
   srcOut: number
@@ -83,7 +84,7 @@ export function getEdlSignature(clips: readonly PlaybackSliceLike[]): string {
   return clips
     .map(
       (c) =>
-        `${c.chapter.id}:${c.srcIn.toFixed(2)}:${c.srcOut.toFixed(2)}:${c.chapter.audioSrc ?? ''}`
+        `${c.chapter.id}:${c.srcIn.toFixed(2)}:${c.srcOut.toFixed(2)}:${(c.chapter.speed ?? 1).toFixed(2)}:${c.chapter.audioSrc ?? ''}`
     )
     .join('|')
 }

@@ -82,7 +82,7 @@ pub fn run() {
             );
 
             let app_state = AppState::new(
-                data_dir,
+                data_dir.clone(),
                 resource_dir,
                 repo.clone(),
                 tasks.clone(),
@@ -94,6 +94,9 @@ pub fn run() {
                 Some(log_forwarder),
             );
             let _ = app_state.refresh_cloud_fallback_flag();
+            if let Err(err) = app.asset_protocol_scope().allow_directory(&data_dir, true) {
+                tracing::warn!("failed to allow app data dir in asset protocol scope: {err}");
+            }
 
             // Start loopback-only internal HTTP callback server so Python sidecar can push progress/results
             // while Rust remains the sole SQLite writer.
@@ -159,9 +162,11 @@ pub fn run() {
             commands::list_style_profiles,
             commands::get_latest_style_profile,
             commands::list_workbench_segments,
+            commands::ensure_segment_thumbnails,
             commands::set_segment_status,
             commands::delete_segment,
             commands::restore_segment,
+            commands::update_segment_speed,
             commands::trim_segment,
             commands::split_segment,
             commands::reorder_segments,

@@ -561,6 +561,10 @@ pub struct UpdateMaterialMetadataInput {
     pub metadata: Option<serde_json::Value>,
 }
 
+fn default_segment_speed() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkbenchSegment {
@@ -577,6 +581,8 @@ pub struct WorkbenchSegment {
     pub src_out_sec: f64,
     pub time_range: String,
     pub duration_sec: f64,
+    #[serde(default = "default_segment_speed")]
+    pub speed: f64,
     pub thumbnail: String,
     pub audio_src: String,
     pub scene_summary: String,
@@ -602,6 +608,8 @@ pub struct SegmentSnapshotInput {
     pub end_sec: f64,
     pub timeline_order: i32,
     pub track: String,
+    #[serde(default = "default_segment_speed")]
+    pub speed: f64,
     pub thumbnail: String,
     pub audio_src: String,
     pub scene_summary: String,
@@ -659,6 +667,8 @@ pub struct EdlClip {
     pub duration_sec: f64,
     pub timeline_in_sec: f64,
     pub timeline_out_sec: f64,
+    #[serde(default = "default_segment_speed")]
+    pub speed: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

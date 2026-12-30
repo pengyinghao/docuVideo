@@ -296,6 +296,7 @@ export interface WorkbenchSegment {
   srcOutSec: number
   timeRange: string
   durationSec: number
+  speed?: number
   thumbnail: string
   audioSrc: string
   sceneSummary: string
@@ -319,6 +320,7 @@ export interface SegmentSnapshotInput {
   endSec: number
   timelineOrder: number
   track: string
+  speed?: number
   thumbnail: string
   audioSrc: string
   sceneSummary: string
@@ -368,6 +370,7 @@ export interface EdlClip {
   durationSec: number
   timelineInSec: number
   timelineOutSec: number
+  speed?: number
 }
 
 export interface EdlDocument {
@@ -1123,12 +1126,17 @@ export interface TauriCommands {
   list_style_profiles: { args: { projectId: string }; result: StyleProfile[] }
   get_latest_style_profile: { args: { projectId: string }; result: StyleProfile | null }
   list_workbench_segments: { args: { materialId: string }; result: WorkbenchSummary }
+  ensure_segment_thumbnails: { args: { materialId: string }; result: WorkbenchSummary }
   set_segment_status: {
     args: { segmentId: string; status: SegmentStatus }
     result: WorkbenchSummary
   }
   delete_segment: { args: { segmentId: string }; result: WorkbenchSummary }
   restore_segment: { args: { segmentId: string }; result: WorkbenchSummary }
+  update_segment_speed: {
+    args: { segmentId: string; speed: number }
+    result: WorkbenchSummary
+  }
   trim_segment: {
     args: { segmentId: string; srcInSec: number; srcOutSec: number }
     result: WorkbenchSummary

@@ -38,7 +38,7 @@ class ProcessRunner:
     """Drain both subprocess pipes and terminate the entire process group on interruption."""
 
     def __call__(self, argv, *, cancel_event=None, on_line=None, cwd=None,
-                 missing_code="FFMPEG_NOT_FOUND", timeout=3600, env=None):
+                 missing_code="FFMPEG_NOT_FOUND", timeout=3600, env=None, stderr_output=False):
         check_cancel(cancel_event)
         stall_timeout = (float(os.environ.get("DOCUVIDEO_PROCESS_STALL_SECONDS", "120"))
                          if on_line is not None else 0)
@@ -54,13 +54,14 @@ class ProcessRunner:
             raise SidecarError(missing_code, f"Executable unavailable: {argv[0]}") from exc
         try:
             ffmpeg_progress = on_line is not None and "-progress" in argv
-            return self._collect(child, cancel_event, on_line, timeout, stall_timeout, ffmpeg_progress)
+            return self._collect(child, cancel_event, on_line, timeout, stall_timeout, ffmpeg_progress,
+                                 stderr_output)
         finally:
             with _active_changed:
                 _active.discard(child)
                 _active_changed.notify_all()
 
-    def _collect(self, child, cancel_event, on_line, timeout, stall_timeout, ffmpeg_progress):
+    def _collect(self, child, cancel_event, on_line, timeout, stall_timeout, ffmpeg_progress, stderr_output):
         messages = queue.Queue(maxsize=128)
         stderr = bytearray()
 
@@ -153,4 +154,4 @@ class ProcessRunner:
 
         if child.returncode:
             raise CommandFailed(stderr.decode("utf-8", errors="replace"))
-        return bytes(output)
+        return bytes(stderr if stderr_output else output)

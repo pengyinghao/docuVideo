@@ -34,6 +34,7 @@ def numbered_source(media, tmp_path):
     return source
 
 
+@pytest.mark.parametrize("encoder", ["libx264", "h264_videotoolbox"])
 @pytest.mark.parametrize(("vertical", "clips", "expected"), [
     (False, [{"srcIn": 0.6, "srcOut": 0.8}, {"srcIn": 0.1, "srcOut": 0.3}],
      [*range(36, 48), *range(6, 18)]),
@@ -42,10 +43,11 @@ def numbered_source(media, tmp_path):
      [36, 38, 40, 42, 44, 46, 7, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11,
       12, 12, 13, 13, 14, 14, 15, 15, 16, 16]),
 ])
-def test_render_uses_one_frame_grid(media, numbered_source, tmp_path, vertical, clips, expected):
+def test_render_uses_one_frame_grid(media, numbered_source, tmp_path, vertical, clips, expected, encoder):
     edl = from_request({"clips": clips}, 1)
     out = tmp_path / "export.mp4"
-    info = media.render(numbered_source, edl, out, vertical=vertical)
+    info = media.render(numbered_source, edl, out, vertical=vertical, encoder=encoder)
+    print(f"60 fps seam (vertical={vertical}): {info['encoder']}")
     assert info["frameCount"] == len(expected) == round(edl["outputDuration"] * 60)
     assert info["frameRate"] == info["nominalFrameRate"] == "60"
     assert info["videoDuration"] == pytest.approx(len(expected) / 60, abs=1e-6)

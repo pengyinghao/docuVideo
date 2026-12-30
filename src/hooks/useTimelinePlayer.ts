@@ -32,6 +32,7 @@ interface UseTimelinePlayerOptions {
   originalVolume: number
   originalMuted: boolean
   playbackRate?: number
+  fullFidelity?: boolean
   onActiveClipChange?: (chapterId: string) => void
 }
 
@@ -74,6 +75,7 @@ export function useTimelinePlayer({
   originalVolume,
   originalMuted,
   playbackRate = 1,
+  fullFidelity = false,
   onActiveClipChange,
 }: UseTimelinePlayerOptions) {
   const videoARef = React.useRef<HTMLVideoElement | null>(null)
@@ -95,7 +97,7 @@ export function useTimelinePlayer({
   )
   const [activeVideoSlot, setActiveVideoSlot] = React.useState<MediaSlot>('A')
   const [activeClipId, setActiveClipId] = React.useState<string>(() => {
-    const first = getKeepClips(chapters)[0]
+    const first = getKeepClips(chapters, fullFidelity, sourceDurationSec)[0]
     return first?.chapter.id ?? chapters[0]?.id ?? ''
   })
   const [auditioningChapterId, setAuditioningChapterId] = React.useState<string | null>(null)
@@ -103,6 +105,10 @@ export function useTimelinePlayer({
   // Stable refs for rAF loop and async media event handlers
   const chaptersRef = React.useRef(chapters)
   chaptersRef.current = chapters
+  const fullFidelityRef = React.useRef(fullFidelity)
+  fullFidelityRef.current = fullFidelity
+  const sourceDurationSecRef = React.useRef(sourceDurationSec)
+  sourceDurationSecRef.current = sourceDurationSec
   const isPlayingRef = React.useRef(isPlaying)
   isPlayingRef.current = isPlaying
   const activeClipIdRef = React.useRef(activeClipId)
@@ -143,7 +149,10 @@ export function useTimelinePlayer({
   const edlSigRef = React.useRef<string>('')
   const mountedRef = React.useRef(true)
 
-  const keepClips = React.useMemo(() => getKeepClips(chapters), [chapters])
+  const keepClips = React.useMemo(
+    () => getKeepClips(chapters, fullFidelity, sourceDurationSec),
+    [chapters, fullFidelity, sourceDurationSec]
+  )
   const keptTotalSec = keepClips.length > 0 ? keepClips[keepClips.length - 1].timelineEnd : 0
 
   const getVideoEl = React.useCallback((slot: MediaSlot) => {
@@ -735,8 +744,17 @@ export function useTimelinePlayer({
   // Public seek function (in composed timeline seconds)
   const seekToTimeline = React.useCallback(
     (sec: number, opts?: { keepPlaying?: boolean }) => {
-      const clips = getKeepClips(chaptersRef.current)
-      const hit = mapTimelineToSource(chaptersRef.current, sec)
+      const clips = getKeepClips(
+        chaptersRef.current,
+        fullFidelityRef.current,
+        sourceDurationSecRef.current
+      )
+      const hit = mapTimelineToSource(
+        chaptersRef.current,
+        sec,
+        fullFidelityRef.current,
+        sourceDurationSecRef.current
+      )
       pendingSwapRef.current = null
       if (!hit) {
         setTimelineClockImmediate(0, true)
@@ -783,7 +801,11 @@ export function useTimelinePlayer({
 
   const jumpToChapter = React.useCallback(
     (chapterId: string) => {
-      const clips = getKeepClips(chaptersRef.current)
+      const clips = getKeepClips(
+        chaptersRef.current,
+        fullFidelityRef.current,
+        sourceDurationSecRef.current
+      )
       const clip = clips.find((c) => c.chapter.id === chapterId)
       if (clip) {
         seekToTimeline(clip.timelineStart)
@@ -814,7 +836,11 @@ export function useTimelinePlayer({
 
   const togglePlay = React.useCallback(() => {
     stopAudition()
-    const clips = getKeepClips(chaptersRef.current)
+    const clips = getKeepClips(
+      chaptersRef.current,
+      fullFidelityRef.current,
+      sourceDurationSecRef.current
+    )
     if (clips.length === 0) return
 
     if (isPlayingRef.current) {
@@ -827,7 +853,12 @@ export function useTimelinePlayer({
     if (startSec >= total - 0.08) {
       startSec = 0
     }
-    const hit = mapTimelineToSource(chaptersRef.current, startSec)
+    const hit = mapTimelineToSource(
+      chaptersRef.current,
+      startSec,
+      fullFidelityRef.current,
+      sourceDurationSecRef.current
+    )
     if (!hit) return
 
     pendingSwapRef.current = null
@@ -943,7 +974,12 @@ export function useTimelinePlayer({
           return
         }
         if (slot === activeVideoSlotRef.current) {
-          const hit = mapTimelineToSource(chaptersRef.current, getTimelineSec())
+          const hit = mapTimelineToSource(
+            chaptersRef.current,
+            getTimelineSec(),
+            fullFidelityRef.current,
+            sourceDurationSecRef.current
+          )
           if (hit && Math.abs(video.currentTime - hit.srcTime) > 0.1) {
             try {
               video.currentTime = clampSeekTarget(hit.srcTime, video.duration)
@@ -1019,7 +1055,12 @@ export function useTimelinePlayer({
       const curIdx = keepClips.findIndex((c) => c.chapter.id === activeClipIdRef.current)
       if (curIdx === -1) {
         // Active clip was deleted or replaced: reposition smoothly to the clip at the current timeline time.
-        const hit = mapTimelineToSource(chaptersRef.current, getTimelineSec())
+        const hit = mapTimelineToSource(
+          chaptersRef.current,
+          getTimelineSec(),
+          fullFidelityRef.current,
+          sourceDurationSecRef.current
+        )
         if (hit) {
           setActiveClipImmediate(hit.clip.chapter.id)
           if (isPlayingRef.current) {
@@ -1051,7 +1092,12 @@ export function useTimelinePlayer({
       }
     } else if (!prevSig) {
       // Initial mount or recovery from empty EDL: align active clip/frame to timelineSec and warm up standby.
-      const hit = mapTimelineToSource(chaptersRef.current, getTimelineSec())
+      const hit = mapTimelineToSource(
+        chaptersRef.current,
+        getTimelineSec(),
+        fullFidelityRef.current,
+        sourceDurationSecRef.current
+      )
       if (hit) {
         setActiveClipImmediate(hit.clip.chapter.id)
         const activeVideo = getVideoEl(activeVideoSlotRef.current)
@@ -1084,7 +1130,11 @@ export function useTimelinePlayer({
     const tick = (now: number) => {
       const activeSlot = activeVideoSlotRef.current
       const video = getVideoEl(activeSlot)
-      const clips = getKeepClips(chaptersRef.current)
+      const clips = getKeepClips(
+        chaptersRef.current,
+        fullFidelityRef.current,
+        sourceDurationSecRef.current
+      )
       if (!video || clips.length === 0) {
         setIsPlaying(false)
         isPlayingRef.current = false

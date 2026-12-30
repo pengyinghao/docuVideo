@@ -143,6 +143,7 @@ export function App() {
             onUpdateEpisode={store.updateEpisode}
             onDeleteEpisode={store.deleteEpisode}
             onMoveEpisodes={store.moveEpisodes}
+            onPreviewBatchQueue={store.previewBatchQueueEpisodes}
             onBatchQueue={store.batchQueueEpisodes}
             onOpenEpisode={(ep, targetPage) => {
               store.setActiveEpisodeId(ep.id)
@@ -261,6 +262,15 @@ export function App() {
             redoCount={store.edlRedoCount}
             isTauri={store.isTauri}
             modelStatus={store.modelStatus}
+            fullFidelity={store.settings.fullFidelity ?? false}
+            onToggleFullFidelity={(fullFidelity) => {
+              store.updateSettings({ fullFidelity }, true)
+              store.notify(
+                fullFidelity
+                  ? '已开启完全保真模式：保留全部源画面，原编辑方案已安全保留'
+                  : '已关闭完全保真模式：已恢复原编辑方案'
+              )
+            }}
             onGoSettings={() => store.setActivePage('settings')}
             onGenerateScriptCandidates={store.generateScriptCandidatesForSegment}
             onGenerateSegmentVoice={store.generateSegmentVoiceTask}
@@ -306,6 +316,8 @@ export function App() {
             exportResolution={store.settings.exportResolution}
             exportSpeed={store.settings.exportSpeed ?? 1.0}
             exportVertical={store.settings.exportVertical ?? false}
+            fullFidelity={store.settings.fullFidelity ?? false}
+            sourceDurationSec={store.activeMaterial?.durationSec || undefined}
             bgmPath={store.settings.bgmPath ?? ''}
             bgmVolume={store.settings.bgmVolume ?? 0.15}
             bgmFadeSec={store.settings.bgmFadeSec ?? 0}
@@ -316,9 +328,11 @@ export function App() {
             exportQualityPreset={store.settings.exportQualityPreset ?? 'balanced'}
             exportsList={store.exportsList}
             exportQuality={store.exportQuality}
+            budgetSummary={store.budgetSummary}
             batchTasks={store.batchTasks}
             isTauri={store.isTauri}
             onRefreshQuality={() => void store.refreshExportQuality()}
+            onRunSubtitleCheck={store.runExportSubtitleCheck}
             onPickFile={store.pickNativeFile}
             onUpdateExportOptions={(patch) => store.updateSettings(patch, true)}
             onConfirmExport={store.exportPlaceholder}
@@ -328,6 +342,8 @@ export function App() {
             }
             onGoTasks={() => store.setActivePage('tasks')}
             onGoAssets={() => store.setActivePage('assets')}
+            onGoWorkbench={() => store.setActivePage('workbench')}
+            onGoSettings={() => store.setActivePage('settings')}
             onNotify={store.notify}
           />
         )}

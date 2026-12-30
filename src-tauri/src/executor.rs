@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::callback::expand_home_path;
-use crate::edl::{build_edl_for_material, build_sidecar_edl_payload};
+use crate::edl::{build_edl_for_material_with_fidelity, build_sidecar_edl_payload};
 use crate::error::{AppError, AppResult};
 use crate::file_picker::{
     validate_and_import_media_file, FilePickKind, MAX_AUDIO_IMPORT_BYTES, MAX_IMAGE_IMPORT_BYTES,
@@ -637,10 +637,18 @@ impl TaskExecutor {
             TaskKind::Subtitle => {
                 let mut payload = task.payload.clone();
                 if let Some(mat_id) = task.material_id.as_deref() {
-                    if let Ok(edl) = build_edl_for_material(&self.repo, mat_id) {
+                    let full_fidelity = task
+                        .payload
+                        .get("fullFidelity")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(settings.full_fidelity);
+                    if let Ok(edl) =
+                        build_edl_for_material_with_fidelity(&self.repo, mat_id, full_fidelity)
+                    {
                         if let Some(obj) = payload.as_object_mut() {
-                            obj.entry("edl".to_string())
-                                .or_insert_with(|| build_sidecar_edl_payload(&edl, false));
+                            obj.entry("edl".to_string()).or_insert_with(|| {
+                                build_sidecar_edl_payload(&edl, full_fidelity)
+                            });
                         }
                     }
                 }
@@ -667,8 +675,13 @@ impl TaskExecutor {
                         mat.title
                     ))
                 })?;
-                let edl = build_edl_for_material(&self.repo, mat_id)?;
-                let sidecar_edl = build_sidecar_edl_payload(&edl, false);
+                let full_fidelity = task
+                    .payload
+                    .get("fullFidelity")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(settings.full_fidelity);
+                let edl = build_edl_for_material_with_fidelity(&self.repo, mat_id, full_fidelity)?;
+                let sidecar_edl = build_sidecar_edl_payload(&edl, full_fidelity);
 
                 let export_id = task.payload.get("exportId").and_then(|v| v.as_str());
                 let collection = mat
@@ -707,16 +720,27 @@ impl TaskExecutor {
                         obj.insert("bgmApproved".to_string(), serde_json::json!(true));
                     }
                 }
-                let quality = task.payload.get("quality").cloned().unwrap_or_else(|| {
-                    serde_json::json!({
-                        "approved": true,
-                        "subtitleSync": {
-                            "maxErrorMs": 0,
-                            "crossSegment": false,
-                            "overlap": false,
-                        }
-                    })
-                });
+                let plan_confirmed = task
+                    .payload
+                    .get("planConfirmed")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let budget_approved_opt = task
+                    .payload
+                    .get("budgetApproved")
+                    .and_then(|v| v.as_bool());
+                let quality_approved_opt = task
+                    .payload
+                    .get("qualityApproved")
+                    .and_then(|v| v.as_bool());
+                let gates = self.validate_export_gates(
+                    &task.project_id,
+                    mat_id,
+                    task.payload.get("quality").filter(|v| !v.is_null()).cloned(),
+                    Some(plan_confirmed),
+                    budget_approved_opt,
+                    quality_approved_opt,
+                )?;
                 let cues = task
                     .payload
                     .get("cues")
@@ -739,6 +763,7 @@ impl TaskExecutor {
                 let mut payload = serde_json::json!({
                     "sourcePath": source_path,
                     "edl": sidecar_edl,
+                    "fullFidelity": full_fidelity,
                     "outputDir": output_dir,
                     "project": project.name,
                     "collection": collection,
@@ -752,9 +777,10 @@ impl TaskExecutor {
                         "rawFingerprint": mat.raw_fingerprint,
                     },
                     "rights": rights,
-                    "quality": quality,
-                    "planConfirmed": true,
-                    "budgetApproved": true,
+                    "quality": gates.quality,
+                    "planConfirmed": gates.plan_confirmed,
+                    "budgetApproved": gates.budget_approved,
+                    "budgetSnapshot": gates.budget_snapshot,
                     "cues": cues,
                     "render": render,
                 });
@@ -1821,11 +1847,23 @@ impl TaskExecutor {
             )));
         }
 
-        // Validate EDL before enqueueing
-        let edl = build_edl_for_material(&self.repo, material_id)?;
-
-        // Merge & validate ED-03 advanced export options (speed / vertical / BGM / cover copy)
+        // Merge & validate ED-03 advanced export options (speed / vertical / BGM / fullFidelity / gates)
         let opts = export_options.unwrap_or_default();
+        let full_fidelity = opts.full_fidelity.unwrap_or(settings.full_fidelity);
+
+        // Validate EDL before enqueueing (respecting fullFidelity)
+        let edl = build_edl_for_material_with_fidelity(&self.repo, material_id, full_fidelity)?;
+
+        // Enforce real plan confirmation, quality report, and budget gates (no hardcoded bypasses).
+        let gates = self.validate_export_gates(
+            project_id,
+            material_id,
+            quality,
+            opts.plan_confirmed,
+            opts.budget_approved,
+            opts.quality_approved,
+        )?;
+
         let speed = opts.speed.unwrap_or(settings.export_speed);
         if !speed.is_finite() || !(0.5..=2.0).contains(&speed) {
             return Err(AppError::new(
@@ -2021,19 +2059,22 @@ impl TaskExecutor {
         );
         let package_dir = format!("{}/{pkg_name}", base_dir.trim_end_matches('/'));
 
-        let output_duration_sec: f64 = edl
-            .clips
-            .iter()
-            .map(|c| {
-                let raw = (c.src_out_sec - c.src_in_sec).max(0.0);
-                let eff_speed = if (c.speed - 1.0).abs() > 1e-4 {
-                    c.speed
-                } else {
-                    speed
-                };
-                raw / eff_speed.max(0.5)
-            })
-            .sum();
+        let output_duration_sec: f64 = if full_fidelity {
+            edl.original_duration_sec / speed.max(0.5)
+        } else {
+            edl.clips
+                .iter()
+                .map(|c| {
+                    let raw = (c.src_out_sec - c.src_in_sec).max(0.0);
+                    let eff_speed = if (c.speed - 1.0).abs() > 1e-4 {
+                        c.speed
+                    } else {
+                        speed
+                    };
+                    raw / eff_speed.max(0.5)
+                })
+                .sum()
+        };
 
         let export = self.repo.create_export_record(
             project_id,
@@ -2046,6 +2087,11 @@ impl TaskExecutor {
                 "keptDurationSec": edl.edited_duration_sec,
                 "outputDurationSec": (output_duration_sec * 1000.0).round() / 1000.0,
                 "deletedDurationSec": edl.deleted_duration_sec,
+                "fullFidelity": full_fidelity,
+                "planConfirmed": gates.plan_confirmed,
+                "budgetApproved": gates.budget_approved,
+                "budgetSnapshot": gates.budget_snapshot,
+                "quality": gates.quality,
                 "revision": revision,
                 "packageName": pkg_name,
                 "speed": speed,
@@ -2075,7 +2121,12 @@ impl TaskExecutor {
                 "revision": revision,
                 "episodeLabel": format!("E{episode_num:03}"),
                 "projectLabel": collection,
-                "quality": quality,
+                "fullFidelity": full_fidelity,
+                "planConfirmed": gates.plan_confirmed,
+                "budgetApproved": gates.budget_approved,
+                "qualityApproved": true,
+                "budgetSnapshot": gates.budget_snapshot,
+                "quality": gates.quality,
                 "render": merged_render,
                 "cues": cues,
                 "bgmApproved": imported_bgm_path.is_some() && bgm_approved,
@@ -2597,8 +2648,330 @@ fn extract_cloud_usage(result: &serde_json::Value) -> Option<serde_json::Value> 
         .cloned()
 }
 
+struct ValidatedExportGates {
+    quality: serde_json::Value,
+    plan_confirmed: bool,
+    budget_approved: bool,
+    budget_snapshot: serde_json::Value,
+}
+
+impl TaskExecutor {
+    /// Validates real plan confirmation, quality report / subtitle sync snapshot, and budget state
+    /// before exporting (docs/10, docs/18, docs/22). Never fabricates `approved: true` or `maxErrorMs: 0`.
+    fn validate_export_gates(
+        &self,
+        project_id: &str,
+        material_id: &str,
+        explicit_quality: Option<serde_json::Value>,
+        plan_confirmed: Option<bool>,
+        budget_approved: Option<bool>,
+        quality_approved: Option<bool>,
+    ) -> AppResult<ValidatedExportGates> {
+        if plan_confirmed != Some(true) {
+            return Err(AppError::new(
+                crate::error::ErrorCode::InvalidTransition,
+                "导出方案尚未确认：请在导出页核对剪辑方案与成片摘要后勾选「已确认剪辑方案」",
+            )
+            .with_details(serde_json::json!({
+                "gate": "planConfirmed",
+                "fixAction": "export-confirm-plan",
+            })));
+        }
+
+        // 1) Quality gate: validate caller-supplied snapshot strictly OR build from real DB report
+        let quality_val = if let Some(q) = explicit_quality {
+            let approved = q
+                .get("approved")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !approved {
+                return Err(AppError::quality_blocked(
+                    "质量审核未通过（quality.approved 必须为 true），请完成质检复核后重试",
+                )
+                .with_details(serde_json::json!({
+                    "gate": "quality",
+                    "fixAction": "export-confirm-quality",
+                })));
+            }
+            let sync = q.get("subtitleSync").and_then(|v| v.as_object());
+            let max_err = sync
+                .and_then(|s| s.get("maxErrorMs"))
+                .and_then(|v| v.as_f64());
+            let cross = sync
+                .and_then(|s| s.get("crossSegment"))
+                .and_then(|v| v.as_bool());
+            let overlap = sync
+                .and_then(|s| s.get("overlap"))
+                .and_then(|v| v.as_bool());
+            let mut blockers = Vec::new();
+            match max_err {
+                None => blockers.push("缺少 subtitleSync.maxErrorMs 实测值（未检测字幕同步）".to_string()),
+                Some(e) if !e.is_finite() || e < 0.0 => {
+                    blockers.push(format!("字幕同步误差值无效（{e}）"))
+                }
+                Some(e) if e > 300.0 => {
+                    blockers.push(format!("字幕同步最大误差 {e:.0}ms 超过硬门禁阈值 300ms"))
+                }
+                _ => {}
+            }
+            if cross != Some(false) {
+                blockers.push("字幕存在跨剪辑段问题或未核验（crossSegment 必须为 false）".to_string());
+            }
+            if overlap != Some(false) {
+                blockers.push("字幕存在时间重叠问题或未核验（overlap 必须为 false）".to_string());
+            }
+            if !blockers.is_empty() {
+                return Err(AppError::quality_blocked(format!(
+                    "导出被质量门禁拦截：{}",
+                    blockers.join("；")
+                ))
+                .with_details(serde_json::json!({
+                    "gate": "quality",
+                    "blockers": blockers,
+                    "fixAction": "export-quality-check",
+                })));
+            }
+            q
+        } else {
+            let report = self.repo.get_export_quality_report(material_id)?;
+            let mut hard_blockers: Vec<String> = Vec::new();
+            let mut soft_warnings: Vec<String> = Vec::new();
+
+            if !report.originality_checked {
+                hard_blockers.push(
+                    "尚未检测到已保存的解说文案（原创性未检测），请前往工作台撰写并保存文案".to_string(),
+                );
+            }
+            if !report.subtitle_sync_checked || report.subtitle_sync_max_error_ms.is_none() {
+                hard_blockers.push(
+                    "尚未完成字幕同步检测（ASR 强制对齐），请先点击「执行检测」或在工作台完成字幕对齐".to_string(),
+                );
+            } else {
+                let err_ms = report.subtitle_sync_max_error_ms.unwrap_or(f64::INFINITY);
+                if !err_ms.is_finite() || err_ms < 0.0 || err_ms > 300.0 {
+                    hard_blockers.push(format!(
+                        "字幕同步最大误差 {err_ms:.0}ms 超过硬门禁阈值 300ms，请前往工作台校时或重新对齐"
+                    ));
+                }
+                if report.subtitle_sync_cross_segment != Some(false) {
+                    hard_blockers.push("字幕存在跨剪辑段问题或尚未核验，请重新对齐字幕".to_string());
+                }
+                if report.subtitle_sync_overlap != Some(false) {
+                    hard_blockers.push("字幕存在时间重叠问题或尚未核验，请重新对齐字幕".to_string());
+                }
+            }
+
+            if report.de_ai_hit_count > 0 {
+                soft_warnings.push(format!(
+                    "去 AI 味检测到 {} 处套话命中，建议返回工作台改写",
+                    report.de_ai_hit_count
+                ));
+            }
+            match report.naturalness_score {
+                None => soft_warnings.push("尚未完成配音自然度检测，导出前请确认已人工试听".to_string()),
+                Some(sc) if sc < 70.0 => {
+                    soft_warnings.push(format!("配音自然度评分偏低（{sc:.1} 分），建议试听复核"))
+                }
+                _ => {}
+            }
+            if report.subtitle_fallback_count.unwrap_or(0) > 0 {
+                soft_warnings.push(format!(
+                    "字幕中有 {} 条依赖时长分摊回退，建议人工复核起止时间",
+                    report.subtitle_fallback_count.unwrap_or(0)
+                ));
+            }
+
+            if !hard_blockers.is_empty() {
+                return Err(AppError::quality_blocked(format!(
+                    "导出被质量门禁拦截：{}",
+                    hard_blockers.join("；")
+                ))
+                .with_details(serde_json::json!({
+                    "gate": "quality",
+                    "blockers": hard_blockers,
+                    "softWarnings": soft_warnings,
+                    "fixAction": "export-quality-check",
+                    "report": report,
+                })));
+            }
+            if quality_approved != Some(true) {
+                return Err(AppError::quality_blocked(
+                    "请先复核质量检查报告并勾选「已复核质量报告，允许导出」",
+                )
+                .with_details(serde_json::json!({
+                    "gate": "qualityApproved",
+                    "softWarnings": soft_warnings,
+                    "fixAction": "export-confirm-quality",
+                    "report": report,
+                })));
+            }
+
+            serde_json::json!({
+                "approved": true,
+                "checkedAt": crate::time_util::now_iso8601(),
+                "originality": {
+                    "checked": report.originality_checked,
+                    "score": report.originality_score,
+                    "scriptCount": report.script_count,
+                },
+                "deAi": {
+                    "hitCount": report.de_ai_hit_count,
+                },
+                "naturalness": {
+                    "score": report.naturalness_score,
+                    "status": report.naturalness_status,
+                    "checkedCount": report.naturalness_checked_count,
+                    "totalSegments": report.naturalness_total_segments,
+                },
+                "subtitleSync": {
+                    "checked": report.subtitle_sync_checked,
+                    "maxErrorMs": report.subtitle_sync_max_error_ms.unwrap_or(0.0),
+                    "crossSegment": report.subtitle_sync_cross_segment.unwrap_or(false),
+                    "overlap": report.subtitle_sync_overlap.unwrap_or(false),
+                    "anchoredCueCount": report.subtitle_anchored_count,
+                    "fallbackCueCount": report.subtitle_fallback_count,
+                },
+                "softWarnings": soft_warnings,
+            })
+        };
+
+        // 2) Budget gate: real monthly summary + project budget state (actual cost stays 0 without pricing)
+        let summary = self.repo.get_budget_summary()?;
+        let proj_budget = self.tasks.get_budget_state(project_id)?;
+        let est_cost = 0.0_f64;
+        let monthly_total = summary.monthly_used + summary.monthly_reserved + est_cost;
+        let monthly_over =
+            summary.monthly_budget_limit > 0.0 && monthly_total > summary.monthly_budget_limit + 1e-6;
+        let project_total = proj_budget.budget_used + proj_budget.budget_reserved + est_cost;
+        let project_over =
+            proj_budget.budget_limit > 0.0 && project_total > proj_budget.budget_limit + 1e-6;
+        let within_budget = !monthly_over && !project_over;
+
+        let budget_snapshot = serde_json::json!({
+            "month": summary.month,
+            "currency": summary.currency,
+            "monthlyUsed": summary.monthly_used,
+            "monthlyReserved": summary.monthly_reserved,
+            "monthlyLimit": summary.monthly_budget_limit,
+            "monthlyRemaining": summary.monthly_remaining,
+            "projectUsed": proj_budget.budget_used,
+            "projectReserved": proj_budget.budget_reserved,
+            "projectLimit": proj_budget.budget_limit,
+            "cloudApiEnabled": summary.cloud_api_enabled,
+            "estimatedCost": est_cost,
+            "withinBudget": within_budget,
+        });
+
+        if !within_budget || budget_approved == Some(false) {
+            let reason = if monthly_over {
+                format!(
+                    "月度预算已超限（已用 ${:.2} + 预留 ${:.2} > 上限 ${:.2}），请前往系统设置调整预算或释放队列任务",
+                    summary.monthly_used, summary.monthly_reserved, summary.monthly_budget_limit
+                )
+            } else if project_over {
+                format!(
+                    "项目预算已超限（已用 ${:.2} + 预留 ${:.2} > 上限 ${:.2}），请调整项目预算或等待队列结算",
+                    proj_budget.budget_used, proj_budget.budget_reserved, proj_budget.budget_limit
+                )
+            } else {
+                "导出预算未获确认（budgetApproved 为 false），请确认预算状态后重试".to_string()
+            };
+            return Err(AppError::budget_blocked(reason).with_details(serde_json::json!({
+                "gate": "budget",
+                "budget": budget_snapshot,
+                "fixAction": "settings-budget",
+            })));
+        }
+
+        Ok(ValidatedExportGates {
+            quality: quality_val,
+            plan_confirmed: true,
+            budget_approved: true,
+            budget_snapshot,
+        })
+    }
+
+    /// Enqueues a real `pipeline.subtitle` alignment check for `material_id` using kept segments'
+    /// confirmed scripts and local audio files (if available) or duration estimate, so the export
+    /// quality gate receives real ASR / syncReview metrics.
+    pub async fn run_export_subtitle_check(
+        &self,
+        project_id: &str,
+        material_id: &str,
+    ) -> AppResult<TaskRecord> {
+        let scripts = self.repo.list_scripts(material_id)?;
+        let segments = self.repo.list_workbench_segments(material_id)?;
+        let kept: Vec<_> = segments
+            .iter()
+            .filter(|s| s.is_kept && s.status == crate::models::SegmentStatus::Keep)
+            .collect();
+        if kept.is_empty() {
+            return Err(AppError::quality_blocked(
+                "当前素材没有保留的画面分段，无法执行字幕对齐检测",
+            ));
+        }
+
+        // Prefer the first kept segment that has both saved script text and local audio file;
+        // otherwise combine kept scripts with total kept duration.
+        let script_by_seg: std::collections::HashMap<&str, &str> = scripts
+            .iter()
+            .map(|s| (s.segment_id.as_str(), s.text.trim()))
+            .collect();
+        let mut chosen_audio: Option<String> = None;
+        let mut combined_texts: Vec<String> = Vec::new();
+        let mut total_dur = 0.0_f64;
+        for seg in &kept {
+            let text = script_by_seg.get(seg.id.as_str()).copied().unwrap_or("");
+            if !text.is_empty() {
+                combined_texts.push(text.to_string());
+                total_dur += (seg.src_out_sec - seg.src_in_sec).max(0.5);
+                if chosen_audio.is_none()
+                    && !seg.audio_src.trim().is_empty()
+                    && Path::new(seg.audio_src.trim()).is_file()
+                {
+                    chosen_audio = Some(seg.audio_src.trim().to_string());
+                }
+            }
+        }
+        if combined_texts.is_empty() {
+            return Err(AppError::quality_blocked(
+                "尚未检测到已保存的解说文案，请先在工作台撰写并保存文案后再执行字幕对齐检测",
+            ));
+        }
+
+        let mut payload = serde_json::json!({
+            "text": combined_texts.join("\n"),
+            "confirmed": true,
+            "alignment": "forced",
+            "checkAsr": chosen_audio.is_some(),
+        });
+        if let Some(audio_path) = chosen_audio {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("audioPath".to_string(), serde_json::json!(audio_path));
+            }
+        } else if let Some(obj) = payload.as_object_mut() {
+            obj.insert("audioDuration".to_string(), serde_json::json!(total_dur.max(1.0)));
+        }
+
+        let task = self.tasks.enqueue(CreateTaskInput {
+            project_id: project_id.to_string(),
+            material_id: Some(material_id.to_string()),
+            kind: TaskKind::Subtitle,
+            stage: Some("字幕对齐检测".to_string()),
+            model_used: None,
+            idempotency_key: None,
+            payload: Some(payload),
+            priority: Some(15),
+            estimated_cost: Some(0.0),
+        })?;
+        self.trigger_dispatch();
+        Ok(task)
+    }
+}
+
 /// Preserves inference provenance fields (`inferenceSource`, `routedFrom`, `fallbackError`,
-/// `cloudUsage`/`usage`) on export metadata without overwriting existing fields or fabricating cost.
+/// `cloudUsage`/`usage`, and top-level `quality` summary) on export metadata without overwriting
+/// existing fields or fabricating cost.
 fn merge_inference_metadata(
     base_meta: Option<&serde_json::Value>,
     result: &serde_json::Value,
@@ -2607,8 +2980,14 @@ fn merge_inference_metadata(
     let routed = result.get("routedFrom").filter(|v| !v.is_null());
     let fallback_err = result.get("fallbackError").filter(|v| !v.is_null());
     let usage = extract_cloud_usage(result);
+    let top_quality = result.get("quality").filter(|v| !v.is_null());
 
-    if source.is_none() && routed.is_none() && fallback_err.is_none() && usage.is_none() {
+    if source.is_none()
+        && routed.is_none()
+        && fallback_err.is_none()
+        && usage.is_none()
+        && top_quality.is_none()
+    {
         return base_meta.cloned();
     }
 
@@ -2621,6 +3000,9 @@ fn merge_inference_metadata(
         }
         None => serde_json::Map::new(),
     };
+    if let Some(q) = top_quality {
+        obj.entry("quality".to_string()).or_insert_with(|| q.clone());
+    }
     if let Some(v) = source {
         obj.entry("inferenceSource".to_string())
             .or_insert_with(|| v.clone());

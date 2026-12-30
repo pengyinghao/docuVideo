@@ -31,6 +31,8 @@ interface WorkbenchPageProps {
   redoCount: number
   isTauri?: boolean
   modelStatus?: ModelStatusSummary | null
+  fullFidelity?: boolean
+  onToggleFullFidelity?: (next: boolean) => void
   onGoSettings?: () => void
   onGenerateScriptCandidates?: (
     segmentId: string,
@@ -106,6 +108,8 @@ export function WorkbenchPage({
   redoCount,
   isTauri = false,
   modelStatus = null,
+  fullFidelity = false,
+  onToggleFullFidelity,
   onGoSettings,
   onGenerateScriptCandidates,
   onGenerateSegmentVoice,
@@ -150,6 +154,7 @@ export function WorkbenchPage({
     narrationVolume,
     originalVolume,
     originalMuted,
+    fullFidelity,
     onActiveClipChange: (id) => setActiveChapterId(id),
   })
 
@@ -160,8 +165,8 @@ export function WorkbenchPage({
   }, [chapters, activeChapterId])
 
   const edlTotals = React.useMemo(
-    () => getEdlTotals(chapters, player.sourceDurationSec),
-    [chapters, player.sourceDurationSec]
+    () => getEdlTotals(chapters, player.sourceDurationSec, fullFidelity),
+    [chapters, player.sourceDurationSec, fullFidelity]
   )
 
   const activeChapter =
@@ -241,11 +246,31 @@ export function WorkbenchPage({
         sourceTotalSec={edlTotals.sourceTotalSec}
         keptTotalSec={edlTotals.keptTotalSec}
         compressionRatio={edlTotals.compressionRatio}
+        fullFidelity={fullFidelity}
+        onToggleFullFidelity={onToggleFullFidelity}
         isPlaying={player.isPlaying}
         onTitleChange={setTitle}
         onTogglePreview={handleTogglePreview}
         onGoExport={onGoExport}
       />
+
+      {fullFidelity && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#8fd5c4] bg-[#edf9f4] px-4 py-2 text-xs text-[#0b6b5c]">
+          <span>
+            当前为<strong>完全保真模式</strong>：预览与导出将保留全部源画面（共{' '}
+            {Math.round(edlTotals.sourceTotalSec)} 秒，临时忽略删减、裁边、重排与单段变速）。原有编辑方案已安全保留，关闭开关后立即恢复。
+          </span>
+          {onToggleFullFidelity && (
+            <button
+              type="button"
+              onClick={() => onToggleFullFidelity(false)}
+              className="cursor-pointer rounded-md border border-[#8fd5c4] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#0b6b5c] hover:bg-[#e1f5ee]"
+            >
+              恢复剪辑方案
+            </button>
+          )}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
         <ChaptersPanel

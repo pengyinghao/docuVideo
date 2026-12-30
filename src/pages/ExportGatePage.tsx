@@ -14,14 +14,16 @@ import {
   ExportProgressCard,
 } from '@/components/features/export/ExportOutputSection'
 import type {
+  BudgetSummary,
   ExportOptionsInput,
   ExportQualityReport,
   ExportRecord,
   PublishMetadataInput,
   UpdateExportMetadataInput,
 } from '@/lib/tauriBindings'
+import { getEdlTotals } from '@/lib/edl'
 import { EXPORT_QUALITY_PRESET_MAP, type ExportQualityPreset } from '@/lib/tauriMappers'
-import { computeCutStats, detectDeAiFlags } from '@/lib/workbench'
+import { detectDeAiFlags } from '@/lib/workbench'
 import type { BatchTaskItem, PublishStatus, WorkbenchChapter, WorkbenchScriptLine } from '@/types/app'
 
 interface ExportGatePageProps {
@@ -37,6 +39,8 @@ interface ExportGatePageProps {
   exportResolution: string
   exportSpeed?: number
   exportVertical?: boolean
+  fullFidelity?: boolean
+  sourceDurationSec?: number
   bgmPath?: string
   bgmVolume?: number
   bgmFadeSec?: number
@@ -47,13 +51,16 @@ interface ExportGatePageProps {
   exportQualityPreset?: ExportQualityPreset
   exportsList?: ExportRecord[]
   exportQuality?: ExportQualityReport | null
+  budgetSummary?: BudgetSummary | null
   batchTasks?: BatchTaskItem[]
   isTauri?: boolean
   onRefreshQuality?: () => void
+  onRunSubtitleCheck?: () => Promise<void>
   onPickFile?: (kind: 'video' | 'audio' | 'image') => Promise<string | null>
   onUpdateExportOptions?: (patch: {
     exportSpeed?: number
     exportVertical?: boolean
+    fullFidelity?: boolean
     bgmPath?: string
     bgmVolume?: number
     bgmFadeSec?: number
@@ -71,6 +78,8 @@ interface ExportGatePageProps {
   onChangeResolution: (val: string) => void
   onGoTasks: () => void
   onGoAssets?: () => void
+  onGoWorkbench?: () => void
+  onGoSettings?: () => void
   onNotify: (msg: string) => void
 }
 
@@ -87,6 +96,8 @@ export function ExportGatePage({
   exportResolution,
   exportSpeed = 1.0,
   exportVertical = false,
+  fullFidelity = false,
+  sourceDurationSec,
   bgmPath = '',
   bgmVolume = 0.15,
   bgmFadeSec = 0,
@@ -97,9 +108,11 @@ export function ExportGatePage({
   exportQualityPreset = 'balanced',
   exportsList = [],
   exportQuality = null,
+  budgetSummary = null,
   batchTasks = [],
   isTauri = false,
   onRefreshQuality,
+  onRunSubtitleCheck,
   onPickFile,
   onUpdateExportOptions,
   onConfirmExport,
@@ -107,6 +120,8 @@ export function ExportGatePage({
   onChangeResolution,
   onGoTasks,
   onGoAssets,
+  onGoWorkbench,
+  onGoSettings,
   onNotify,
 }: ExportGatePageProps) {
   const latestExport = exportsList[0]
@@ -114,9 +129,77 @@ export function ExportGatePage({
   const materialBlocked =
     rightsGateEnabled &&
     (materialRightsStatus === 'unknown' || materialRightsStatus === 'restricted')
-  const hardBlocked = materialBlocked || bgmBlocked
-  const blockReason = bgmBlocked
-    ? '已选择背景音乐 (BGM)，必须勾选确认「拥有合法使用/分发授权」后才能提交导出（RIGHTS_BLOCKED）。'
+  const budgetOver = Boolean(
+    budgetSummary &&
+      budgetSummary.monthlyBudgetLimit > 0 &&
+      budgetSummary.monthlyUsed + budgetSummary.monthlyReserved >
+        budgetSummary.monthlyBudgetLimit + 1e-6
+  )
+  const qualityBlockers = React.useMemo(() => {
+    if (!isTauri) return []
+    const list: string[] = []
+    if (!exportQuality) {
+      list.push('尚未加载实测质量报告，请点击「刷新质检状态」')
+      return list
+    }
+    if (!exportQuality.originalityChecked) {
+      list.push('尚未检测到已保存的解说文案（原创性未检测），请先在工作台保存文案')
+    }
+    if (!exportQuality.subtitleSyncChecked || exportQuality.subtitleSyncMaxErrorMs === null) {
+      list.push('尚未执行字幕同步检测（ASR 强制对齐），请点击「执行字幕对齐检测」')
+    } else {
+      if (exportQuality.subtitleSyncMaxErrorMs > 300) {
+        list.push(
+          `字幕同步最大误差 ${Math.round(exportQuality.subtitleSyncMaxErrorMs)}ms 超过硬门禁阈值 300ms`
+        )
+      }
+      if (exportQuality.subtitleSyncCrossSegment !== false) {
+        list.push('字幕存在跨剪辑段问题或尚未核验')
+      }
+      if (exportQuality.subtitleSyncOverlap !== false) {
+        list.push('字幕存在时间重叠问题或尚未核验')
+      }
+    }
+    return list
+  }, [isTauri, exportQuality])
+  const softWarnings = React.useMemo(() => {
+    if (!isTauri || !exportQuality) return []
+    const list: string[] = []
+    if (exportQuality.deAiHitCount > 0) {
+      list.push(`去 AI 味命中 ${exportQuality.deAiHitCount} 处套话，建议返回工作台修改`)
+    }
+    if (exportQuality.naturalnessScore === null) {
+      list.push('配音自然度未检测，请确认已人工试听')
+    } else if (exportQuality.naturalnessScore < 70) {
+      list.push(`配音自然度评分偏低（${exportQuality.naturalnessScore.toFixed(1)} 分）`)
+    }
+    if ((exportQuality.subtitleFallbackCount ?? 0) > 0) {
+      list.push(`有 ${exportQuality.subtitleFallbackCount} 条字幕依赖时长分摊回退，建议复核`)
+    }
+    return list
+  }, [isTauri, exportQuality])
+  const qualityHardBlocked = isTauri && qualityBlockers.length > 0
+  const hardBlocked = materialBlocked || bgmBlocked || budgetOver || qualityHardBlocked
+  const blockReason = materialBlocked
+    ? '当前素材权利状态为 UNKNOWN / RESTRICTED，硬门禁禁止导出，请先前往素材中心补充授权。'
+    : bgmBlocked
+      ? '已选择背景音乐 (BGM)，必须勾选确认「拥有合法使用/分发授权」后才能提交导出（RIGHTS_BLOCKED）。'
+      : budgetOver
+        ? '当前月度预算已超限，请前往系统设置调整额度或释放队列预留后再导出（BUDGET_BLOCKED）。'
+        : qualityHardBlocked
+          ? '实测质量门禁未通过（QUALITY_BLOCKED），请先完成下方阻断项检测或修复。'
+          : undefined
+  const rightsStatusLabel = materialBlocked
+    ? materialRightsStatus.toUpperCase()
+    : bgmBlocked
+      ? 'BGM 未授权'
+      : budgetOver
+        ? 'BUDGET_BLOCKED'
+        : qualityHardBlocked
+          ? 'QUALITY_BLOCKED'
+          : '通过'
+  const budgetLabel = budgetSummary
+    ? `月度预算：已用 $${budgetSummary.monthlyUsed.toFixed(2)} + 预留 $${budgetSummary.monthlyReserved.toFixed(2)} / 上限 $${budgetSummary.monthlyBudgetLimit.toFixed(2)}`
     : undefined
   const [publishTitle, setPublishTitle] = React.useState(
     latestExport?.title || episodeTitle || projectName
@@ -141,6 +224,9 @@ export function ExportGatePage({
   const [savingMeta, setSavingMeta] = React.useState(false)
   const [gateOpen, setGateOpen] = React.useState(false)
   const [gateConfirmed, setGateConfirmed] = React.useState(false)
+  const [planConfirmed, setPlanConfirmed] = React.useState(false)
+  const [qualityApproved, setQualityApproved] = React.useState(false)
+  const [checkingQuality, setCheckingQuality] = React.useState(false)
   const activeExportTask = latestExport?.taskId
     ? batchTasks.find((t) => t.id === latestExport.taskId)
     : undefined
@@ -169,7 +255,10 @@ export function ExportGatePage({
     () => chapters.filter((c) => c.status === 'keep'),
     [chapters]
   )
-  const cutStats = React.useMemo(() => computeCutStats(chapters), [chapters])
+  const cutStats = React.useMemo(
+    () => getEdlTotals(chapters, sourceDurationSec, fullFidelity),
+    [chapters, sourceDurationSec, fullFidelity]
+  )
   const deAiHitCount = React.useMemo(() => {
     const texts = keptChapters.some((c) => c.scriptText)
       ? keptChapters.map((c) => c.scriptText ?? '')
@@ -199,6 +288,10 @@ export function ExportGatePage({
     return {
       speed: exportSpeed,
       vertical: exportVertical,
+      fullFidelity,
+      planConfirmed,
+      budgetApproved: !budgetOver,
+      qualityApproved,
       loudnessNorm: exportLoudnessNorm,
       bgmDucking: exportBgmDucking,
       encoder: exportEncoder,
@@ -229,6 +322,12 @@ export function ExportGatePage({
     }).finally(() => setSavingMeta(false))
   }
 
+  const handleRunSubtitleCheck = () => {
+    if (!onRunSubtitleCheck || checkingQuality) return
+    setCheckingQuality(true)
+    void onRunSubtitleCheck().finally(() => setCheckingQuality(false))
+  }
+
   const handleConfirmRights = () => {
     if (bgmBlocked) {
       onNotify('请先勾选确认背景音乐使用授权，或清除 BGM 后再导出')
@@ -236,6 +335,22 @@ export function ExportGatePage({
     }
     if (materialBlocked) {
       onNotify('当前素材权利状态为 UNKNOWN / RESTRICTED，硬门禁禁止导出，请先前往素材中心补充授权')
+      return
+    }
+    if (budgetOver) {
+      onNotify('当前月度预算已超限，请先前往系统设置调整预算额度')
+      return
+    }
+    if (qualityHardBlocked) {
+      onNotify('质量硬门禁未通过，请先完成文案保存与字幕对齐检测')
+      return
+    }
+    if (!planConfirmed) {
+      onNotify('请先勾选确认剪辑方案与预计成片时长（planConfirmed）')
+      return
+    }
+    if (!qualityApproved) {
+      onNotify('请先复核质量报告并勾选确认允许导出（quality.approved）')
       return
     }
     const run = async () => {
@@ -272,6 +387,7 @@ export function ExportGatePage({
             keptTotalSec={cutStats.keptTotalSec}
             exportSpeed={exportSpeed}
             exportVertical={exportVertical}
+            fullFidelity={fullFidelity}
           />
           <QualityChecklistCard
             sourceTotalSec={cutStats.sourceTotalSec}
@@ -287,6 +403,7 @@ export function ExportGatePage({
             subtitleFallbackCount={exportQuality?.subtitleFallbackCount ?? null}
             exportSpeed={exportSpeed}
             exportVertical={exportVertical}
+            fullFidelity={fullFidelity}
             bgmEnabled={Boolean(bgmPath.trim())}
             bgmApproved={bgmApproved}
             loudnessNorm={exportLoudnessNorm}
@@ -307,6 +424,7 @@ export function ExportGatePage({
             publishStatus={publishStatus}
             exportSpeed={exportSpeed}
             exportVertical={exportVertical}
+            fullFidelity={fullFidelity}
             bgmPath={bgmPath}
             bgmVolume={bgmVolume}
             bgmFadeSec={bgmFadeSec}
@@ -326,6 +444,7 @@ export function ExportGatePage({
             onChangePublishStatus={setPublishStatus}
             onChangeExportSpeed={(val) => onUpdateExportOptions?.({ exportSpeed: val })}
             onChangeExportVertical={(val) => onUpdateExportOptions?.({ exportVertical: val })}
+            onChangeFullFidelity={(val) => onUpdateExportOptions?.({ fullFidelity: val })}
             onChangeBgmPath={(val) => onUpdateExportOptions?.({ bgmPath: val })}
             onChangeBgmVolume={(val) => onUpdateExportOptions?.({ bgmVolume: val })}
             onChangeBgmFadeSec={(val) => onUpdateExportOptions?.({ bgmFadeSec: val })}
@@ -343,11 +462,25 @@ export function ExportGatePage({
             confirmed={gateConfirmed}
             hardBlocked={hardBlocked}
             blockReason={blockReason}
-            rightsStatusLabel={bgmBlocked ? 'BGM 未授权' : materialRightsStatus.toUpperCase()}
+            blockers={qualityBlockers}
+            softWarnings={softWarnings}
+            rightsStatusLabel={rightsStatusLabel}
+            planConfirmed={planConfirmed}
+            qualityApproved={qualityApproved}
+            canConfirmQuality={!qualityHardBlocked}
+            budgetLabel={budgetLabel}
+            budgetOver={budgetOver}
+            checkingQuality={checkingQuality}
             dialogOpen={gateOpen}
             onDialogOpenChange={setGateOpen}
+            onChangePlanConfirmed={setPlanConfirmed}
+            onChangeQualityApproved={setQualityApproved}
+            onRefreshQuality={onRefreshQuality}
+            onRunSubtitleCheck={isTauri && onRunSubtitleCheck ? handleRunSubtitleCheck : undefined}
             onConfirm={handleConfirmRights}
-            onGoFixRights={bgmBlocked ? undefined : onGoAssets}
+            onGoFixRights={materialBlocked ? onGoAssets : undefined}
+            onGoWorkbench={onGoWorkbench}
+            onGoSettings={onGoSettings}
           />
         </div>
 

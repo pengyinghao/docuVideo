@@ -94,7 +94,68 @@ export function recomputeEdl(chapters: WorkbenchChapter[]): WorkbenchChapter[] {
   })
 }
 
-export function getKeepClips(chapters: WorkbenchChapter[]): KeepClipSlice[] {
+export function buildFullFidelityClip(
+  chapters: WorkbenchChapter[],
+  mediaDurationSec?: number
+): KeepClipSlice | null {
+  const maxSrcOut = chapters.reduce((acc, ch) => Math.max(acc, ch.srcOut), 0)
+  const sumAll = roundSec(chapters.reduce((acc, ch) => acc + getClipDuration(ch), 0))
+  const fullDur = roundSec(
+    Math.max(mediaDurationSec && mediaDurationSec > 0 ? mediaDurationSec : maxSrcOut, sumAll, 0)
+  )
+  if (fullDur <= 0) return null
+  const template = chapters[0]
+  const syntheticChapter: WorkbenchChapter = template
+    ? {
+        ...template,
+        id: 'full-source',
+        title: '完整源画面（完全保真）',
+        range: `00:00-${formatMmSs(fullDur)}`,
+        srcIn: 0,
+        srcOut: fullDur,
+        timelineStart: 0,
+        speed: 1,
+        status: 'keep',
+        estimatedSavedSec: 0,
+      }
+    : {
+        id: 'full-source',
+        title: '完整源画面（完全保真）',
+        range: `00:00-${formatMmSs(fullDur)}`,
+        srcIn: 0,
+        srcOut: fullDur,
+        timelineStart: 0,
+        speed: 1,
+        status: 'keep',
+        thumbnail: '',
+        sceneSummary: '完全保真模式：保留全部源画面，不删减、不重排、不变速。',
+        reasonType: 'keep',
+        reason: '完全保真',
+        confidence: 100,
+        estimatedSavedSec: 0,
+      }
+  return {
+    chapter: syntheticChapter,
+    index: 0,
+    srcIn: 0,
+    srcOut: fullDur,
+    speed: 1,
+    rawDuration: fullDur,
+    duration: fullDur,
+    timelineStart: 0,
+    timelineEnd: fullDur,
+  }
+}
+
+export function getKeepClips(
+  chapters: WorkbenchChapter[],
+  fullFidelity = false,
+  mediaDurationSec?: number
+): KeepClipSlice[] {
+  if (fullFidelity) {
+    const full = buildFullFidelityClip(chapters, mediaDurationSec)
+    return full ? [full] : []
+  }
   const slices: KeepClipSlice[] = []
   let cursor = 0
   chapters.forEach((chapter) => {
@@ -123,27 +184,39 @@ export function getKeepClips(chapters: WorkbenchChapter[]): KeepClipSlice[] {
 
 export function getEdlTotals(
   chapters: WorkbenchChapter[],
-  mediaDurationSec?: number
+  mediaDurationSec?: number,
+  fullFidelity = false
 ): EdlTotals {
   const sumAllClips = roundSec(
     chapters.reduce((acc, ch) => acc + getClipDuration(ch), 0)
-  )
-  const keptTotalSec = roundSec(
-    chapters
-      .filter((ch) => ch.status === 'keep')
-      .reduce((acc, ch) => acc + getClipOutputDuration(ch), 0)
   )
   const maxSrcOut = chapters.reduce((acc, ch) => Math.max(acc, ch.srcOut), 0)
   const sourceTotalSec = roundSec(
     Math.max(mediaDurationSec && mediaDurationSec > 0 ? mediaDurationSec : maxSrcOut, sumAllClips, 0)
   )
-  const deletedChapters = chapters.filter((ch) => ch.status === 'delete')
-  const deletedSec = roundSec(
-    deletedChapters.reduce((acc, ch) => acc + getClipDuration(ch), 0)
-  )
   const suggestedChapters = chapters.filter((ch) => ch.aiSuggestedDelete)
   const suggestedSavedSec = roundSec(
     suggestedChapters.reduce((acc, ch) => acc + getClipDuration(ch), 0)
+  )
+  if (fullFidelity) {
+    return {
+      sourceTotalSec,
+      keptTotalSec: sourceTotalSec,
+      deletedCount: 0,
+      deletedSec: 0,
+      suggestedCount: suggestedChapters.length,
+      suggestedSavedSec,
+      compressionRatio: 0,
+    }
+  }
+  const keptTotalSec = roundSec(
+    chapters
+      .filter((ch) => ch.status === 'keep')
+      .reduce((acc, ch) => acc + getClipOutputDuration(ch), 0)
+  )
+  const deletedChapters = chapters.filter((ch) => ch.status === 'delete')
+  const deletedSec = roundSec(
+    deletedChapters.reduce((acc, ch) => acc + getClipDuration(ch), 0)
   )
   // RV-06 / docs: compression ratio denominator is the full source duration so trimmed gaps count as deleted.
   const denom = sourceTotalSec > 0 ? sourceTotalSec : sumAllClips
@@ -163,9 +236,11 @@ export function getEdlTotals(
 
 export function mapTimelineToSource(
   chapters: WorkbenchChapter[],
-  timelineSec: number
+  timelineSec: number,
+  fullFidelity = false,
+  mediaDurationSec?: number
 ): TimelineHit | null {
-  const clips = getKeepClips(chapters)
+  const clips = getKeepClips(chapters, fullFidelity, mediaDurationSec)
   if (clips.length === 0) return null
   const clamped = Math.max(0, Math.min(clips[clips.length - 1].timelineEnd, timelineSec))
 

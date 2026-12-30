@@ -15,6 +15,7 @@ from .errors import SidecarError, require
 from .models import change_model, default_model, manifest, models_root, ollama_directory, ollama_imported, ollama_manifest
 from .pipeline.parallel import concurrency
 from .pipeline.providers import local_request, provider_error
+from .pipeline.style_features import VISUAL_SCHEMA, validate_visual
 from .runner import check_cancel
 
 VISION = {
@@ -43,6 +44,8 @@ def response_object(content):
 
 
 def validate_result(operation, result, model):
+    if operation == "style":
+        return validate_visual(result) | {"modelVersion": model}
     if operation == "segment":
         valid = (result.get("reasonType") in VISION["reasonType"]["enum"]
                  and all(isinstance(result.get(k), str) and result[k].strip()
@@ -59,9 +62,9 @@ def validate_result(operation, result, model):
 
 
 def inference_prompt(operation, payload):
-    require(operation in ("segment", "script") and isinstance(payload, dict),
+    require(operation in ("segment", "style", "script") and isinstance(payload, dict),
             "Invalid inference request")
-    if operation == "segment":
+    if operation in ("segment", "style"):
         frames = payload.get("frames")
         require(isinstance(frames, list) and 1 <= len(frames) <= 8, "Expected 1–8 sampled frames")
         images, times = [], []
@@ -82,6 +85,14 @@ def inference_prompt(operation, payload):
                   "缺少对照画面时不要猜测跨镜头重复。confidence 在 0 和 1 之间。原因与简述各写一句。")
         user = {"frameTimes": times, "srcIn": payload.get("srcIn"), "srcOut": payload.get("srcOut")}
         fields = VISION
+        if operation == "style":
+            system = ("按时间顺序观察参考视频抽帧。仅根据首图判断封面替代帧的文字密度 "
+                      "textDensity 与主体构图 composition。根据各图中一致可辨的口播字幕判断 "
+                      "position、lines、contrast、emphasis；区分水印、场景文字和标题。"
+                      "静态图不能证明动画效果，无法确认或各帧显著不一致的字段为 null。"
+                      "只输出属性枚举和 0–1 的 confidence，禁止转录原文。")
+            user = {"frameTimes": times, "coverFrameIndex": 0}
+            fields = VISUAL_SCHEMA
     else:
         images = []
         system = ("根据画面简述与用户备注，润色草稿或生成一到三个原创普通话口播候选。"
@@ -140,7 +151,7 @@ class OllamaBridge:
         schema = {"type": "object", "properties": fields, "required": list(fields)}
         check_cancel(cancel)
         installed = self.installed()
-        names = list(dict.fromkeys(name for name in (model, self.fallbacks[operation]) if name))
+        names = list(dict.fromkeys(name for name in (model, self.fallbacks["segment" if operation == "style" else operation]) if name))
         failure = SidecarError("MODEL_MISSING", "Download and import the requested local Ollama model")
         for name in names:
             check_cancel(cancel)

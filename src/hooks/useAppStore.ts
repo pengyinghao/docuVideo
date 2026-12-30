@@ -1141,12 +1141,48 @@ export function useAppStore() {
     }
   }
 
-  const batchQueueEpisodes = async (episodeIds: string[]) => {
+  const previewBatchQueueEpisodes = async (episodeIds: string[]) => {
+    const targets = episodes.filter((ep) => episodeIds.includes(ep.id))
+    if (targets.length === 0) return []
+    if (!isTauri) {
+      return targets.map((ep) => ({
+        episodeId: ep.id,
+        episodeLabel: ep.numberLabel,
+        title: ep.title,
+        materialId: ep.materialId ?? null,
+        materialStatus: ep.materialId ? 'ready' : null,
+        ready: Boolean(ep.materialId),
+        blockCode: ep.materialId ? null : 'MISSING_MATERIAL',
+        blockReason: ep.materialId ? null : '尚未关联素材，请先在素材中心关联或导入视频',
+        estimatedCost: 0,
+      }))
+    }
+    try {
+      return await tauriApi.previewBatchQueue({
+        projectId: activeProjectIdRef.current,
+        episodeIds,
+        kind: 'analyze',
+      })
+    } catch (err) {
+      notify(formatAppError(err, '批量入队前置校验失败'), 'error')
+      return []
+    }
+  }
+
+  const batchQueueEpisodes = async (
+    episodeIds: string[],
+    opts?: { skipBlocked?: boolean }
+  ) => {
     const targets = episodes.filter((ep) => episodeIds.includes(ep.id))
     if (targets.length === 0) return
 
     if (!isTauri) {
-      const newTasks: BatchTaskItem[] = targets.map((ep, idx) => ({
+      const readyTargets = targets.filter((ep) => Boolean(ep.materialId))
+      if (readyTargets.length === 0) {
+        notify('所选集数均未关联就绪素材，无法加入批量队列', 'warning')
+        return
+      }
+      const newTasks: BatchTaskItem[] = readyTargets.map((ep, idx) => ({
         id: `task-batch-${Date.now()}-${idx}`,
         episodeLabel: ep.numberLabel,
         projectLabel: activeCategory.name,
@@ -1154,14 +1190,14 @@ export function useAppStore() {
         statusText: '排队中',
         stage: 'vision',
         stageLabel: '画面分析',
-        modelName: 'Qwen2.5-VL 7B · MLX 4bit',
-        memoryGb: 6.8,
+        modelName: '本地默认模型',
         progress: 0,
         cost: 0,
         thumbnail: ep.thumbnail,
+        materialId: ep.materialId,
       }))
       setBatchTasks((prev) => [...newTasks, ...prev])
-      notify(`已将 ${targets.length} 集加入批量任务队列`)
+      notify(`已将 ${readyTargets.length} 集加入批量任务队列`)
       return
     }
 
@@ -1170,12 +1206,13 @@ export function useAppStore() {
         projectId: activeProjectIdRef.current,
         episodeIds,
         kind: 'analyze',
+        skipBlocked: opts?.skipBlocked,
       })
       for (const t of created) {
         rustTasksRef.current.set(t.id, t)
       }
       setBatchTasks((prev) => [...created.map(mapTaskFromRust), ...prev])
-      notify(`已为 ${created.length} 集创建排队任务（可在任务中心查看/暂停/取消）`)
+      notify(`已为 ${created.length} 集创建排队任务（待逐集审批删减与文案，失败仅重跑失败步骤）`)
     } catch (err) {
       notify(formatAppError(err, '批量入队失败'), 'error')
     }
@@ -2184,7 +2221,7 @@ export function useAppStore() {
       const target = batchTasks.find((t) => t.id === id)
       if (!target) return
       if (target.status !== 'queued' && target.status !== 'paused') {
-        notify('运行中任务暂不支持原地暂停，请先取消后重试', 'warning')
+        notify('暂停仅适用于排队中任务；运行中任务暂不支持原地暂停，请先取消后重试', 'warning')
         return
       }
       setBatchTasks((prev) =>
@@ -2201,7 +2238,7 @@ export function useAppStore() {
     }
     const raw = rustTasksRef.current.get(id)
     if (raw && raw.status !== 'queued' && raw.status !== 'paused') {
-      notify('运行中任务暂不支持原地暂停，请先取消后重试', 'warning')
+      notify('暂停仅适用于排队中任务；运行中任务暂不支持原地暂停，请先取消后重试', 'warning')
       return
     }
     const req = raw?.status === 'paused' ? tauriApi.resumeTask(id) : tauriApi.pauseTask(id)
@@ -2717,12 +2754,36 @@ export function useAppStore() {
   const refreshExportQuality = React.useCallback(async () => {
     if (!isTauri || !activeMaterialIdRef.current) return
     try {
-      const report = await tauriApi.getExportQualityReport(activeMaterialIdRef.current)
+      const [report, sum] = await Promise.all([
+        tauriApi.getExportQualityReport(activeMaterialIdRef.current),
+        tauriApi.getBudgetSummary().catch(() => null),
+      ])
       setExportQuality(report)
+      if (sum) setBudgetSummary(sum)
     } catch (err) {
       notify(formatAppError(err, '读取质检状态失败'), 'error')
     }
   }, [isTauri, notify])
+
+  const runExportSubtitleCheck = React.useCallback(async () => {
+    if (!isTauri) {
+      notify('浏览器预览模式无法执行真实 ASR 字幕对齐检测', 'info')
+      return
+    }
+    const matId = activeMaterialIdRef.current
+    if (!matId) {
+      notify('当前没有可检测的素材', 'warning')
+      return
+    }
+    try {
+      const task = await tauriApi.runExportSubtitleCheck(activeProjectIdRef.current, matId)
+      rustTasksRef.current.set(task.id, task)
+      setBatchTasks((prev) => [mapTaskFromRust(task), ...prev])
+      notify('已提交字幕对齐检测任务至队列，完成后可点击「刷新质检状态」查看实测误差')
+    } catch (err) {
+      notifyError(err, '发起字幕对齐检测失败')
+    }
+  }, [isTauri, notify, notifyError])
 
   const refreshBudgetSummary = React.useCallback(async () => {
     if (!isTauri) return
@@ -2898,6 +2959,7 @@ export function useAppStore() {
     budgetSummary,
     exportQuality,
     refreshExportQuality,
+    runExportSubtitleCheck,
     refreshBudgetSummary,
     generateScriptCandidatesForSegment,
     triggerWorkbenchAnalyze,
@@ -2965,6 +3027,7 @@ export function useAppStore() {
     updateEpisode,
     deleteEpisode,
     moveEpisodes,
+    previewBatchQueueEpisodes,
     batchQueueEpisodes,
     toggleReferenceVideo,
     addReferenceVideo,

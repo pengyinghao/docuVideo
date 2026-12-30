@@ -138,6 +138,8 @@ export const tauriApi = {
     tauriInvoke('update_episode', { input }),
   deleteEpisode: (episodeId: string): Promise<void> =>
     tauriInvoke('delete_episode', { episodeId }),
+  previewBatchQueue: (input: QueueEpisodesInput) =>
+    tauriInvoke('preview_batch_queue', { input }),
   queueEpisodes: (input: QueueEpisodesInput): Promise<TaskRecord[]> =>
     tauriInvoke('queue_episodes', { input }),
 
@@ -245,8 +247,8 @@ export const tauriApi = {
     tauriInvoke('restore_workbench_snapshot', { materialId, segments }),
   getEditSummary: (materialId: string): Promise<EditSummary> =>
     tauriInvoke('get_edit_summary', { materialId }),
-  buildEdl: (materialId: string): Promise<EdlDocument> =>
-    tauriInvoke('build_edl', { materialId }),
+  buildEdl: (materialId: string, fullFidelity?: boolean): Promise<EdlDocument> =>
+    tauriInvoke('build_edl', { materialId, ...(fullFidelity !== undefined ? { fullFidelity } : {}) }),
 
   // Scripts & Voices
   listScripts: (materialId: string): Promise<ScriptLine[]> =>
@@ -297,6 +299,8 @@ export const tauriApi = {
     tauriInvoke('get_creation_stats', projectId ? { projectId } : {}),
   getExportQualityReport: (materialId: string): Promise<ExportQualityReport> =>
     tauriInvoke('get_export_quality_report', { materialId }),
+  runExportSubtitleCheck: (projectId: string, materialId: string): Promise<TaskRecord> =>
+    tauriInvoke('run_export_subtitle_check', { projectId, materialId }),
   saveCloudApiConfig: (params: {
     baseUrl?: string
     model?: string

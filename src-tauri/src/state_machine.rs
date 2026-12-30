@@ -95,8 +95,15 @@ pub fn validate_task_transition(from: TaskStatus, to: TaskStatus) -> AppResult<(
     } else if from == TaskStatus::Running && to == TaskStatus::Paused {
         Err(AppError::new(
             crate::error::ErrorCode::InvalidTransition,
-            "运行中任务暂不支持原地暂停，请先取消后重试",
-        ))
+            "暂停仅适用于排队中任务；运行中任务暂不支持原地暂停，请先取消后重试",
+        )
+        .with_details(serde_json::json!({
+            "entity": "task",
+            "from": "running",
+            "to": "paused",
+            "policy": "pause_queued_only",
+            "fixAction": "cancel_then_retry",
+        })))
     } else {
         Err(AppError::invalid_transition(
             "task",

@@ -934,6 +934,7 @@ async fn real_sidecar_full_pipeline_e2e() {
             render_std,
             cues_for_export.clone(),
             Some(ExportOptionsInput {
+                plan_confirmed: Some(true),
                 speed: Some(1.0),
                 vertical: Some(false),
                 timing: Some("output".to_string()),
@@ -1471,6 +1472,7 @@ async fn real_sidecar_subtitle_export_style_e2e() {
                 })),
                 Some(cues.clone()),
                 Some(ExportOptionsInput {
+                    plan_confirmed: Some(true),
                     speed: Some(speed),
                     vertical: Some(vertical),
                     timing: Some(timing.to_string()),

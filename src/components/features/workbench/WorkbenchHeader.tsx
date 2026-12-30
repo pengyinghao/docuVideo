@@ -1,6 +1,6 @@
 import * as React from 'react'
-import { CheckCircle2, Eye, Pencil, Rocket } from 'lucide-react'
-import { Badge, Button, Card, Input } from '@/components/ui'
+import { CheckCircle2, Eye, Pencil, Rocket, ShieldCheck } from 'lucide-react'
+import { Badge, Button, Card, Input, Switch } from '@/components/ui'
 import { MediaThumb } from '@/components/shared/MediaThumb'
 import { formatMmSs } from '@/lib/workbench'
 
@@ -13,6 +13,8 @@ interface WorkbenchHeaderProps {
   sourceTotalSec: number
   keptTotalSec: number
   compressionRatio: number
+  fullFidelity?: boolean
+  onToggleFullFidelity?: (next: boolean) => void
   isPlaying: boolean
   lastSavedLabel?: string
   onTitleChange: (val: string) => void
@@ -29,6 +31,8 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
   sourceTotalSec,
   keptTotalSec,
   compressionRatio,
+  fullFidelity = false,
+  onToggleFullFidelity,
   isPlaying,
   lastSavedLabel,
   onTitleChange,
@@ -91,14 +95,33 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
             </span>
             <span className="text-[#c7ddd3]">|</span>
             <span className="font-semibold text-[#0b6b5c]">
-              原片 {formatMmSs(sourceTotalSec)} → 删减后 {formatMmSs(keptTotalSec)}（压缩{' '}
-              {compressionRatio}%）
+              {fullFidelity
+                ? `完全保真：原片 ${formatMmSs(sourceTotalSec)} → 预计成片 ${formatMmSs(keptTotalSec)}（保留全部源画面）`
+                : `原片 ${formatMmSs(sourceTotalSec)} → 删减后 ${formatMmSs(keptTotalSec)}（压缩 ${compressionRatio}%）`}
             </span>
           </div>
         </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-2.5">
+        {onToggleFullFidelity && (
+          <label
+            className={`inline-flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              fullFidelity
+                ? 'border-[#0e9f8a] bg-[#e6f7f2] text-[#0b6b5c]'
+                : 'border-[#d7e6df] bg-[#f8fcfb] text-[#46616e]'
+            }`}
+            title="开启后忽略删减、裁边、重排与单段变速，导出完整源画面；关闭后恢复原有编辑方案，不丢失编辑数据。"
+          >
+            <ShieldCheck className="h-3.5 w-3.5 text-[#0e9f8a]" />
+            <span>完全保真</span>
+            <Switch
+              checked={fullFidelity}
+              onCheckedChange={(checked) => onToggleFullFidelity(Boolean(checked))}
+              aria-label="完全保真（保留全部源画面，不删减）"
+            />
+          </label>
+        )}
         <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#0e9f8a] tabular-nums">
           <CheckCircle2 className="h-4 w-4" />
           {lastSavedLabel ?? '已实时同步本地数据库'}

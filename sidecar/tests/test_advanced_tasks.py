@@ -113,6 +113,7 @@ def test_advanced_export_speed_vertical_bgm_and_narration(media, source, tmp_pat
     payload["render"] = {"speed": 2, "timing": "beforeSpeed", "vertical": True, "sourceVolume": 0.2,
                          "narrationPath": str(voice), "bgmPath": str(bgm), "width": 1920, "height": 1080,
                          "bgmVolume": 0.2, "bgmFadeSec": 0.1}
+    payload["cues"][0]["text"] = "测试字幕" * 10
     payload["rights"] |= {"localSourceAudioApproved": True}
     with pytest.raises(SidecarError) as missing_rights:
         export_package(media, payload)
@@ -136,6 +137,12 @@ def test_advanced_export_speed_vertical_bgm_and_narration(media, source, tmp_pat
     assert meta["render"]["videoDuration"] == out["videoDuration"] == 1.52
     assert meta["bgm"] == {"volume": 0.2, "fadeSec": 0.1, "path": str(bgm), "rights": payload["rights"]}
     assert meta["outputDuration"] == 1.5 and meta["removedDuration"] == 1
+    readability = meta["quality"]["subtitleReadability"]
+    assert readability["status"] == "needsReview"
+    assert readability["warnings"] == [{
+        "cueIndex": 0, "startMs": 600, "endMs": 1400, "lineCount": 3,
+        "codes": ["HIGH_READING_RATE", "TOO_MANY_LINES"],
+    }]
 
 
 @pytest.fixture

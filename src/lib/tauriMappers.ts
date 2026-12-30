@@ -689,6 +689,7 @@ export function mapSettingsFromRust(
     modelCacheGb: Math.round(modelCacheGb * 10) / 10,
     exportSpeed: rust.exportSpeed ?? base.exportSpeed ?? 1.0,
     exportVertical: rust.exportVertical ?? base.exportVertical ?? false,
+    fullFidelity: rust.fullFidelity ?? base.fullFidelity ?? false,
     bgmPath: rust.bgmPath ?? base.bgmPath ?? undefined,
     bgmVolume: rust.bgmVolume ?? base.bgmVolume ?? 0.15,
     bgmFadeSec: rust.bgmFadeSec ?? base.bgmFadeSec ?? 0,
@@ -737,6 +738,7 @@ export function mapSettingsToRust(
     exportSpeed: ui.exportSpeed ?? baseRust.exportSpeed ?? 1.0,
     exportVertical:
       ui.exportVertical !== undefined ? ui.exportVertical : parsedExportRes.vertical,
+    fullFidelity: ui.fullFidelity ?? baseRust.fullFidelity ?? false,
     bgmPath: ui.bgmPath ?? null,
     bgmVolume: ui.bgmVolume ?? baseRust.bgmVolume ?? 0.15,
     bgmFadeSec: ui.bgmFadeSec ?? baseRust.bgmFadeSec ?? 0,

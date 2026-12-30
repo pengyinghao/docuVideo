@@ -1,5 +1,6 @@
 """Extract aggregate style statistics from local reference videos."""
 
+import base64
 import os
 import re
 import wave
@@ -11,6 +12,8 @@ from ..lifecycle import task_scratch
 from ..media.edl import interval_union
 from ..runner import check_cancel
 from .parallel import concurrency, ordered_analysis
+from .providers import infer_with_cancel
+from .style_features import cover_pixels, edge_fade, editing, evidence, narration, validate_visual, visual_styles
 from .script import speech_char_count
 
 SCENE_THRESHOLD = 0.30
@@ -19,21 +22,56 @@ FALLBACK_CODES = {"MODEL_MISSING", "INFERENCE_UNAVAILABLE", "MEMORY_INSUFFICIENT
 
 
 def _video_stats(media, path, info, threshold, cancel):
-    # Downscale for scene scoring, retaining the original frame cadence.
-    cuts = 0
+    duration = info["duration"]
+    timestamps = []
+    first, last = [], []
+    timestamp = None
 
-    def count_cut(line):
-        nonlocal cuts
-        if line.startswith("lavfi.scene_score="):
-            cuts += 1
+    def record(line):
+        nonlocal timestamp
+        if line.startswith("frame:"):
+            match = re.search(r"pts_time:([\d.eE+-]+)", line)
+            timestamp = float(match[1]) if match else None
+        elif timestamp is not None:
+            time = timestamp
+            if line.startswith("lavfi.scene_score=") and 0 < time < duration:
+                if float(line.split("=", 1)[1]) > threshold:
+                    timestamps.append(time)
+            elif line.startswith("lavfi.signalstats.YAVG="):
+                sample = (time, float(line.split("=", 1)[1]))
+                if time <= 2.1 and (not first or time - first[-1][0] >= 0.08):
+                    first.append(sample)
+                if time >= duration - 2.2 and (not last or time - last[-1][0] >= 0.08):
+                    last.append(sample)
 
     media.ffmpeg([
-        "-xerror", "-progress", "pipe:1", *media.local_input(path), "-map", f"0:{info['videoStreamIndex']}", "-an", "-vf",
-        f"scale=160:-2,select='gt(scene,{threshold})',"
-        "metadata=mode=print:key=lavfi.scene_score:file=-",
+        "-xerror", "-progress", "pipe:1", *media.local_input(path),
+        "-map", f"0:{info['videoStreamIndex']}", "-an", "-vf",
+        f"setpts=PTS-STARTPTS,scale=160:-2,select='gt(scene,{threshold})"
+        f"+lte(t,2.1)+gte(t,{duration - 2.2})',signalstats,"
+        "metadata=mode=print:file=-",
         "-f", "null", "-",
-    ], on_line=count_cut, cancel_event=cancel)
-    return cuts
+    ], on_line=record, cancel_event=cancel)
+    return sorted(set(timestamps)), edge_fade(first), edge_fade(last, reverse=True)
+
+
+def _cover_stats(media, path, info, cancel):
+    first_frame = media.ffmpeg([
+        "-xerror", *media.local_input(path), "-map", f"0:{info['videoStreamIndex']}",
+        "-an", "-frames:v", "1", "-vf", "scale=32:32", "-c:v", "rawvideo",
+        "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+    ], cancel_event=cancel)
+    return cover_pixels(first_frame)
+
+
+def _visual_stats(media, path, duration, provider, cancel):
+    times = [0, duration * 0.25, duration * 0.5, duration * 0.75]
+    images = media.jpegs_at(path, times, cancel)
+    result = infer_with_cancel(provider, "style", {"frames": [
+        {"time": t, "jpegBase64": base64.b64encode(images[t]).decode("ascii")} for t in times
+    ]}, cancel)
+    observation = validate_visual(result)
+    return observation | {"modelVersion": result.get("modelVersion")}, times
 
 
 def _active_audio(media, path, duration, silence_db, silence_sec, cancel):
@@ -118,26 +156,53 @@ def _speech_stats(media, path, duration, windows, provider, cancel):
         transcript = provider.transcribe(audio, cancel)
     chars = 0
     intervals = []
+    timed_cues = []
     for cue in transcript:
         count = speech_char_count(cue["text"])
         start, end = max(0, cue["start"]), min(sampled, cue["end"])
         if count and start < end:
             chars += count
             intervals.append((start, end))
-    return chars, sum(end - start for start, end in interval_union(intervals)), sampled
+            timed_cues.append((start, end, cue["text"], count))
+    lengths, rates, pauses = [], [], []
+    offset = 0
+    for first, last in windows:
+        length = round((last - first) * 16000) / 16000
+        local = [(start, end, text, count) for start, end, text, count in timed_cues
+                 if offset <= start < end <= offset + length + 1e-8]
+        for start, end, text, count in local:
+            lengths.extend(_sentence_lengths(text))
+            rates.append(count / (end - start))
+        merged = interval_union((start, end) for start, end, _, _ in local)
+        for (_, left), (right, _) in zip(merged, merged[1:]):
+            if right - left >= 0.25:
+                pauses.append({"startSec": first + left - offset, "endSec": first + right - offset,
+                               "durationSec": right - left})
+        offset += length
+    return (chars, sum(end - start for start, end in interval_union(intervals)), sampled,
+            lengths, rates, pauses)
+
+
+def _sentence_lengths(text):
+    return [count for sentence in re.split(r"[。！？.!?；;\n]+", text)
+            if (count := speech_char_count(sentence))]
 
 
 def _score(rate, ceiling):
     return round(min(100, 100 * rate / ceiling), 2)
 
 
-def analyze_style(media, payload, *, provider=None, progress=None, cancel_event=None):
+def analyze_style(media, payload, *, provider=None, visual_provider=None, progress=None, cancel_event=None):
     paths = payload.get("videoPaths")
     require(isinstance(paths, list) and 1 <= len(paths) <= 10, "videoPaths must contain 1–10 paths")
     use_model = payload.get("useModel", True)
     allow_fallback = payload.get("allowFallback", True)
     require(type(use_model) is bool and type(allow_fallback) is bool,
             "useModel and allowFallback must be booleans")
+    use_visual_model = payload.get("useVisualModel", True)
+    require(type(use_visual_model) is bool, "useVisualModel must be boolean")
+    if not use_model or not use_visual_model:
+        visual_provider = None
     sample_text = payload.get("sampleText", "")
     require(isinstance(sample_text, str) and len(sample_text) <= 20000,
             "sampleText must contain at most 20000 characters")
@@ -157,18 +222,25 @@ def analyze_style(media, payload, *, provider=None, progress=None, cancel_event=
         info = media.probe(path, cancel)
         require(info["hasVideo"], "Reference must have a playable video stream", "INVALID_MEDIA")
         duration = info["duration"]
-        cuts = _video_stats(media, path, info, scene_threshold, cancel)
+        timestamps, fade_in, fade_out = _video_stats(media, path, info, scene_threshold, cancel)
+        cuts = len(timestamps)
+        boundaries = [0, *timestamps, duration]
+        shots = [end - start for start, end in zip(boundaries, boundaries[1:])]
         advance(0.25, "Detected reference scene cuts")
         activity = (_active_audio(media, path, duration, silence_db, silence_sec, cancel)
                     if info["hasAudio"] else [])
         active = sum(last - first for first, last in activity)
         advance(0.45, "Measured reference audio activity")
-        chars, speech, fallback = None, None, None
+        chars, speech = None, None
+        fallbacks = set()
+        lengths, rates, pauses = [], [], []
         sampled, classified_active = 0, 0
         if use_model and active > 0:
             try:
                 windows = _sample_windows(duration, activity, sample_budget)
-                chars, speech, sampled = _speech_stats(media, path, duration, windows, provider, cancel)
+                chars, speech, sampled, lengths, rates, pauses = _speech_stats(
+                    media, path, duration, windows, provider, cancel,
+                )
                 sampled_active = sum(
                     max(0, min(end, last) - max(start, first))
                     for start, end in windows for first, last in activity
@@ -177,7 +249,18 @@ def analyze_style(media, payload, *, provider=None, progress=None, cancel_event=
             except SidecarError as exc:
                 if not allow_fallback or exc.code not in FALLBACK_CODES:
                     raise
-                fallback = exc.code
+                fallbacks.add(exc.code)
+        pixels = _cover_stats(media, path, info, cancel)
+        visual, times, visual_fallback = None, [], None
+        if visual_provider is not None:
+            try:
+                visual, times = _visual_stats(media, path, duration, visual_provider, cancel)
+            except SidecarError as exc:
+                if not allow_fallback or exc.code not in FALLBACK_CODES | {"INVALID_MEDIA"}:
+                    raise
+                visual_fallback = exc.code
+                fallbacks.add(exc.code)
+        subtitles, cover = visual_styles([visual] if visual else [], [pixels])
         video = {
             "durationSec": duration, "cutCount": cuts, "shotCount": cuts + 1,
             "avgShotDurationSec": duration / (cuts + 1), "hasAudioTrack": info["hasAudio"],
@@ -185,23 +268,50 @@ def analyze_style(media, payload, *, provider=None, progress=None, cancel_event=
             "speechCharsPerSec": chars / speech if speech else None,
             "speechSampledSec": sampled, "speechSampleRatio": sampled / duration,
             "speechDetected": bool(speech) if speech is not None else (False if not active else None),
+            "styleDimensions": {
+                "subtitleStyle": subtitles, "coverStyle": cover,
+                "editingStyle": editing(shots, [fade_in], [fade_out]),
+                "narrationStyle": narration(lengths, rates, pauses) | {
+                    "pauseExamples": pauses[:20],
+                },
+                "visualModelVersion": visual["modelVersion"] if visual else None,
+                "visualFrameTimesSec": times, "visualFallbackCode": visual_fallback,
+            },
             "speechEngine": "faster-whisper" if speech is not None else "missing",
         }
         advance(1, "Analyzed reference video")
-        return video, fallback, classified_active
+        measurements = (shots, fade_in, fade_out, lengths, rates, pauses, visual, pixels)
+        return video, fallbacks, classified_active, measurements
 
     def report(fraction, message):
         progress("style", fraction * 99, message)
 
     workers = concurrency("DOCUVIDEO_STYLE_CONCURRENCY", 2)
-    if use_model and os.environ.get("DOCUVIDEO_ASR_PERSISTENT", "1") == "0":
+    if visual_provider is not None or use_model and os.environ.get("DOCUVIDEO_ASR_PERSISTENT", "1") == "0":
         workers = 1
     analyzed = ordered_analysis(
         paths, workers, analyze, cancel_event=cancel_event,
         report=report if progress else None,
     )
-    videos = [video for video, _, _ in analyzed]
-    fallback_codes = {fallback for _, fallback, _ in analyzed if fallback}
+    videos = [video for video, _, _, _ in analyzed]
+    fallback_codes = set().union(*(fallbacks for _, fallbacks, _, _ in analyzed))
+    unique = {}
+    short_samples, long_samples = [], []
+    for index, (path, video) in enumerate(zip(paths, videos)):
+        unique.setdefault(Path(path).resolve(), analyzed[index][3])
+        if video["durationSec"] < 30:
+            short_samples.append(index)
+        elif video["durationSec"] > 90:
+            long_samples.append(index)
+    shots, fades_in, fades_out, sentence_lengths, rates, pauses, visuals, covers = zip(*unique.values())
+    subtitles, cover = visual_styles(list(visuals), covers)
+    warnings = []
+    if len(unique) < 3:
+        warnings.append("FEWER_THAN_3_DISTINCT_REFERENCES")
+    if short_samples:
+        warnings.append("REFERENCE_SHORTER_THAN_30_SECONDS")
+    if long_samples:
+        warnings.append("REFERENCE_LONGER_THAN_90_SECONDS")
 
     check_cancel(cancel_event)
     total = sum(video["durationSec"] for video in videos)
@@ -224,11 +334,13 @@ def analyze_style(media, payload, *, provider=None, progress=None, cancel_event=
         notes.append("语速和语音比例基于实际转写窗口，语音覆盖率以参考片总时长为分母。")
     if not asr_videos:
         notes.append("本次使用离线启发式，语音统计缺失或参考片无可检测音频。")
-    if fallback_codes:
+    if any(video["speechSec"] is None and video["activeAudioSec"] for video in videos) and use_model:
         notes.append("部分音轨的本地 ASR 不可用，已回退到音频活动统计。")
+    if any(video["styleDimensions"]["visualFallbackCode"] for video in videos):
+        notes.append("部分参考片的本地视觉模型不可用，保留首帧像素统计。")
+    notes.append("五维原始证据供人工评分。样本数量与时长提示基于文件，授权、口播可辨性和发布资格由人工复核。")
 
-    lengths = [count for sentence in re.split(r"[。！？.!?；;\n]+", sample_text)
-               if (count := speech_char_count(sentence))]
+    lengths = _sentence_lengths(sample_text)
     sample_stats = {"charCount": sum(lengths), "sentenceCount": len(lengths),
                     "avgSentenceChars": sum(lengths) / len(lengths) if lengths else None}
     return {"styleProfile": {
@@ -245,13 +357,30 @@ def analyze_style(media, payload, *, provider=None, progress=None, cancel_event=
             "speechCoverageRatio": evaluated / total,
             "speechSampledSec": reviewed, "speechSampleRatio": reviewed / total,
             "unclassifiedActiveAudioRatio": max(
-                0, active - sum(classified for _, _, classified in analyzed)
+                0, active - sum(classified for _, _, classified, _ in analyzed)
             ) / total,
             "narrationRatio": None, "ambientRatio": None, "musicRatio": None,
             "subtitles": "missing", "visualStyle": "missing", "sceneThreshold": scene_threshold,
             "silenceDb": silence_db, "silenceMinSec": silence_sec,
             "sampleTextStats": sample_stats if "sampleText" in payload else None,
             "videos": videos,
+            "styleDimensions": {
+                "subtitleStyle": subtitles, "coverStyle": cover,
+                "editingStyle": editing([shot for video_shots in shots for shot in video_shots],
+                                        fades_in, fades_out),
+                "narrationStyle": narration([length for group in sentence_lengths for length in group],
+                                            [rate for group in rates for rate in group],
+                                            [pause for group in pauses for pause in group]),
+                "audioStyle": evidence("unavailable", "no-audio-role-classifier", 0) | {
+                    "narrationRatio": None, "ambientRatio": None, "musicRatio": None,
+                    "activeAudioRatio": active / total,
+                    "activityEvidence": evidence("ffmpeg-heuristic", "silencedetect", 0.55),
+                    "note": "ASR can include dialogue. Audio activity does not identify audio roles.",
+                },
+                "sampleCount": len(unique), "sampleSufficient": len(unique) >= 3,
+                "shortSampleIndices": short_samples, "longSampleIndices": long_samples,
+                "warnings": warnings,
+            },
         },
         "confidence": round(0.55 + 0.20 * reviewed / total, 2),
         "fallbackCodes": sorted(fallback_codes), "notes": notes,

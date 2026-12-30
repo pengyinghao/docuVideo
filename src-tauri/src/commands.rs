@@ -150,6 +150,14 @@ pub fn delete_episode(state: State<'_, AppState>, episode_id: String) -> AppResu
 }
 
 #[tauri::command]
+pub fn preview_batch_queue(
+    state: State<'_, AppState>,
+    input: QueueEpisodesInput,
+) -> AppResult<Vec<crate::models::BatchEpisodeCheck>> {
+    state.repo.preview_batch_queue(&input)
+}
+
+#[tauri::command]
 pub fn queue_episodes(
     state: State<'_, AppState>,
     input: QueueEpisodesInput,
@@ -632,8 +640,17 @@ pub fn get_edit_summary(
 }
 
 #[tauri::command]
-pub fn build_edl(state: State<'_, AppState>, material_id: String) -> AppResult<EdlDocument> {
-    build_edl_for_material(&state.repo, &material_id)
+pub fn build_edl(
+    state: State<'_, AppState>,
+    material_id: String,
+    full_fidelity: Option<bool>,
+) -> AppResult<EdlDocument> {
+    match full_fidelity {
+        Some(ff) => {
+            crate::edl::build_edl_for_material_with_fidelity(&state.repo, &material_id, ff)
+        }
+        None => build_edl_for_material(&state.repo, &material_id),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -849,6 +866,18 @@ pub fn get_export_quality_report(
     material_id: String,
 ) -> AppResult<crate::models::ExportQualityReport> {
     state.repo.get_export_quality_report(&material_id)
+}
+
+#[tauri::command]
+pub async fn run_export_subtitle_check(
+    state: State<'_, AppState>,
+    project_id: String,
+    material_id: String,
+) -> AppResult<TaskRecord> {
+    state
+        .executor
+        .run_export_subtitle_check(&project_id, &material_id)
+        .await
 }
 
 #[tauri::command]

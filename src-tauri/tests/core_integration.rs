@@ -1012,7 +1012,45 @@ fn test_batch_queue_episodes_and_export_publish_metadata() {
     let emitter = Arc::new(RecordingEmitter::new());
     let tasks = TaskService::new(repo.clone(), emitter);
 
-    // Batch queue selected episodes in cat-truck
+    // Batch queue selected episodes in cat-truck: ep-28's material is still crawling (not ready),
+    // so strict queueing MUST reject and report structured `blocked` details.
+    let blocked_err = repo
+        .queue_episodes(QueueEpisodesInput {
+            project_id: Some("proj-batie".to_string()),
+            category_id: None,
+            episode_ids: Some(vec!["ep-27".to_string(), "ep-28".to_string()]),
+            kind: Some(TaskKind::Analyze),
+            stage: None,
+            model_used: None,
+            estimated_cost: None,
+            skip_blocked: None,
+        })
+        .unwrap_err();
+    assert_eq!(blocked_err.code, ErrorCode::ValidationError);
+    let blocked_list = blocked_err.details.unwrap()["blocked"].as_array().cloned().unwrap();
+    assert_eq!(blocked_list.len(), 1);
+    assert_eq!(blocked_list[0]["episodeId"], "ep-28");
+    assert_eq!(blocked_list[0]["blockCode"], "MISSING_MATERIAL");
+
+    // preview_batch_queue reports exact readiness per episode
+    let checks = repo
+        .preview_batch_queue(&QueueEpisodesInput {
+            project_id: Some("proj-batie".to_string()),
+            category_id: None,
+            episode_ids: Some(vec!["ep-27".to_string(), "ep-28".to_string()]),
+            kind: Some(TaskKind::Analyze),
+            stage: None,
+            model_used: None,
+            estimated_cost: Some(0.25),
+            skip_blocked: None,
+        })
+        .unwrap();
+    assert_eq!(checks.len(), 2);
+    assert!(checks[0].ready);
+    assert!(!checks[1].ready);
+    assert_eq!(checks[0].estimated_cost, 0.25);
+
+    // With skip_blocked=true, only ready ep-27 is queued, with no obsolete hardcoded model string.
     let queued = repo
         .queue_episodes(QueueEpisodesInput {
             project_id: Some("proj-batie".to_string()),
@@ -1021,11 +1059,21 @@ fn test_batch_queue_episodes_and_export_publish_metadata() {
             kind: Some(TaskKind::Analyze),
             stage: None,
             model_used: None,
+            estimated_cost: Some(0.0),
+            skip_blocked: Some(true),
         })
         .unwrap();
-    assert_eq!(queued.len(), 2);
-    assert!(queued.iter().all(|t| t.status == TaskStatus::Queued));
-    assert!(queued.iter().all(|t| t.payload["batch"] == true));
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].status, TaskStatus::Queued);
+    assert_eq!(queued[0].payload["batch"], true);
+    assert_eq!(queued[0].payload["episodeId"], "ep-27");
+    assert_eq!(queued[0].payload["materialId"], "mat-batie-27");
+    assert_eq!(queued[0].payload["requiresApproval"], true);
+    assert_eq!(queued[0].payload["failedOnlyRetry"], true);
+    assert_ne!(
+        queued[0].model_used.as_deref().unwrap_or(""),
+        "Qwen2.5-VL-7B-Instruct · MLX 4-bit"
+    );
 
     // Verify queued batch task integrates with honest pause/resume/cancel/retry lifecycle
     let first_id = queued[0].id.clone();
@@ -2694,6 +2742,17 @@ async fn test_in03_ed03_and_style_training_with_stub_sidecar() {
     assert_eq!(parsed.duration_sec, Some(612.0));
     assert_eq!(parsed.rights_status, "cc");
 
+    let verified_quality = || {
+        serde_json::json!({
+            "approved": true,
+            "subtitleSync": {
+                "maxErrorMs": 80.0,
+                "crossSegment": false,
+                "overlap": false,
+            }
+        })
+    };
+
     // ED-03 BGM unapproved -> RIGHTS_BLOCKED
     let blocked_err = exec
         .start_export_task(
@@ -2701,10 +2760,11 @@ async fn test_in03_ed03_and_style_training_with_stub_sidecar() {
             "mat-batie-27",
             Some(tmp.path().to_str().unwrap()),
             None,
-            None,
+            Some(verified_quality()),
             None,
             None,
             Some(ExportOptionsInput {
+                plan_confirmed: Some(true),
                 speed: Some(1.25),
                 vertical: Some(true),
                 bgm_path: Some(sample_bgm.display().to_string()),
@@ -2725,10 +2785,11 @@ async fn test_in03_ed03_and_style_training_with_stub_sidecar() {
             "mat-batie-27",
             Some(tmp.path().to_str().unwrap()),
             None,
-            None,
+            Some(verified_quality()),
             None,
             None,
             Some(ExportOptionsInput {
+                plan_confirmed: Some(true),
                 speed: Some(1.25),
                 vertical: Some(true),
                 bgm_path: Some(sample_bgm.display().to_string()),
@@ -2764,10 +2825,11 @@ async fn test_in03_ed03_and_style_training_with_stub_sidecar() {
             "mat-batie-27",
             Some(tmp.path().to_str().unwrap()),
             None,
-            None,
+            Some(verified_quality()),
             None,
             None,
             Some(ExportOptionsInput {
+                plan_confirmed: Some(true),
                 speed: Some(0.8),
                 vertical: Some(false),
                 ..Default::default()
@@ -3568,6 +3630,17 @@ async fn export_advanced_options_loudness_ducking_encoder_passthrough_and_valida
     let exec = TaskExecutor::new(repo.clone(), tasks, data_tmp.path().to_path_buf(), "tok".to_string())
         .with_base_url(&base_url);
 
+    let verified_quality = || {
+        serde_json::json!({
+            "approved": true,
+            "subtitleSync": {
+                "maxErrorMs": 50.0,
+                "crossSegment": false,
+                "overlap": false,
+            }
+        })
+    };
+
     // Reject invalid encoder override in start_export_task
     let bad_enc = exec
         .start_export_task(
@@ -3575,10 +3648,11 @@ async fn export_advanced_options_loudness_ducking_encoder_passthrough_and_valida
             "mat-batie-27",
             Some(data_tmp.path().to_str().unwrap()),
             None,
-            None,
+            Some(verified_quality()),
             None,
             None,
             Some(ExportOptionsInput {
+                plan_confirmed: Some(true),
                 encoder: Some("invalid_codec".to_string()),
                 ..Default::default()
             }),
@@ -3594,10 +3668,13 @@ async fn export_advanced_options_loudness_ducking_encoder_passthrough_and_valida
             "mat-batie-27",
             Some(data_tmp.path().to_str().unwrap()),
             None,
+            Some(verified_quality()),
             None,
             None,
-            None,
-            Some(ExportOptionsInput::default()),
+            Some(ExportOptionsInput {
+                plan_confirmed: Some(true),
+                ..Default::default()
+            }),
         )
         .await
         .unwrap();
@@ -3613,10 +3690,11 @@ async fn export_advanced_options_loudness_ducking_encoder_passthrough_and_valida
             "mat-batie-27",
             Some(data_tmp.path().to_str().unwrap()),
             None,
-            None,
+            Some(verified_quality()),
             None,
             None,
             Some(ExportOptionsInput {
+                plan_confirmed: Some(true),
                 loudness_norm: Some(true),
                 bgm_ducking: Some(false),
                 encoder: Some("libx264".to_string()),
@@ -4075,4 +4153,303 @@ fn prune_peaks_cache_evicts_oldest_by_count_and_bytes() {
     assert_eq!(removed_bytes, 1);
     assert!(!peaks_dir.join("mat-2.json").exists());
     assert!(peaks_dir.join("mat-3.json").exists());
+}
+
+#[tokio::test]
+async fn test_full_fidelity_edl_persistence_rollback_and_real_export_gates() {
+    use docuvideo_lib::edl::{
+        build_edl_for_material, build_edl_for_material_with_fidelity, build_sidecar_edl_payload,
+    };
+    use docuvideo_lib::models::{ExportOptionsInput, SegmentStatus};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (data_tmp, repo) = setup_seeded_repo();
+    let emitter = Arc::new(RecordingEmitter::new());
+    let tasks = TaskService::new(repo.clone(), emitter);
+
+    // 1) Make an edit (delete seg-27-2) and capture standard summary/EDL
+    let before_segs = repo.list_workbench_segments("mat-batie-27").unwrap();
+    let target_seg = before_segs[1].id.clone();
+    repo.set_segment_status(&target_seg, SegmentStatus::Delete)
+        .unwrap();
+    let edited_edl = build_edl_for_material(&repo, "mat-batie-27").unwrap();
+    assert!(edited_edl.deleted_duration_sec > 0.0);
+    assert!(edited_edl.edited_duration_sec < edited_edl.original_duration_sec);
+
+    // 2) Enable fullFidelity in settings (persists in SQLite)
+    let mut s = repo.get_settings().unwrap();
+    assert!(!s.full_fidelity);
+    s.full_fidelity = true;
+    repo.update_settings(s).unwrap();
+    assert!(repo.get_settings().unwrap().full_fidelity);
+
+    let ff_edl = build_edl_for_material(&repo, "mat-batie-27").unwrap();
+    assert_eq!(ff_edl.edited_duration_sec, ff_edl.original_duration_sec);
+    assert_eq!(ff_edl.deleted_duration_sec, 0.0);
+    assert_eq!(ff_edl.compression_ratio, 0.0);
+    assert_eq!(ff_edl.clips.len(), 1);
+    assert_eq!(ff_edl.clips[0].segment_id, "full-source");
+    let ff_summary = repo.get_edit_summary("mat-batie-27").unwrap();
+    assert_eq!(ff_summary.deleted_duration_sec, 0.0);
+    assert_eq!(ff_summary.edited_duration_sec, ff_summary.original_duration_sec);
+    let sidecar_ff = build_sidecar_edl_payload(&ff_edl, true);
+    assert_eq!(sidecar_ff["fullFidelity"], true);
+
+    // 3) Toggle fullFidelity back off -> exact original edits restored without data loss
+    let mut s2 = repo.get_settings().unwrap();
+    s2.full_fidelity = false;
+    repo.update_settings(s2).unwrap();
+    let restored_edl = build_edl_for_material(&repo, "mat-batie-27").unwrap();
+    assert_eq!(
+        restored_edl.edited_duration_sec,
+        edited_edl.edited_duration_sec
+    );
+    assert_eq!(
+        restored_edl.deleted_duration_sec,
+        edited_edl.deleted_duration_sec
+    );
+    assert_eq!(
+        build_edl_for_material_with_fidelity(&repo, "mat-batie-27", true)
+            .unwrap()
+            .clips[0]
+            .segment_id,
+        "full-source"
+    );
+
+    // 4) Stub /health endpoint for start_export_task gate verification
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let stub = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let resp = r#"{"status":"ok","service":"docuvideo-engine","version":"0.1.0","ffmpegOk":true}"#;
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp.len(),
+                    resp
+                );
+                let _ = socket.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+
+    let exec = TaskExecutor::new(
+        repo.clone(),
+        tasks.clone(),
+        data_tmp.path().to_path_buf(),
+        "tok".to_string(),
+    )
+    .with_base_url(&base_url);
+
+    // 4a) Missing planConfirmed -> INVALID_TRANSITION
+    let err_plan = exec
+        .start_export_task(
+            "proj-batie",
+            "mat-batie-27",
+            Some(data_tmp.path().to_str().unwrap()),
+            None,
+            None,
+            None,
+            None,
+            Some(ExportOptionsInput::default()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_plan.code, ErrorCode::InvalidTransition);
+
+    // 4b) Unverified subtitle sync report -> QUALITY_BLOCKED
+    let err_qual = exec
+        .start_export_task(
+            "proj-batie",
+            "mat-batie-27",
+            Some(data_tmp.path().to_str().unwrap()),
+            None,
+            None,
+            None,
+            None,
+            Some(ExportOptionsInput {
+                plan_confirmed: Some(true),
+                quality_approved: Some(true),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_qual.code, ErrorCode::QualityBlocked);
+
+    // 4c) Record failing subtitle sync (>300ms) -> still QUALITY_BLOCKED
+    let sub_bad = tasks
+        .enqueue(docuvideo_lib::models::CreateTaskInput {
+            project_id: "proj-batie".to_string(),
+            material_id: Some("mat-batie-27".to_string()),
+            kind: TaskKind::Subtitle,
+            stage: Some("字幕对齐".to_string()),
+            model_used: None,
+            idempotency_key: None,
+            payload: None,
+            priority: None,
+            estimated_cost: Some(0.0),
+        })
+        .unwrap();
+    tasks.dispatch_next().unwrap();
+    tasks
+        .apply_complete_callback(
+            &sub_bad.id,
+            docuvideo_lib::models::TaskCompleteCallback {
+                stage: Some("字幕对齐".to_string()),
+                model_used: None,
+                message: None,
+                seq: Some(1),
+                result_payload: Some(serde_json::json!({
+                    "result": {
+                        "syncReview": { "maxErrorMs": 420.0, "crossSegment": false, "overlap": false }
+                    }
+                })),
+                actual_cost: None,
+            },
+        )
+        .unwrap();
+    let err_sync = exec
+        .start_export_task(
+            "proj-batie",
+            "mat-batie-27",
+            Some(data_tmp.path().to_str().unwrap()),
+            None,
+            None,
+            None,
+            None,
+            Some(ExportOptionsInput {
+                plan_confirmed: Some(true),
+                quality_approved: Some(true),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_sync.code, ErrorCode::QualityBlocked);
+
+    // 4d) Record passing subtitle sync (<=300ms, no cross/overlap)
+    let sub_ok = tasks
+        .enqueue(docuvideo_lib::models::CreateTaskInput {
+            project_id: "proj-batie".to_string(),
+            material_id: Some("mat-batie-27".to_string()),
+            kind: TaskKind::Subtitle,
+            stage: Some("字幕对齐".to_string()),
+            model_used: None,
+            idempotency_key: None,
+            payload: None,
+            priority: None,
+            estimated_cost: Some(0.0),
+        })
+        .unwrap();
+    tasks.dispatch_next().unwrap();
+    tasks
+        .apply_complete_callback(
+            &sub_ok.id,
+            docuvideo_lib::models::TaskCompleteCallback {
+                stage: Some("字幕对齐".to_string()),
+                model_used: None,
+                message: None,
+                seq: Some(1),
+                result_payload: Some(serde_json::json!({
+                    "result": {
+                        "syncReview": { "maxErrorMs": 120.0, "crossSegment": false, "overlap": false }
+                    }
+                })),
+                actual_cost: None,
+            },
+        )
+        .unwrap();
+
+    // 4e) Explicitly rejected budget -> BUDGET_BLOCKED
+    let err_budget = exec
+        .start_export_task(
+            "proj-batie",
+            "mat-batie-27",
+            Some(data_tmp.path().to_str().unwrap()),
+            None,
+            None,
+            None,
+            None,
+            Some(ExportOptionsInput {
+                plan_confirmed: Some(true),
+                quality_approved: Some(true),
+                budget_approved: Some(false),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_budget.code, ErrorCode::BudgetBlocked);
+
+    // 4f) Valid real quality + planConfirmed + within budget + fullFidelity=true -> succeeds!
+    let ok = exec
+        .start_export_task(
+            "proj-batie",
+            "mat-batie-27",
+            Some(data_tmp.path().to_str().unwrap()),
+            None,
+            None,
+            None,
+            None,
+            Some(ExportOptionsInput {
+                full_fidelity: Some(true),
+                plan_confirmed: Some(true),
+                quality_approved: Some(true),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let req = exec.build_sidecar_request(&ok.task).unwrap();
+    assert_eq!(req.payload["fullFidelity"], true);
+    assert_eq!(req.payload["edl"]["fullFidelity"], true);
+    assert_eq!(req.payload["planConfirmed"], true);
+    assert_eq!(req.payload["budgetApproved"], true);
+    assert_eq!(req.payload["quality"]["approved"], true);
+    assert_eq!(req.payload["quality"]["subtitleSync"]["maxErrorMs"], 120.0);
+    assert_eq!(ok.task.actual_cost, 0.0);
+
+    // 5) Pause policy check on running task (docs/11)
+    let running_task = tasks
+        .enqueue(docuvideo_lib::models::CreateTaskInput {
+            project_id: "proj-batie".to_string(),
+            material_id: Some("mat-batie-27".to_string()),
+            kind: TaskKind::Analyze,
+            stage: Some("画面分析".to_string()),
+            model_used: None,
+            idempotency_key: None,
+            payload: None,
+            priority: None,
+            estimated_cost: Some(0.0),
+        })
+        .unwrap();
+    // Pause while queued succeeds, resume re-enters queued
+    assert_eq!(
+        tasks.pause(&running_task.id).unwrap().status,
+        TaskStatus::Paused
+    );
+    assert_eq!(
+        tasks.resume(&running_task.id).unwrap().status,
+        TaskStatus::Queued
+    );
+    // Cancel the earlier queued export task so dispatch_next picks up `running_task`
+    let _ = tasks.cancel(&ok.task.id).unwrap();
+    let dispatched = tasks.dispatch_next().unwrap().unwrap();
+    assert_eq!(dispatched.id, running_task.id);
+    assert_eq!(dispatched.status, TaskStatus::Running);
+    let pause_running_err = tasks.pause(&running_task.id).unwrap_err();
+    assert_eq!(pause_running_err.code, ErrorCode::InvalidTransition);
+    assert_eq!(
+        pause_running_err.details.unwrap()["policy"],
+        "pause_queued_only"
+    );
+
+    stub.abort();
 }

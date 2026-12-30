@@ -19,6 +19,7 @@ import { CategoryBanner } from '@/components/features/videos/CategoryBanner'
 import { EpisodeToolbar } from '@/components/features/videos/EpisodeToolbar'
 import { EpisodeTable } from '@/components/features/videos/EpisodeTable'
 import { CreateEpisodeDialog } from '@/components/features/videos/CreateEpisodeDialog'
+import type { BatchEpisodeCheck } from '@/lib/tauriBindings'
 import type { CategoryItem, EpisodeItem, EpisodeStatus, PageId } from '@/types/app'
 
 interface CategoryVideosPageProps {
@@ -32,7 +33,8 @@ interface CategoryVideosPageProps {
   ) => Promise<boolean>
   onDeleteEpisode?: (episodeId: string) => Promise<boolean>
   onMoveEpisodes: (episodeIds: string[], targetCategoryId: string) => Promise<void> | void
-  onBatchQueue: (episodeIds: string[]) => Promise<void> | void
+  onPreviewBatchQueue?: (episodeIds: string[]) => Promise<BatchEpisodeCheck[]>
+  onBatchQueue: (episodeIds: string[], opts?: { skipBlocked?: boolean }) => Promise<void> | void
   onOpenEpisode: (episode: EpisodeItem, targetPage: PageId) => void
 }
 
@@ -51,6 +53,7 @@ export function CategoryVideosPage({
   onUpdateEpisode,
   onDeleteEpisode,
   onMoveEpisodes,
+  onPreviewBatchQueue,
   onBatchQueue,
   onOpenEpisode,
 }: CategoryVideosPageProps) {
@@ -61,6 +64,9 @@ export function CategoryVideosPage({
   const [selectedIds, setSelectedIds] = React.useState<string[]>([])
   const [createOpen, setCreateOpen] = React.useState(false)
   const [queueing, setQueueing] = React.useState(false)
+  const [batchPreviewOpen, setBatchPreviewOpen] = React.useState(false)
+  const [batchPreviewChecks, setBatchPreviewChecks] = React.useState<BatchEpisodeCheck[]>([])
+  const [batchPreviewLoading, setBatchPreviewLoading] = React.useState(false)
 
   const [editing, setEditing] = React.useState<EpisodeItem | null>(null)
   const [editTitle, setEditTitle] = React.useState('')
@@ -88,6 +94,39 @@ export function CategoryVideosPage({
   }, [episodes, search, statusFilter, sortBy])
 
   const targetIds = selectedIds.length > 0 ? selectedIds : filtered.slice(0, 1).map((e) => e.id)
+
+  const openBatchPreview = async () => {
+    if (queueing || targetIds.length === 0) return
+    if (!onPreviewBatchQueue) {
+      setQueueing(true)
+      void Promise.resolve(onBatchQueue(targetIds)).finally(() => {
+        setSelectedIds([])
+        setQueueing(false)
+      })
+      return
+    }
+    setBatchPreviewOpen(true)
+    setBatchPreviewLoading(true)
+    try {
+      const checks = await onPreviewBatchQueue(targetIds)
+      setBatchPreviewChecks(checks)
+    } finally {
+      setBatchPreviewLoading(false)
+    }
+  }
+
+  const readyBatchChecks = batchPreviewChecks.filter((c) => c.ready)
+  const blockedBatchChecks = batchPreviewChecks.filter((c) => !c.ready)
+
+  const confirmBatchQueue = (skipBlocked: boolean) => {
+    if (queueing || readyBatchChecks.length === 0) return
+    setQueueing(true)
+    void Promise.resolve(onBatchQueue(targetIds, { skipBlocked })).finally(() => {
+      setSelectedIds([])
+      setQueueing(false)
+      setBatchPreviewOpen(false)
+    })
+  }
 
   const openEdit = (ep: EpisodeItem) => {
     setEditing(ep)
@@ -150,14 +189,7 @@ export function CategoryVideosPage({
         onStatusFilterChange={setStatusFilter}
         onSortByChange={setSortBy}
         onOpenCreate={() => setCreateOpen(true)}
-        onBatchQueue={() => {
-          if (queueing || targetIds.length === 0) return
-          setQueueing(true)
-          void Promise.resolve(onBatchQueue(targetIds)).finally(() => {
-            setSelectedIds([])
-            setQueueing(false)
-          })
-        }}
+        onBatchQueue={() => void openBatchPreview()}
         onMoveToCategory={(targetCategoryId) => {
           void Promise.resolve(onMoveEpisodes(targetIds, targetCategoryId)).finally(() => {
             setSelectedIds([])
@@ -253,6 +285,69 @@ export function CategoryVideosPage({
               </Button>
             </DialogFooter>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={batchPreviewOpen}
+        onOpenChange={(open) => !open && !queueing && setBatchPreviewOpen(false)}
+      >
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>批量入队前置校验（共 {batchPreviewChecks.length || targetIds.length} 集）</DialogTitle>
+            <DialogDescription>
+              将逐集创建画面分析任务并生成待确认删减计划，不跳过逐集审批与写稿确认；失败重跑仅重跑失败步骤。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="mt-3 max-h-64 space-y-2 overflow-y-auto pr-1 text-xs">
+            {batchPreviewLoading ? (
+              <div className="py-6 text-center text-[#7a929e]">正在校验各集素材前置条件...</div>
+            ) : (
+              batchPreviewChecks.map((item) => (
+                <div
+                  key={item.episodeId}
+                  className={`flex items-start justify-between gap-3 rounded-lg border px-3 py-2 ${
+                    item.ready
+                      ? 'border-[#cfe9df] bg-[#f5fbf8] text-[#173342]'
+                      : 'border-[#f0c2c2] bg-[#fff5f5] text-[#9e2b2b]'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="font-semibold">
+                      {item.episodeLabel} · {item.title}
+                    </div>
+                    <div className="mt-0.5 text-[11px] opacity-85">
+                      {item.ready
+                        ? `素材就绪（${item.materialStatus ?? 'ready'}） · 预计预留 $${item.estimatedCost.toFixed(2)}`
+                        : `阻断：${item.blockReason ?? '前置条件不满足'}`}
+                    </div>
+                  </div>
+                  <span
+                    className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                      item.ready ? 'bg-[#dcf3ea] text-[#0b6b5c]' : 'bg-[#ffe4e4] text-[#b33838]'
+                    }`}
+                  >
+                    {item.ready ? '可入队' : '阻断'}
+                  </span>
+                </div>
+              ))
+            )}
+          </div>
+          <DialogFooter className="mt-4">
+            <DialogClose render={<Button type="button" variant="outline" disabled={queueing} />}>
+              取消
+            </DialogClose>
+            <Button
+              disabled={queueing || batchPreviewLoading || readyBatchChecks.length === 0}
+              onClick={() => confirmBatchQueue(blockedBatchChecks.length > 0)}
+            >
+              {queueing
+                ? '入队中...'
+                : blockedBatchChecks.length > 0
+                  ? `跳过阻断，仅入队 ${readyBatchChecks.length} 集`
+                  : `确认入队 ${readyBatchChecks.length} 集`}
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 

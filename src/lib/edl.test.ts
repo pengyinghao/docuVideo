@@ -78,4 +78,37 @@ describe('edl per-segment speed', () => {
     assert.equal(split.chapters[0].speed, 1.5)
     assert.equal(split.chapters[1].speed, 1.5)
   })
+
+  it('fullFidelity overrides deletes, trims, reorders, and speeds without mutating chapters', () => {
+    const edited: WorkbenchChapter[] = [
+      makeChapter({ id: 'b', srcIn: 10, srcOut: 16, speed: 2, status: 'keep', timelineStart: 0 }),
+      makeChapter({ id: 'a', srcIn: 0, srcOut: 6, speed: 1, status: 'delete', timelineStart: 0 }),
+    ]
+    const snapBefore = JSON.stringify(edited)
+    const ffClips = getKeepClips(edited, true, 30)
+    assert.equal(ffClips.length, 1)
+    assert.equal(ffClips[0].chapter.id, 'full-source')
+    assert.equal(ffClips[0].srcIn, 0)
+    assert.equal(ffClips[0].srcOut, 30)
+    assert.equal(ffClips[0].duration, 30)
+    assert.equal(ffClips[0].speed, 1)
+
+    const ffTotals = getEdlTotals(edited, 30, true)
+    assert.equal(ffTotals.sourceTotalSec, 30)
+    assert.equal(ffTotals.keptTotalSec, 30)
+    assert.equal(ffTotals.deletedCount, 0)
+    assert.equal(ffTotals.deletedSec, 0)
+    assert.equal(ffTotals.compressionRatio, 0)
+
+    const hit = mapTimelineToSource(edited, 18.5, true, 30)
+    assert.ok(hit)
+    assert.equal(hit.srcTime, 18.5)
+
+    // Original edit plan remains untouched; disabling fullFidelity restores it exactly.
+    assert.equal(JSON.stringify(edited), snapBefore)
+    const restoredTotals = getEdlTotals(edited, 30, false)
+    assert.equal(restoredTotals.keptTotalSec, 3)
+    assert.equal(restoredTotals.deletedCount, 1)
+    assert.ok(restoredTotals.compressionRatio > 0)
+  })
 })

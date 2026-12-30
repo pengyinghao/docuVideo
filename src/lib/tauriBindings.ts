@@ -225,6 +225,20 @@ export interface QueueEpisodesInput {
   kind?: TaskKind
   stage?: string
   modelUsed?: string
+  estimatedCost?: number
+  skipBlocked?: boolean
+}
+
+export interface BatchEpisodeCheck {
+  episodeId: string
+  episodeLabel: string
+  title: string
+  materialId: string | null
+  materialStatus: string | null
+  ready: boolean
+  blockCode: string | null
+  blockReason: string | null
+  estimatedCost: number
 }
 
 export interface Material {
@@ -455,6 +469,7 @@ export interface RustAppSettings {
   monthlyBudgetLimit: number
   exportSpeed?: number
   exportVertical?: boolean
+  fullFidelity?: boolean
   bgmPath?: string | null
   bgmVolume?: number
   bgmFadeSec?: number
@@ -730,6 +745,10 @@ export interface ExportRecord {
 export interface ExportOptionsInput {
   speed?: number
   vertical?: boolean
+  fullFidelity?: boolean
+  planConfirmed?: boolean
+  budgetApproved?: boolean
+  qualityApproved?: boolean
   bgmPath?: string
   bgmVolume?: number
   bgmFadeSec?: number
@@ -1130,6 +1149,7 @@ export interface TauriCommands {
   create_episode: { args: { input: CreateEpisodeInput }; result: Episode }
   update_episode: { args: { input: UpdateEpisodeInput }; result: Episode }
   delete_episode: { args: { episodeId: string }; result: void }
+  preview_batch_queue: { args: { input: QueueEpisodesInput }; result: BatchEpisodeCheck[] }
   queue_episodes: { args: { input: QueueEpisodesInput }; result: TaskRecord[] }
   list_materials: { args: { projectId?: string; status?: MaterialStatus }; result: Material[] }
   add_material_to_pool: { args: { input: AddMaterialInput }; result: Material }
@@ -1205,7 +1225,7 @@ export interface TauriCommands {
     result: WorkbenchSummary
   }
   get_edit_summary: { args: { materialId: string }; result: EditSummary }
-  build_edl: { args: { materialId: string }; result: EdlDocument }
+  build_edl: { args: { materialId: string; fullFidelity?: boolean }; result: EdlDocument }
   list_scripts: { args: { materialId: string }; result: ScriptLine[] }
   update_script: { args: { scriptId: string; text: string }; result: ScriptLine }
   upsert_script_for_segment: { args: { segmentId: string; text: string }; result: ScriptLine }
@@ -1238,6 +1258,10 @@ export interface TauriCommands {
   update_creator_profile: { args: { input: UpdateCreatorProfileInput }; result: CreatorProfile }
   get_creation_stats: { args: { projectId?: string }; result: CreationStatsSummary }
   get_export_quality_report: { args: { materialId: string }; result: ExportQualityReport }
+  run_export_subtitle_check: {
+    args: { projectId: string; materialId: string }
+    result: TaskRecord
+  }
   save_cloud_api_config: {
     args: { baseUrl?: string; model?: string; enabled: boolean }
     result: SaveCloudApiConfigResult

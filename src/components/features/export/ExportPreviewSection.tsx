@@ -12,6 +12,7 @@ export function ExportPreviewCard({
   keptTotalSec,
   exportSpeed = 1,
   exportVertical = false,
+  fullFidelity = false,
 }: {
   projectName: string
   episodeLabel?: string
@@ -19,6 +20,7 @@ export function ExportPreviewCard({
   keptTotalSec: number
   exportSpeed?: number
   exportVertical?: boolean
+  fullFidelity?: boolean
 }) {
   const [playing, setPlaying] = React.useState(false)
   const outputSec = exportSpeed > 0 ? keptTotalSec / exportSpeed : keptTotalSec
@@ -31,6 +33,9 @@ export function ExportPreviewCard({
           成片预览
         </h2>
         <div className="flex items-center gap-1.5">
+          <Badge variant={fullFidelity ? 'default' : 'neutral'} className="text-[10px]">
+            {fullFidelity ? '完全保真' : '智能删减'}
+          </Badge>
           {exportVertical && (
             <Badge variant="info" className="text-[10px]">
               9:16 竖屏
@@ -112,6 +117,7 @@ interface QualityChecklistCardProps {
   subtitleFallbackCount?: number | null
   exportSpeed?: number
   exportVertical?: boolean
+  fullFidelity?: boolean
   bgmEnabled?: boolean
   bgmApproved?: boolean
   loudnessNorm?: boolean
@@ -134,6 +140,7 @@ export function QualityChecklistCard({
   subtitleFallbackCount = null,
   exportSpeed = 1,
   exportVertical = false,
+  fullFidelity = false,
   bgmEnabled = false,
   bgmApproved = false,
   loudnessNorm = true,
@@ -222,8 +229,9 @@ export function QualityChecklistCard({
           成片摘要
         </span>
         <span className="font-semibold text-[#0b6b5c]">
-          原片 {formatMmSs(sourceTotalSec)} → 剪辑 {formatMmSs(keptTotalSec)} → 成片{' '}
-          {formatMmSs(outputSec)}（删 {deletedCount} 段 / 省 {compressionRatio}% / {exportSpeed.toFixed(2)}×）
+          {fullFidelity
+            ? `完全保真：原片 ${formatMmSs(sourceTotalSec)} → 成片 ${formatMmSs(outputSec)}（保留全部源画面 / ${exportSpeed.toFixed(2)}×）`
+            : `原片 ${formatMmSs(sourceTotalSec)} → 剪辑 ${formatMmSs(keptTotalSec)} → 成片 ${formatMmSs(outputSec)}（删 ${deletedCount} 段 / 省 ${compressionRatio}% / ${exportSpeed.toFixed(2)}×）`}
         </span>
       </div>
 

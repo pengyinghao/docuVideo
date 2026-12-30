@@ -494,6 +494,25 @@ pub struct QueueEpisodesInput {
     pub kind: Option<TaskKind>,
     pub stage: Option<String>,
     pub model_used: Option<String>,
+    #[serde(default)]
+    pub estimated_cost: Option<f64>,
+    #[serde(default)]
+    pub skip_blocked: Option<bool>,
+}
+
+/// Prerequisite check item returned by `preview_batch_queue` (docs/09).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchEpisodeCheck {
+    pub episode_id: String,
+    pub episode_label: String,
+    pub title: String,
+    pub material_id: Option<String>,
+    pub material_status: Option<String>,
+    pub ready: bool,
+    pub block_code: Option<String>,
+    pub block_reason: Option<String>,
+    pub estimated_cost: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1133,6 +1152,14 @@ pub fn validate_export_encoder(encoder: &str) -> crate::error::AppResult<&str> {
 pub struct ExportOptionsInput {
     pub speed: Option<f64>,
     pub vertical: Option<bool>,
+    #[serde(default)]
+    pub full_fidelity: Option<bool>,
+    #[serde(default)]
+    pub plan_confirmed: Option<bool>,
+    #[serde(default)]
+    pub budget_approved: Option<bool>,
+    #[serde(default)]
+    pub quality_approved: Option<bool>,
     pub bgm_path: Option<String>,
     pub bgm_volume: Option<f64>,
     pub bgm_fade_sec: Option<f64>,
@@ -1288,6 +1315,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub export_vertical: bool,
     #[serde(default)]
+    pub full_fidelity: bool,
+    #[serde(default)]
     pub bgm_path: Option<String>,
     #[serde(default = "default_bgm_volume")]
     pub bgm_volume: f64,
@@ -1391,6 +1420,7 @@ impl Default for AppSettings {
             monthly_budget_limit: 50.0,
             export_speed: 1.0,
             export_vertical: false,
+            full_fidelity: false,
             bgm_path: None,
             bgm_volume: 0.15,
             bgm_fade_sec: 0.0,

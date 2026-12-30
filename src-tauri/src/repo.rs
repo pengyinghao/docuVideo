@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AddMaterialInput, AppSettings, BudgetState, Category, CreateCategoryInput, CreateEpisodeInput,
+    AddMaterialInput, AppSettings, BatchEpisodeCheck, BudgetState, Category, CreateCategoryInput, CreateEpisodeInput,
     CreateProjectInput, CreateTaskInput, EditSummary, Episode, EpisodeStatus,
     ExportPlaceholderResult, ExportRecord, ExportResultCallback, Material, MaterialResultCallback,
     MaterialStatus, Project, PublishMetadataInput, PublishStatus, QueueEpisodesInput, QueueState,
@@ -552,9 +552,87 @@ impl Repository {
         Ok(())
     }
 
-    /// Creates one queued task per selected episode (by `category_id` or explicit `episode_ids`).
-    /// Does not invoke sidecar directly; tasks are managed via Task Center.
-    pub fn queue_episodes(&self, input: QueueEpisodesInput) -> AppResult<Vec<TaskRecord>> {
+    /// Previews prerequisite readiness for each selected episode before batch queueing (docs/09).
+    pub fn preview_batch_queue(
+        &self,
+        input: &QueueEpisodesInput,
+    ) -> AppResult<Vec<BatchEpisodeCheck>> {
+        let targets = self.resolve_batch_episodes(input)?;
+        let kind = input.kind.unwrap_or(TaskKind::Analyze);
+        let est_cost = input.estimated_cost.unwrap_or(0.0).max(0.0);
+        let needs_material = matches!(
+            kind,
+            TaskKind::Analyze
+                | TaskKind::Suggest
+                | TaskKind::Prune
+                | TaskKind::Script
+                | TaskKind::Voice
+                | TaskKind::Subtitle
+                | TaskKind::Render
+                | TaskKind::Export
+        );
+        let needs_file_path = matches!(
+            kind,
+            TaskKind::Analyze | TaskKind::Suggest | TaskKind::Prune | TaskKind::Render | TaskKind::Export
+        );
+
+        let mut checks = Vec::with_capacity(targets.len());
+        for ep in targets {
+            let mut material_status: Option<String> = None;
+            let mut block_code: Option<String> = None;
+            let mut block_reason: Option<String> = None;
+
+            if needs_material {
+                match ep.material_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    None => {
+                        block_code = Some("MISSING_MATERIAL".to_string());
+                        block_reason = Some("尚未关联素材，请先在素材中心关联或导入视频".to_string());
+                    }
+                    Some(mid) => match self.get_material(mid) {
+                        Err(_) => {
+                            block_code = Some("MATERIAL_NOT_FOUND".to_string());
+                            block_reason = Some(format!("关联素材不存在：{mid}"));
+                        }
+                        Ok(mat) => {
+                            material_status = Some(mat.status.as_str().to_string());
+                            if !matches!(mat.status, MaterialStatus::Ready | MaterialStatus::Used) {
+                                block_code = Some("MATERIAL_NOT_READY".to_string());
+                                block_reason = Some(format!(
+                                    "素材状态为 {}，需为 ready/used 才能批量执行",
+                                    mat.status.as_str()
+                                ));
+                            } else if needs_file_path
+                                && mat
+                                    .file_path
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .is_none()
+                            {
+                                block_code = Some("MISSING_FILE_PATH".to_string());
+                                block_reason = Some("素材缺少本地视频文件路径，请先下载或导入本地文件".to_string());
+                            }
+                        }
+                    },
+                }
+            }
+
+            checks.push(BatchEpisodeCheck {
+                episode_id: ep.id,
+                episode_label: ep.number_label,
+                title: ep.title,
+                material_id: ep.material_id,
+                material_status,
+                ready: block_code.is_none(),
+                block_code,
+                block_reason,
+                estimated_cost: est_cost,
+            });
+        }
+        Ok(checks)
+    }
+
+    fn resolve_batch_episodes(&self, input: &QueueEpisodesInput) -> AppResult<Vec<Episode>> {
         let targets: Vec<Episode> = if let Some(ref ids) = input.episode_ids {
             if ids.is_empty() {
                 return Err(AppError::validation("请选择至少一集加入批量队列"));
@@ -591,6 +669,85 @@ impl Repository {
         if targets.iter().any(|ep| ep.project_id != first_project) {
             return Err(AppError::validation("批量入队仅支持同一项目下的集数"));
         }
+        Ok(targets)
+    }
+
+    fn resolve_model_label_for_kind(&self, kind: TaskKind) -> Option<(String, Option<f64>)> {
+        let settings = self.get_settings().ok()?;
+        let role = match kind {
+            TaskKind::Analyze | TaskKind::Suggest | TaskKind::Prune => "VLM",
+            TaskKind::Script => "LLM",
+            TaskKind::Subtitle => "ASR",
+            TaskKind::Voice => "TTS",
+            TaskKind::Crawl | TaskKind::Render | TaskKind::Export => return None,
+        };
+        let active_id = match role {
+            "VLM" => settings.active_vlm_model_id.as_deref(),
+            "LLM" => settings.active_llm_model_id.as_deref(),
+            "ASR" => settings.active_asr_model_id.as_deref(),
+            _ => None,
+        };
+        let picked = active_id
+            .and_then(|aid| settings.models.iter().find(|m| m.id == aid))
+            .or_else(|| {
+                settings
+                    .models
+                    .iter()
+                    .find(|m| m.role.eq_ignore_ascii_case(role) && m.status == "ready")
+            })
+            .or_else(|| {
+                settings
+                    .models
+                    .iter()
+                    .find(|m| m.role.eq_ignore_ascii_case(role))
+            })?;
+        Some((picked.name.clone(), Some(picked.memory_gb)))
+    }
+
+    /// Creates one queued task per eligible episode (by `category_id` or explicit `episode_ids`).
+    /// Validates material readiness per docs/09 and reserves estimated budget atomically.
+    pub fn queue_episodes(&self, input: QueueEpisodesInput) -> AppResult<Vec<TaskRecord>> {
+        let targets = self.resolve_batch_episodes(&input)?;
+        let checks = self.preview_batch_queue(&input)?;
+        let skip_blocked = input.skip_blocked.unwrap_or(false);
+
+        let blocked: Vec<&BatchEpisodeCheck> = checks.iter().filter(|c| !c.ready).collect();
+        if !blocked.is_empty() && !skip_blocked {
+            let summary = blocked
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{}：{}",
+                        c.episode_label,
+                        c.block_reason.as_deref().unwrap_or("前置条件不满足")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("；");
+            return Err(AppError::validation(format!(
+                "批量入队被前置校验阻断（{} 集未就绪）：{summary}",
+                blocked.len()
+            ))
+            .with_details(serde_json::json!({
+                "blocked": blocked,
+            })));
+        }
+
+        let ready_ids: std::collections::HashSet<&str> = checks
+            .iter()
+            .filter(|c| c.ready)
+            .map(|c| c.episode_id.as_str())
+            .collect();
+        let eligible: Vec<Episode> = targets
+            .into_iter()
+            .filter(|ep| ready_ids.contains(ep.id.as_str()))
+            .collect();
+        if eligible.is_empty() {
+            return Err(AppError::validation("所选集数均未满足批量入队前置条件（缺少就绪素材）")
+                .with_details(serde_json::json!({
+                    "blocked": blocked,
+                })));
+        }
 
         let kind = input.kind.unwrap_or(TaskKind::Analyze);
         let stage = input.stage.unwrap_or_else(|| match kind {
@@ -602,40 +759,52 @@ impl Repository {
             TaskKind::Subtitle => "字幕对齐".to_string(),
             TaskKind::Render | TaskKind::Export => "渲染导出".to_string(),
         });
+        let resolved_model = self.resolve_model_label_for_kind(kind);
         let model_used = input
             .model_used
-            .unwrap_or_else(|| "Qwen2.5-VL-7B-Instruct · MLX 4-bit".to_string());
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| resolved_model.as_ref().map(|(name, _)| name.clone()));
+        let memory_gb = resolved_model.and_then(|(_, mem)| mem);
 
-        let mut created = Vec::with_capacity(targets.len());
-        for ep in targets {
+        let mut created = Vec::with_capacity(eligible.len());
+        for ep in eligible {
             let cat_name = self
                 .get_category(&ep.category_id)
                 .map(|c| c.name)
                 .unwrap_or_else(|_| ep.category_id.clone());
+            let mut payload = serde_json::json!({
+                "batch": true,
+                "episodeId": ep.id,
+                "materialId": ep.material_id,
+                "episodeLabel": ep.number_label,
+                "episodeTitle": ep.title,
+                "categoryId": ep.category_id,
+                "projectLabel": cat_name,
+                "thumbnail": ep.thumbnail,
+                "requiresApproval": true,
+                "failedOnlyRetry": true,
+            });
+            if let Some(mem) = memory_gb {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("memoryGb".to_string(), serde_json::json!(mem));
+                }
+            }
             let task = self.create_task(CreateTaskInput {
                 project_id: ep.project_id.clone(),
                 material_id: ep.material_id.clone(),
                 kind,
                 stage: Some(stage.clone()),
-                model_used: Some(model_used.clone()),
+                model_used: model_used.clone(),
                 idempotency_key: Some(format!(
                     "batch:{}:{}:{}",
                     ep.id,
                     kind.as_str(),
                     Uuid::new_v4().simple()
                 )),
-                payload: Some(serde_json::json!({
-                    "batch": true,
-                    "episodeId": ep.id,
-                    "episodeLabel": ep.number_label,
-                    "episodeTitle": ep.title,
-                    "categoryId": ep.category_id,
-                    "projectLabel": cat_name,
-                    "thumbnail": ep.thumbnail,
-                    "memoryGb": 6.8
-                })),
+                payload: Some(payload),
                 priority: Some(20),
-                estimated_cost: None,
+                estimated_cost: input.estimated_cost,
             })?;
             created.push(task);
         }
@@ -1178,7 +1347,13 @@ impl Repository {
     pub fn get_edit_summary(&self, material_id: &str) -> AppResult<EditSummary> {
         let material = self.get_material(material_id)?;
         let segments = self.list_workbench_segments(material_id)?;
-        Ok(build_edit_summary(material_id, material.duration_sec, &segments))
+        let full_fidelity = self.get_settings().map(|s| s.full_fidelity).unwrap_or(false);
+        Ok(build_edit_summary_with_fidelity(
+            material_id,
+            material.duration_sec,
+            &segments,
+            full_fidelity,
+        ))
     }
 
     pub fn set_segment_status(
@@ -2239,7 +2414,7 @@ impl Repository {
             let mut stmt = conn.prepare(
                 "SELECT payload_json FROM tasks
                  WHERE material_id = ?1 AND kind = 'voice' AND status = 'completed'
-                 ORDER BY updated_at DESC LIMIT 50",
+                 ORDER BY updated_at DESC, rowid DESC LIMIT 50",
             )?;
             for row in stmt.query_map(params![material_id], |r| r.get::<_, String>(0))? {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&row?) {
@@ -2270,7 +2445,7 @@ impl Repository {
             .query_row(
                 "SELECT payload_json FROM tasks
                  WHERE material_id = ?1 AND kind = 'subtitle' AND status = 'completed'
-                 ORDER BY updated_at DESC LIMIT 1",
+                 ORDER BY updated_at DESC, rowid DESC LIMIT 1",
                 params![material_id],
                 |r| r.get(0),
             )
@@ -4197,6 +4372,37 @@ pub fn build_edit_summary(
     material_duration_sec: f64,
     segments: &[WorkbenchSegment],
 ) -> EditSummary {
+    build_edit_summary_with_fidelity(material_id, material_duration_sec, segments, false)
+}
+
+pub fn build_edit_summary_with_fidelity(
+    material_id: &str,
+    material_duration_sec: f64,
+    segments: &[WorkbenchSegment],
+    full_fidelity: bool,
+) -> EditSummary {
+    if full_fidelity {
+        let sum_all: f64 = segments
+            .iter()
+            .map(|seg| (seg.end_sec - seg.start_sec).max((seg.src_out_sec - seg.src_in_sec).max(0.0)))
+            .sum();
+        let original_duration_sec = if material_duration_sec > 0.0 {
+            material_duration_sec
+        } else {
+            sum_all
+        };
+        return EditSummary {
+            material_id: material_id.to_string(),
+            original_duration_sec,
+            edited_duration_sec: original_duration_sec,
+            deleted_duration_sec: 0.0,
+            total_segment_count: segments.len(),
+            kept_segment_count: segments.len().max(1),
+            deleted_segment_count: 0,
+            compression_ratio: 0.0,
+            retention_ratio: if original_duration_sec > 0.0 { 1.0 } else { 0.0 },
+        };
+    }
     let mut sum_all = 0.0;
     let mut edited_duration_sec = 0.0;
     let mut kept_segment_count = 0usize;

@@ -412,8 +412,7 @@ def align_segment(media, payload, *, provider=None, cancel_event=None, cache=Non
         if .56 <= display < .6 and minimum_end <= window_end and "end" in cue.get("acousticBoundaries", ()):
             cue["end"] = minimum_end
         cue.update({key + "Ms": _milliseconds(cue[key]) for key in ("start", "end")})
-        display_ms = cue["endMs"] - cue["startMs"]
-        if display_ms < 600 or speech_char_count(cue["text"]) * 1000 > 12 * display_ms:
+        if _display_issues(cue, cue["endMs"] - cue["startMs"]):
             cue["displayWarning"] = True
     if forced:
         result["forcedAlignment"] = {"anchoredCueCount": anchored,
@@ -440,7 +439,27 @@ def _timecode(milliseconds):
     return f"{hour:02}:{minute:02}:{sec:02},{millis:03}"
 
 
-def srt(cues, *, max_duration=None):
+def _caption_lines(cue):
+    text = cue["text"]
+    line_break = cue.get("lineBreak")
+    if type(line_break) is int and 0 < line_break < len(text):
+        text = text[:line_break] + "\n" + text[line_break:]
+    return [part.strip() for line in text.splitlines()
+            for part in subtitle_lines(line) if part.strip()]
+
+
+def _display_issues(cue, duration_ms, lines=None):
+    issues = []
+    if duration_ms < 600:
+        issues.append("SHORT_DISPLAY")
+    if speech_char_count(cue["text"]) * 1000 > 12 * duration_ms:
+        issues.append("HIGH_READING_RATE")
+    if len(_caption_lines(cue) if lines is None else lines) > 2:
+        issues.append("TOO_MANY_LINES")
+    return issues
+
+
+def srt(cues, *, max_duration=None, display_warnings=None):
     blocks = []
     last_end = 0
     for index, cue in enumerate(cues, 1):
@@ -449,13 +468,12 @@ def srt(cues, *, max_duration=None):
         if max_duration is not None:
             require(seconds_to_us(cue["end"]) <= seconds_to_us(max_duration),
                     "Subtitle exceeds output duration", "QUALITY_BLOCKED")
-        text = cue["text"]
-        line_break = cue.get("lineBreak")
-        if type(line_break) is int and 0 < line_break < len(text):
-            text = text[:line_break] + "\n" + text[line_break:]
-        text = "\n".join(part.strip() for line in text.splitlines()
-                         for part in subtitle_lines(line) if part.strip())
-        require(text, "Subtitle text is empty")
+        lines = _caption_lines(cue)
+        require(lines, "Subtitle text is empty")
+        if display_warnings is not None and (issues := _display_issues(cue, end - start, lines)):
+            display_warnings.append({"cueIndex": index - 1, "startMs": start, "endMs": end,
+                                     "lineCount": len(lines), "codes": issues})
+        text = "\n".join(lines)
         blocks.append(f"{index}\n{_timecode(start)} --> {_timecode(end)}\n{text}\n")
         last_end = end
     return "\n".join(blocks)

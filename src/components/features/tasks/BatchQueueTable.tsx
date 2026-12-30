@@ -257,7 +257,7 @@ export function BatchQueueTable({
                             variant="secondary"
                             size="sm"
                             disabled
-                            title="运行中任务暂不支持原地暂停，请先取消后重试"
+                            title="暂停仅适用于排队中任务；运行中任务暂不支持原地暂停，请先取消后重试"
                           >
                             <Pause className="h-3 w-3" />
                             不可暂停

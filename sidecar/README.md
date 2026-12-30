@@ -89,7 +89,7 @@ FFmpeg 测试需要 `libx264`、AAC 与 libass（烧录字幕）。测试生成�
 | `ingest.search` | `query`，可选 `limit,projectId`，返回 `{candidates:[...]}` |
 | `ingest.download` | `url,dest,rights`，`dest` 使用新 `.mkv` 路径，可选 `materialId,knownSourceIds,knownFingerprints,knownRawFingerprints,resumeIdentity,quality,manualFallback,maxConcurrency` |
 | `ingest.importLocal` | `path,dest,rights`，可选 `materialId,knownFingerprints`，校验并复制本地文件 |
-| `pipeline.style` | `videoPaths`，可选 `sampleText,useModel,allowFallback,sceneThreshold,silenceDb,silenceMinSec,speechSampleSec,fullAsr`，返回 `{styleProfile:{...}}` |
+| `pipeline.style` | `videoPaths`，可选 `sampleText,useModel,useVisualModel,allowFallback,sceneThreshold,silenceDb,silenceMinSec,speechSampleSec,fullAsr`，返回 `{styleProfile:{...}}` |
 | `pipeline.segment` | `path`，可选 `materialId,sampleInterval,useModel,maxModelSegments,allowFallback`，返回新建议修订，状态初始均为 `keep` |
 | `pipeline.script` | `segment,planConfirmed`，可选 `styleProfile,authorizedNotes,draft,charsPerSec,pauseSec,useModel,allowFallback,allowCloudFallback,useCloud`，返回段级候选、规则提示及字速预算 |
 | `pipeline.voice`、`pipeline.voiceRegenerate` | `segment:{id,text,confirmed,locked?,availableSec?},voiceId,outPath`，可选 `params,fallbackVoiceId,voiceRightsApproved`。每次生成仅写本段新 WAV/MP3 路径 |
@@ -158,8 +158,26 @@ Piper 中文目录还有小雅和超文。小雅的训练数据限非商业使�
 
 - `styleProfile.engine` 为 `ffmpeg-heuristic` 或 `ffmpeg-heuristic+faster-whisper`，`confidence` 是 0–1 的启发式置信度，`fallbackCodes` 和 `notes` 说明分析限制。
 - `scores.{pacing,speechPacing,shotPacing,audioStyle}` 为 0–100 的强度指标。镜头节奏以每秒 1 个切点为满刻度，口播节奏以有声区间每秒 8 字为满刻度，综合节奏平均可用项，音频风格当前反映音频活动占比。缺少口播估计时 `speechPacing:null`。
-- `features` 含 `durationSec,cutCount,shotCount,avgShotDurationSec,activeAudioRatio,silenceRatio,speechCharsPerSec,speechRatio,speechCoverageRatio,unclassifiedActiveAudioRatio,sceneThreshold,videos`。切点阈值 `sceneThreshold` 默认 0.30（范围 0–1）。音频活动检测阈值 `silenceDb` 默认 −40 dB（范围 −90 至 −1），`silenceMinSec` 默认 0.25 秒（范围 0.01–10 秒）。 `videos[]` 含按输入顺序排列的各片时长、切点、镜头数和平均镜头时长，以及 `hasAudioTrack,activeAudioSec,speechSec,speechCharCount,speechCharsPerSec,speechDetected,speechEngine`。总体镜头均长按镜头数加权，音频比率按相应有效时长加权，字速按 ASR 语音区间加权。`speechSampledSec`（片级和汇总）是实际送入且成功转写的 PCM 秒数，`speechSampleRatio` 是该时长除以对应视频总时长。`speechCoverageRatio` 的分母是全体参考片总时长，分子为成功转写的采样秒数加上整片已判定静音的参考片时长。`speechRatio` 的分子是采样中识别出的语音秒数，分母是该覆盖时长。`videos[].speechSec` 和 `speechCharCount` 为实际样本统计值。`unclassifiedActiveAudioRatio` 包含未送入 ASR 的活跃音频。环境声、音乐和解说角色的占比为 `null`，字幕和构图分析标为 `missing`。
+- `features` 含 `durationSec,cutCount,shotCount,avgShotDurationSec,activeAudioRatio,silenceRatio,speechCharsPerSec,speechRatio,speechCoverageRatio,unclassifiedActiveAudioRatio,sceneThreshold,videos`。切点阈值 `sceneThreshold` 默认 0.30（范围 0–1）。音频活动检测阈值 `silenceDb` 默认 −40 dB（范围 −90 至 −1），`silenceMinSec` 默认 0.25 秒（范围 0.01–10 秒）。 `videos[]` 含按输入顺序排列的各片时长、切点、镜头数和平均镜头时长，以及 `hasAudioTrack,activeAudioSec,speechSec,speechCharCount,speechCharsPerSec,speechDetected,speechEngine`。总体镜头均长按镜头数加权，音频比率按相应有效时长加权，字速按 ASR 语音区间加权。`speechSampledSec`（片级和汇总）是实际送入且成功转写的 PCM 秒数，`speechSampleRatio` 是该时长除以对应视频总时长。`speechCoverageRatio` 的分母是全体参考片总时长，分子为成功转写的采样秒数加上整片已判定静音的参考片时长。`speechRatio` 的分子是采样中识别出的语音秒数，分母是该覆盖时长。`videos[].speechSec` 和 `speechCharCount` 为实际样本统计值。`unclassifiedActiveAudioRatio` 包含未送入 ASR 的活跃音频。环境声、音乐和解说角色的占比为 `null`。保留旧版 `subtitles` 和 `visualStyle` 的 `missing` 哨兵字段，新增结果见 `styleDimensions`。
 - `sampleTextStats` 含 `charCount,sentenceCount,avgSentenceChars`，仅用于样本长度统计。返回结果及回调不含样本文本、ASR 原文和原始媒体。此任务复用任务队列、鉴权、NDJSON、取消和状态回调。
+
+当回环推理桥和 VLM 已配置且 `useModel:true` 时，`useVisualModel`（默认 `true`）允许每片调用一次本机视觉模型。首帧作封面替代帧，另外取视频约 25%、50%、75% 处的帧，长边最多 320 像素。视觉路径串行运行，暂未缓存。可传 `useVisualModel:false` 仅保留 ASR 和 FFmpeg；未配置 VLM 时直接输出可计算的离线证据。视觉推理只走回环配置，不调用云模型。
+
+新增 `styleProfile.features.styleDimensions`，五维均附 `engine/source/confidence`。置信度为启发式或模型自评。片级结果在 `features.videos[].styleDimensions`，包括 VLM 版本、请求抽帧时间及回退错误码。
+
+| 字段 | 证据和限制 |
+| --- | --- |
+| `subtitleStyle` | `position/lines/contrast/emphasis` 由 VLM 判读。汇总需要该值获得过半不同样本支持，未知为 `null`。 |
+| `coverStyle` | `textDensity/composition` 由 VLM 判读，另有 `semanticConfidence`。`colorTone` 提供 32×32 首帧的 RGB 均值、亮度、亮度标准差和平均饱和度。像素统计来自 FFmpeg 解码后的颜色，支持首帧分析，封面原图和 HDR 亮度/色彩外观另需复核。 |
+| `editingStyle` | 切点划分的镜头时长分布（含均值、中位数）、直方图、短于 1 秒的镜头占比。首尾约 2 秒内的近黑亮度渐变标记为淡入、淡出候选，另带 `fadeConfidence`。 |
+| `narrationStyle` | ASR cue 内按标点统计句长片段，输出 cue 字速分布及总体标准差。只计算同一抽样窗口内相邻语音区间之间 ≥0.25 秒的间隔，片级最多返回 20 个源视频时码示例。`emotion/perspective` 留空。 |
+| `audioStyle` | 活跃音频占比和检测来源。解说、音乐、环境声占比留空，原因见 `note`。 |
+
+`sampleCount` 按解析后的不同文件路径计数，`sampleSufficient` 是至少 3 个样本的数量提示。`shortSampleIndices` 和 `longSampleIndices` 为源时长短于 30 秒或长于 90 秒的输入下标。时长、可辨口播和授权均需人工核对。五维原始证据用于人工打 1–5 分，发布需人工复核均分 ≥4 且各维 ≥3。发布状态由宿主管理。
+
+#### 导出字幕可读性
+
+`export` 在 `metadata.quality.subtitleReadability` 和包内 `meta.json` 记录成片 SRT 的软提示。检查变速映射后的毫秒区间和实际折行，提示短于 600 ms、超过 12 字/秒或超过两行。状态为 `needsReview`、`pass` 或无 cue 时的 `notEvaluated`。提示按 cue 给出下标、时码、行数和原因码，是否继续由人工复核。字幕越段、重叠和同步硬门槛仍按导出校验执行。
 
 #### 风格约束与文案
 

@@ -98,7 +98,12 @@ def export_package(media, payload, *, progress=None, cancel_event=None):
             start, end = ((offset + round((t - origin) / clip["speed"])) / US for t in (start, end))
             cue = cue | {"start": start, "end": end}
         mapped_cues.append(cue)
-    captions = srt(mapped_cues, max_duration=edl["outputDuration"])
+    display_warnings = []
+    captions = srt(mapped_cues, max_duration=edl["outputDuration"], display_warnings=display_warnings)
+    readability = {"status": ("needsReview" if display_warnings else
+                              "pass" if mapped_cues else "notEvaluated"),
+                   "cueCount": len(mapped_cues), "warnings": display_warnings,
+                   "source": "mapped-srt", "engine": "subtitle-display-rules"}
     destination.parent.mkdir(parents=True, exist_ok=True)
     with staging_directory(media.config.work_dir, destination.parent) as work:
         stage = Path(work) / "package"
@@ -125,7 +130,7 @@ def export_package(media, payload, *, progress=None, cancel_event=None):
             "project": payload["project"], "collection": payload["collection"],
             "episode": payload["episode"], "revision": payload["revision"],
             "editPlanVersion": payload["editPlanVersion"], "source": payload["source"],
-            "rights": rights, "quality": quality,
+            "rights": rights, "quality": quality | {"subtitleReadability": readability},
             "render": options | {key: output[key] for key in (
                 "width", "height", "fps", "frameRate", "frameCount", "videoDuration",
                 "loudnessNorm", "bgmDucking", "encoder",

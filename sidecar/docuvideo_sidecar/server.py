@@ -194,7 +194,8 @@ def operations(media, cloud=None):
         ),
         "pipeline.segment": using_models(segment),
         "pipeline.style": using_models(lambda p, progress, c: analyze_style(
-            media, p, provider=asr, progress=progress, cancel_event=c,
+            media, p, provider=asr, visual_provider=vlm if vlm.url and vlm.model else None,
+            progress=progress, cancel_event=c,
         )),
         "pipeline.script": using_models(script),
         "pipeline.voice": using_models(voice),

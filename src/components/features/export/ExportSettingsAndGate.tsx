@@ -61,6 +61,7 @@ interface ExportSettingsCardProps {
   publishStatus: PublishStatus
   exportSpeed: number
   exportVertical: boolean
+  fullFidelity: boolean
   bgmPath: string
   bgmVolume: number
   bgmFadeSec: number
@@ -80,6 +81,7 @@ interface ExportSettingsCardProps {
   onChangePublishStatus: (val: PublishStatus) => void
   onChangeExportSpeed: (val: number) => void
   onChangeExportVertical: (val: boolean) => void
+  onChangeFullFidelity: (val: boolean) => void
   onChangeBgmPath: (val: string) => void
   onChangeBgmVolume: (val: number) => void
   onChangeBgmFadeSec: (val: number) => void
@@ -104,6 +106,7 @@ export function ExportSettingsCard({
   publishStatus,
   exportSpeed,
   exportVertical,
+  fullFidelity,
   bgmPath,
   bgmVolume,
   bgmFadeSec,
@@ -123,6 +126,7 @@ export function ExportSettingsCard({
   onChangePublishStatus,
   onChangeExportSpeed,
   onChangeExportVertical,
+  onChangeFullFidelity,
   onChangeBgmPath,
   onChangeBgmVolume,
   onChangeBgmFadeSec,
@@ -400,6 +404,27 @@ export function ExportSettingsCard({
             <Badge variant="neutral" className="text-[10px]">
               ED-03
             </Badge>
+          </div>
+
+          {/* Full fidelity toggle */}
+          <div className="flex items-start justify-between gap-2 border-b border-[#ebf3ef] pb-2.5">
+            <div className="space-y-0.5">
+              <label
+                htmlFor="export-full-fidelity-switch"
+                className="text-xs font-medium text-[#173342]"
+              >
+                完全保真（保留全部源画面，不删减）
+              </label>
+              <p className="text-[10px] text-[#7a929e]">
+                开启后忽略删减、裁边、重排与单段变速，导出完整源时长；原有编辑方案不会丢失。
+              </p>
+            </div>
+            <Switch
+              id="export-full-fidelity-switch"
+              checked={fullFidelity}
+              onCheckedChange={(checked) => onChangeFullFidelity(Boolean(checked))}
+              aria-label="开启完全保真导出（保留全部源画面）"
+            />
           </div>
 
           {/* Speed control */}
@@ -683,23 +708,52 @@ interface RightsGatePanelProps {
   confirmed: boolean
   hardBlocked?: boolean
   blockReason?: string
+  blockers?: string[]
+  softWarnings?: string[]
   rightsStatusLabel?: string
+  planConfirmed: boolean
+  qualityApproved: boolean
+  canConfirmQuality: boolean
+  budgetLabel?: string
+  budgetOver?: boolean
+  checkingQuality?: boolean
   dialogOpen: boolean
   onDialogOpenChange: (open: boolean) => void
+  onChangePlanConfirmed: (val: boolean) => void
+  onChangeQualityApproved: (val: boolean) => void
+  onRefreshQuality?: () => void
+  onRunSubtitleCheck?: () => void
   onConfirm: () => void
   onGoFixRights?: () => void
+  onGoWorkbench?: () => void
+  onGoSettings?: () => void
 }
 
 export function RightsGatePanel({
   confirmed,
   hardBlocked = false,
   blockReason,
+  blockers = [],
+  softWarnings = [],
   rightsStatusLabel,
+  planConfirmed,
+  qualityApproved,
+  canConfirmQuality,
+  budgetLabel,
+  budgetOver = false,
+  checkingQuality = false,
   dialogOpen,
   onDialogOpenChange,
+  onChangePlanConfirmed,
+  onChangeQualityApproved,
+  onRefreshQuality,
+  onRunSubtitleCheck,
   onConfirm,
   onGoFixRights,
+  onGoWorkbench,
+  onGoSettings,
 }: RightsGatePanelProps) {
+  const readyToExport = !hardBlocked && !budgetOver && planConfirmed && qualityApproved
   return (
     <>
       <Card
@@ -718,41 +772,112 @@ export function RightsGatePanel({
             <ShieldAlert className="h-5 w-5" />
           </span>
           <div>
-            <h3 className="text-base font-bold text-[#173342]">权利硬门禁</h3>
+            <h3 className="text-base font-bold text-[#173342]">导出门禁（权利 / 质量 / 预算）</h3>
             <p className="text-xs text-[#617981]">
               {hardBlocked
-                ? `已阻断导出 · 权利状态：${rightsStatusLabel ?? 'UNKNOWN'}`
+                ? `已阻断导出 · ${rightsStatusLabel ?? '待修复'}`
                 : confirmed
-                  ? '已完成版权与第三方片段授权核验'
-                  : '导出门禁待确认 · 需人工复核'}
+                  ? '已完成门禁核验并提交导出'
+                  : '需完成实测质检、预算核验与人工确认'}
             </p>
           </div>
         </div>
 
-        <p className="mt-3.5 text-sm leading-relaxed text-[#46616e]">
+        <p className="mt-3 text-sm leading-relaxed text-[#46616e]">
           {blockReason
             ? blockReason
             : hardBlocked
-              ? '当前素材权利状态为「未知 (UNKNOWN)」或「受限 (RESTRICTED)」，不能通过勾选跳过导出。请先前往素材中心补充授权证明或 CC 许可并留存 evidenceRef。'
-              : '当前视频包含可核验授权素材，确认参数与署名要求后即可发起真实导出。'}
+              ? '当前存在未通过的硬门禁项，禁止跳过导出。请根据下方阻断项完成修复或重新检测。'
+              : '已通过权利与硬同步检测，请核对预算并勾选方案与质量确认后发起导出。'}
         </p>
 
-        <div
-          className={`mt-3.5 flex items-center gap-2 rounded-xl px-3.5 py-2.5 text-xs font-medium ${
-            hardBlocked
-              ? 'bg-[#fff2f2] text-[#9e2b2b]'
-              : 'bg-[#edf9f4] text-[#0b6b5c]'
-          }`}
-        >
-          <Info className={`h-4 w-4 shrink-0 ${hardBlocked ? 'text-[#cc3d3d]' : 'text-[#0e9f8a]'}`} />
-          <span>
-            {hardBlocked
-              ? '硬门禁拦截中：授权核验通过前不可导出'
-              : confirmed
-                ? '权利门禁已放行，可安全导出成片包'
-                : '确认后将提交真实 FFmpeg 导出任务'}
-          </span>
+        {budgetLabel && (
+          <div
+            className={`mt-2.5 flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[11px] tabular-nums ${
+              budgetOver
+                ? 'border-[#f0c2c2] bg-[#fff2f2] text-[#9e2b2b]'
+                : 'border-[#d8ebe3] bg-[#f7fcfa] text-[#35515e]'
+            }`}
+          >
+            <span>{budgetLabel}</span>
+            <Badge variant={budgetOver ? 'danger' : 'default'} className="px-2 py-0 text-[10px]">
+              {budgetOver ? 'BUDGET_BLOCKED' : '预算内'}
+            </Badge>
+          </div>
+        )}
+
+        {blockers.length > 0 && (
+          <ul className="mt-2.5 space-y-1 rounded-lg border border-[#f0c2c2] bg-[#fff6f6] px-3 py-2 text-[11px] text-[#9e2b2b]">
+            {blockers.map((msg, idx) => (
+              <li key={idx}>• {msg}</li>
+            ))}
+          </ul>
+        )}
+
+        {softWarnings.length > 0 && blockers.length === 0 && (
+          <ul className="mt-2.5 space-y-1 rounded-lg border border-[#f2dca8] bg-[#fffaf0] px-3 py-2 text-[11px] text-[#8a5d10]">
+            {softWarnings.map((msg, idx) => (
+              <li key={idx}>• 提醒：{msg}</li>
+            ))}
+          </ul>
+        )}
+
+        <div className="mt-3 space-y-2 text-[11px] text-[#173342]">
+          <label className="flex cursor-pointer items-start gap-2 rounded-md border border-[#d4ebe2] bg-[#fbfefd] px-2.5 py-2">
+            <Checkbox
+              checked={planConfirmed}
+              onCheckedChange={(checked) => onChangePlanConfirmed(Boolean(checked))}
+              aria-label="确认剪辑方案与成片摘要"
+            />
+            <span>我已核对当前剪辑方案、模式与预计成片时长（planConfirmed）</span>
+          </label>
+          <label
+            className={`flex items-start gap-2 rounded-md border px-2.5 py-2 ${
+              canConfirmQuality
+                ? 'cursor-pointer border-[#d4ebe2] bg-[#fbfefd]'
+                : 'cursor-not-allowed border-[#e6ece9] bg-[#f4f7f6] opacity-65'
+            }`}
+          >
+            <Checkbox
+              checked={qualityApproved}
+              disabled={!canConfirmQuality}
+              onCheckedChange={(checked) => onChangeQualityApproved(Boolean(checked))}
+              aria-label="确认质量报告允许导出"
+            />
+            <span>我已复核实测质量报告与软门禁提示，确认允许导出（quality.approved）</span>
+          </label>
         </div>
+
+        {(onRefreshQuality || onRunSubtitleCheck || onGoWorkbench || onGoSettings) && (
+          <div className="mt-2.5 flex flex-wrap gap-1.5">
+            {onRefreshQuality && (
+              <Button variant="outline" size="sm" className="h-7 px-2.5 text-[11px]" onClick={onRefreshQuality}>
+                刷新质检状态
+              </Button>
+            )}
+            {onRunSubtitleCheck && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 px-2.5 text-[11px]"
+                disabled={checkingQuality}
+                onClick={onRunSubtitleCheck}
+              >
+                {checkingQuality ? '提交检测中...' : '执行字幕对齐检测'}
+              </Button>
+            )}
+            {onGoWorkbench && (
+              <Button variant="ghost" size="sm" className="h-7 px-2 text-[11px]" onClick={onGoWorkbench}>
+                返回工作台修复
+              </Button>
+            )}
+            {budgetOver && onGoSettings && (
+              <Button variant="ghost" size="sm" className="h-7 px-2 text-[11px]" onClick={onGoSettings}>
+                调整预算额度
+              </Button>
+            )}
+          </div>
+        )}
 
         <div className="mt-4 flex items-center gap-2.5">
           {hardBlocked ? (
@@ -775,13 +900,13 @@ export function RightsGatePanel({
               <Button variant="outline" className="flex-1" onClick={() => onDialogOpenChange(true)}>
                 弹窗复核
               </Button>
-              <Button className="flex-1" onClick={onConfirm}>
+              <Button className="flex-1" disabled={!readyToExport} onClick={onConfirm}>
                 确认并导出
               </Button>
             </>
           ) : (
             <Button variant="secondary" className="w-full" onClick={() => onDialogOpenChange(true)}>
-              查看权利核验详情
+              查看门禁核验详情
             </Button>
           )}
         </div>

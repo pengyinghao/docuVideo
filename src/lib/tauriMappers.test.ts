@@ -636,6 +636,59 @@ describe('tauriMappers entity conversions', () => {
     assert.equal(back.dataRetentionDays, 0)
   })
 
+  it('round-trips fullFidelity setting cleanly', () => {
+    const baseRust = {
+      localInferenceUrl: 'http://127.0.0.1:8766',
+      localServicePort: 8765,
+      models: [],
+      cloudApiEnabled: false,
+      defaultVoicePresetId: 'voice-docu-male',
+      defaultVoiceSpeed: 1,
+      defaultPauseLevel: 50,
+      defaultEmotionLevel: 50,
+      outputDir: '~/Movies/DocuVideo',
+      cacheDir: '~/Caches/DocuVideo',
+      sidecarBinaryPath: null,
+      ffmpegBinaryPath: null,
+      maxHeavyConcurrency: 1,
+      ytQuality: '1080p',
+      ytManualFallback: true,
+      exportResolution: '1920x1080',
+      rightsGateEnabled: true,
+      episodeBudgetLimit: 1.5,
+      monthlyBudgetLimit: 50,
+      fullFidelity: true,
+    }
+    const baseUi: AppSettings = {
+      voiceProfile: '',
+      voiceSpeed: '1.0×（正常）',
+      defaultVoiceId: 'voice-docu-male',
+      defaultPauseLevel: 50,
+      defaultEmotionLevel: 50,
+      episodeBudgetLimit: 1.5,
+      monthlyBudgetLimit: 50,
+      monthlyBudgetUsed: 0,
+      apiConfigured: false,
+      cloudApiEnabled: false,
+      deviceProfile: 'Apple Silicon',
+      localServiceRunning: true,
+      localServicePort: 8765,
+      localModels: [],
+      ytQuality: '1080p',
+      ytConcurrency: '1 路（本地单槽约束）',
+      ytManualFallback: true,
+      exportResolution: '1920 × 1080（跟随源视频 16:9）',
+      rightsGateEnabled: true,
+      cacheGb: 0,
+      cachePercent: 0,
+      modelCacheGb: 0,
+    }
+    const ui = mapSettingsFromRust(baseRust, baseUi)
+    assert.equal(ui.fullFidelity, true)
+    const back = mapSettingsToRust({ ...ui, fullFidelity: false }, baseRust)
+    assert.equal(back.fullFidelity, false)
+  })
+
   it('keeps empty media fields blank instead of falling back to static demo images', () => {
     const proj = mapProjectFromRust({
       id: 'proj-empty',

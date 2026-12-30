@@ -179,14 +179,15 @@ def test_style_parallel_preprocessing_returns_results_in_input_order(monkeypatch
 
     class MediaStub:
         def probe(self, path, cancel):
-            return {"hasVideo": True, "hasAudio": False, "duration": path}
+            return {"hasVideo": True, "hasAudio": False, "duration": int(path)}
 
     def cuts(media, path, info, threshold, cancel):
         entered.wait(timeout=3)
-        return path
+        return [i / 2 for i in range(1, int(path) + 1)], None, None
 
     monkeypatch.setattr(style, "_video_stats", cuts)
-    output = analyze_style(MediaStub(), {"videoPaths": [3, 2], "useModel": False},
+    monkeypatch.setattr(style, "_cover_stats", lambda *_: None)
+    output = analyze_style(MediaStub(), {"videoPaths": ["3", "2"], "useModel": False},
                            progress=lambda _, percent, message: progresses.append(percent))
     videos = output["styleProfile"]["features"]["videos"]
     assert [video["cutCount"] for video in videos] == [3, 2]

@@ -1,28 +1,88 @@
 use crate::error::{AppError, AppResult};
 use crate::models::{EdlClip, EdlDocument, Material, SegmentStatus, WorkbenchSegment};
-use crate::repo::{build_edit_summary, intervals_overlap, Repository};
+use crate::repo::{build_edit_summary_with_fidelity, intervals_overlap, Repository};
 use crate::time_util::now_iso8601;
 
-/// Validates segments and builds a pure EDL JSON document for `material_id`.
-///
-/// Rust owns EDL data storage and invariant checks; Python sidecar consumes this EDL
-/// to perform actual FFmpeg cutting/rendering/subtitle burn-in.
-///
-/// Enforces:
-/// - At least one kept clip exists
-/// - Every kept clip satisfies `0.0 <= src_in_sec < src_out_sec <= material.duration_sec`
-/// - No overlapping source intervals among kept clips on the same track
+/// Validates segments and builds a pure EDL JSON document for `material_id`,
+/// respecting the persisted `settings.full_fidelity` toggle.
 pub fn build_edl_for_material(repo: &Repository, material_id: &str) -> AppResult<EdlDocument> {
-    let material = repo.get_material(material_id)?;
-    let segments = repo.list_workbench_segments(material_id)?;
-    validate_and_build_edl(&material, &segments)
+    let full_fidelity = repo.get_settings().map(|s| s.full_fidelity).unwrap_or(false);
+    build_edl_for_material_with_fidelity(repo, material_id, full_fidelity)
 }
 
-/// Pure EDL validator & builder.
+/// Validates segments and builds a pure EDL JSON document for `material_id`
+/// with an explicit `full_fidelity` override.
+///
+/// When `full_fidelity == true`, user edits (deletes/trims/reorders/per-segment speeds)
+/// are preserved untouched in SQLite and temporarily bypassed to produce a single
+/// `full-source` clip covering `[0, original_duration)`.
+pub fn build_edl_for_material_with_fidelity(
+    repo: &Repository,
+    material_id: &str,
+    full_fidelity: bool,
+) -> AppResult<EdlDocument> {
+    let material = repo.get_material(material_id)?;
+    let segments = repo.list_workbench_segments(material_id)?;
+    validate_and_build_edl_with_fidelity(&material, &segments, full_fidelity)
+}
+
+/// Pure EDL validator & builder (standard editing mode).
 pub fn validate_and_build_edl(
     material: &Material,
     segments: &[WorkbenchSegment],
 ) -> AppResult<EdlDocument> {
+    validate_and_build_edl_with_fidelity(material, segments, false)
+}
+
+/// Pure EDL validator & builder with explicit `full_fidelity` flag.
+pub fn validate_and_build_edl_with_fidelity(
+    material: &Material,
+    segments: &[WorkbenchSegment],
+    full_fidelity: bool,
+) -> AppResult<EdlDocument> {
+    if full_fidelity {
+        let max_seg_end = segments
+            .iter()
+            .map(|s| s.end_sec.max(s.src_out_sec))
+            .fold(0.0_f64, f64::max);
+        let full_duration = if material.duration_sec > 0.0 && material.duration_sec.is_finite() {
+            material.duration_sec
+        } else {
+            max_seg_end
+        };
+        if !full_duration.is_finite() || full_duration <= 0.0 {
+            return Err(AppError::validation(format!(
+                "Material '{}' has no valid positive duration for full-fidelity EDL",
+                material.id
+            )));
+        }
+        let dur = round_ms(full_duration);
+        let clip = EdlClip {
+            segment_id: "full-source".to_string(),
+            order: 1,
+            track: "video".to_string(),
+            title: "完整源画面（完全保真）".to_string(),
+            src_in_sec: 0.0,
+            src_out_sec: dur,
+            duration_sec: dur,
+            timeline_in_sec: 0.0,
+            timeline_out_sec: dur,
+            speed: 1.0,
+        };
+        return Ok(EdlDocument {
+            version: "1.0".to_string(),
+            project_id: material.project_id.clone(),
+            material_id: material.id.clone(),
+            source_path: material.file_path.clone(),
+            original_duration_sec: dur,
+            edited_duration_sec: dur,
+            deleted_duration_sec: 0.0,
+            compression_ratio: 0.0,
+            clips: vec![clip],
+            generated_at: now_iso8601(),
+        });
+    }
+
     let mut kept: Vec<&WorkbenchSegment> = segments
         .iter()
         .filter(|s| s.is_kept && s.status == SegmentStatus::Keep)
@@ -88,7 +148,12 @@ pub fn validate_and_build_edl(
         }
     }
 
-    let summary = build_edit_summary(&material.id, material.duration_sec, segments);
+    let summary = build_edit_summary_with_fidelity(
+        &material.id,
+        material.duration_sec,
+        segments,
+        false,
+    );
 
     let mut cursor = 0.0_f64;
     let mut clips = Vec::with_capacity(kept.len());

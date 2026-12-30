@@ -3,6 +3,8 @@ import {
   Activity,
   ArrowLeft,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Cpu,
   History,
   Info,
@@ -11,23 +13,13 @@ import {
 import { Badge, Button, Card } from '@/components/ui'
 import { StyleRadarChart } from '@/components/charts'
 import { PageBanner } from '@/components/shared/PageBanner'
-import { StyleManualReviewCard } from '@/components/features/style/StyleManualReviewCard'
-import { mapStyleProfileToRadar, STYLE_STATUS_LABELS } from '@/lib/tauriMappers'
-import type { StyleManualScores, StyleProfile } from '@/lib/tauriBindings'
+import { mapStyleProfileToRadar } from '@/lib/tauriMappers'
+import type { StyleProfile } from '@/lib/tauriBindings'
 
 interface TrainingResultPageProps {
   profile: StyleProfile | null
   styleProfiles: StyleProfile[]
   onSelectProfile: (profile: StyleProfile) => void
-  onSaveScores?: (
-    profileId: string,
-    scores: StyleManualScores,
-    reviewer: string,
-    notes: string
-  ) => Promise<void> | void
-  onPublishProfile?: (profileId: string) => Promise<void> | void
-  onArchiveProfile?: (profileId: string) => Promise<void> | void
-  onRollbackProfile?: (profileId: string) => Promise<void> | void
   onBackToTraining: () => void
   onApplyToProject: () => void
 }
@@ -51,31 +43,42 @@ export function TrainingResultPage({
   profile,
   styleProfiles,
   onSelectProfile,
-  onSaveScores,
-  onPublishProfile,
-  onArchiveProfile,
-  onRollbackProfile,
   onBackToTraining,
   onApplyToProject,
 }: TrainingResultPageProps) {
+  const [showHistory, setShowHistory] = React.useState(false)
+
+  const activeProfile = React.useMemo(
+    () => styleProfiles.find((p) => p.status === 'published') ?? styleProfiles[0] ?? null,
+    [styleProfiles]
+  )
+  const displayProfile = profile ?? activeProfile
+  const archivedProfiles = React.useMemo(
+    () =>
+      styleProfiles
+        .filter((p) => p.id !== activeProfile?.id)
+        .sort((a, b) => b.version - a.version),
+    [styleProfiles, activeProfile?.id]
+  )
+
   const previousProfile = React.useMemo(() => {
-    if (!profile) return null
-    return styleProfiles.find((p) => p.version < profile.version) ?? null
-  }, [profile, styleProfiles])
+    if (!displayProfile) return null
+    return styleProfiles.find((p) => p.version < displayProfile.version) ?? null
+  }, [displayProfile, styleProfiles])
 
   const radarData = React.useMemo(() => {
-    if (!profile) return []
-    return mapStyleProfileToRadar(profile, previousProfile)
-  }, [profile, previousProfile])
+    if (!displayProfile) return []
+    return mapStyleProfileToRadar(displayProfile, previousProfile)
+  }, [displayProfile, previousProfile])
 
-  if (!profile) {
+  if (!displayProfile) {
     return (
       <div className="mx-auto max-w-[1440px] space-y-5">
         <Card className="flex flex-col items-center justify-center gap-3 py-16 text-center">
           <Sparkles className="h-10 w-10 text-[#8fb4a7]" />
           <h1 className="text-xl font-bold text-[#173342]">暂无风格训练结果</h1>
           <p className="max-w-md text-sm text-[#5a7280]">
-            请先前往「风格训练」页面选择 1–50 条项目视频并运行分析，结果将自动保存至 SQLite 并支持版本回溯。
+            请先前往「风格训练」页面选择 1–50 条训练参考视频并运行分析，完成后自动生效为当前项目风格档案。
           </p>
           <Button onClick={onBackToTraining}>
             <ArrowLeft className="h-4 w-4" />
@@ -86,9 +89,10 @@ export function TrainingResultPage({
     )
   }
 
-  const confidencePct = Math.round(Math.max(0, Math.min(1, profile.confidence)) * 100)
-  const isAsr = profile.engine.includes('faster-whisper')
-  const features = profile.features ?? {}
+  const isViewingActive = !activeProfile || displayProfile.id === activeProfile.id
+  const confidencePct = Math.round(Math.max(0, Math.min(1, displayProfile.confidence)) * 100)
+  const isAsr = displayProfile.engine.includes('faster-whisper')
+  const features = displayProfile.features ?? {}
   const videos = Array.isArray(features.videos) ? features.videos : []
   const sampleStats = features.sampleTextStats
 
@@ -101,43 +105,50 @@ export function TrainingResultPage({
           </span>
           <div>
             <h1 className="flex flex-wrap items-baseline gap-2 text-[28px] font-bold tracking-tight text-[#173342]">
-              <span>训练结果</span>
+              <span>{isViewingActive ? '当前生效风格' : '历史风格档案'}</span>
               <span className="font-normal text-[#6f8994]">|</span>
-              <span>风格档案 v{profile.version}</span>
+              <span>v{displayProfile.version}</span>
               <span className="text-lg font-medium text-[#3c5663]">置信度</span>
               <span className="text-[32px] font-bold text-[var(--primary)] tabular-nums">
                 {confidencePct}%
               </span>
             </h1>
             <p className="mt-1 text-sm text-[#46616e]">
-              基于 {profile.sourceVideos.length} 条参考视频真实分析 · {profile.createdAt}
+              基于 {displayProfile.sourceVideos.length} 条训练参考视频分析 · {displayProfile.createdAt}
+              {isViewingActive && ' · 无需人工评分，后续文案与配音自动应用'}
             </p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Badge
-            variant={
-              (profile.status ?? 'draft') === 'published'
-                ? 'default'
-                : (profile.status ?? 'draft') === 'archived'
-                  ? 'neutral'
-                  : 'warning'
-            }
+            variant={isViewingActive ? 'default' : 'neutral'}
             className="px-3 py-1 text-xs"
           >
-            {STYLE_STATUS_LABELS[profile.status ?? 'draft']}
+            {isViewingActive ? '已自动生效' : '历史版本'}
           </Badge>
           <Badge variant={isAsr ? 'default' : 'warning'} className="gap-1 px-3 py-1 text-xs">
             <Cpu className="h-3.5 w-3.5" />
             {isAsr ? '启发式 + faster-whisper ASR' : 'FFmpeg 离线启发式'}
           </Badge>
-          {profile.fallbackCodes.length > 0 && (
+          {displayProfile.fallbackCodes.length > 0 && (
             <Badge variant="neutral" className="text-[11px]">
-              回退：{profile.fallbackCodes.join(', ')}
+              回退：{displayProfile.fallbackCodes.join(', ')}
             </Badge>
           )}
         </div>
       </PageBanner>
+
+      {!isViewingActive && activeProfile && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#cde4db] bg-[#f4fbf8] px-4 py-2.5 text-xs text-[#35515e]">
+          <span>
+            正在查看历史归档版本 <strong>v{displayProfile.version}</strong>；当前实际生效的是最新版本{' '}
+            <strong>v{activeProfile.version}</strong>。
+          </span>
+          <Button size="sm" variant="outline" onClick={() => onSelectProfile(activeProfile)}>
+            切回当前生效 (v{activeProfile.version})
+          </Button>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Card 1: Scores & Radar */}
@@ -248,16 +259,19 @@ export function TrainingResultPage({
           )}
         </Card>
 
-        {/* Card 3: Notes & Version history */}
+        {/* Card 3: Notes & collapsible archived history */}
         <Card className="flex flex-col justify-between p-5 lg:col-span-4">
           <div className="space-y-3">
             <h2 className="flex items-center gap-2 text-base font-bold text-[#173342]">
               <Info className="h-4 w-4 text-[#0e9f8a]" />
-              引擎说明与限制
+              引擎说明与自动生效状态
             </h2>
-            {profile.notes.length > 0 ? (
+            <div className="rounded-xl border border-[#b7e2d4] bg-[#f2fbf7] p-3 text-xs leading-relaxed text-[#0b6b5c]">
+              新训练完成的风格档案会自动覆盖旧版本并立即生效，无需人工星级评分或发布审批。
+            </div>
+            {displayProfile.notes.length > 0 ? (
               <ul className="space-y-2 text-xs leading-relaxed text-[#46616e]">
-                {profile.notes.map((note) => (
+                {displayProfile.notes.map((note) => (
                   <li key={note} className="rounded-xl bg-[#f4faf7] p-3">
                     {note}
                   </li>
@@ -268,61 +282,53 @@ export function TrainingResultPage({
             )}
           </div>
 
-          <div className="mt-4 space-y-2 border-t border-[#edf5f1] pt-3">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-[#173342]">
-              <History className="h-3.5 w-3.5 text-[#0e9f8a]" />
-              风格档案历史（SQLite）
-            </div>
-            <div className="max-h-40 space-y-1.5 overflow-y-auto">
-              {styleProfiles.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => onSelectProfile(p)}
-                  className={`flex w-full cursor-pointer items-center justify-between rounded-xl border px-3 py-2 text-left text-xs ${
-                    p.id === profile.id
-                      ? 'border-[#0e9f8a] bg-[#edf9f4]'
-                      : 'border-[#e3efe9] bg-[#f9fdfb] hover:border-[#b7dfd2]'
-                  }`}
-                >
-                  <span className="flex items-center gap-1.5 font-semibold text-[#173342]">
-                    v{p.version}
-                    <Badge
-                      variant={
-                        (p.status ?? 'draft') === 'published'
-                          ? 'default'
-                          : (p.status ?? 'draft') === 'archived'
-                            ? 'neutral'
-                            : 'warning'
-                      }
-                      className="px-1.5 py-0 text-[9px]"
+          {archivedProfiles.length > 0 && (
+            <div className="mt-4 space-y-2 border-t border-[#edf5f1] pt-3">
+              <button
+                type="button"
+                onClick={() => setShowHistory((v) => !v)}
+                className="flex min-h-[40px] w-full cursor-pointer items-center justify-between text-[13px] font-semibold text-[#46616e] hover:text-[#173342]"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <History className="h-3.5 w-3.5 text-[#0e9f8a]" />
+                  历史版本（{archivedProfiles.length}）
+                </span>
+                {showHistory ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </button>
+              {showHistory && (
+                <div className="max-h-40 space-y-1.5 overflow-y-auto pt-1">
+                  {archivedProfiles.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => onSelectProfile(p)}
+                      className={`flex w-full cursor-pointer items-center justify-between rounded-xl border px-3 py-2 text-left text-xs ${
+                        p.id === displayProfile.id
+                          ? 'border-[#0e9f8a] bg-[#edf9f4]'
+                          : 'border-[#e3efe9] bg-[#f9fdfb] hover:border-[#b7dfd2]'
+                      }`}
                     >
-                      {p.status === 'published'
-                        ? '已发布'
-                        : p.status === 'archived'
-                          ? '归档'
-                          : '草稿'}
-                    </Badge>
-                  </span>
-                  <span className="font-mono text-[#0b6b5c] tabular-nums">
-                    {Math.round(p.confidence * 100)}%
-                  </span>
-                </button>
-              ))}
+                      <span className="flex items-center gap-1.5 font-semibold text-[#173342]">
+                        v{p.version}
+                        <Badge variant="neutral" className="px-1.5 py-0 text-[9px]">
+                          历史
+                        </Badge>
+                      </span>
+                      <span className="font-mono text-[#0b6b5c] tabular-nums">
+                        {Math.round(p.confidence * 100)}%
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
-          </div>
+          )}
         </Card>
       </div>
-
-      {onSaveScores && onPublishProfile && (
-        <StyleManualReviewCard
-          profile={profile}
-          onSaveScores={onSaveScores}
-          onPublish={onPublishProfile}
-          onArchive={onArchiveProfile}
-          onRollback={onRollbackProfile}
-        />
-      )}
 
       <div className="flex flex-wrap items-center justify-center gap-4 pt-2">
         <Button

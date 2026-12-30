@@ -2,6 +2,7 @@
 import base64
 from collections import Counter
 from itertools import zip_longest
+from math import ceil
 from pathlib import Path
 import re
 from time import monotonic
@@ -10,7 +11,7 @@ from ..contracts import MAX_REFERENCE_PATHS, validate_reference_suffix
 from ..errors import SidecarError, require
 from ..lifecycle import task_scratch
 from ..runner import check_cancel
-from .ingest import search_exclusions
+from .ingest import HAN, chinese_filter_summary, exclude_chinese_option, search_exclusions
 from .parallel import concurrency, ordered_analysis, representatives
 from .providers import infer_with_cancel
 
@@ -19,8 +20,10 @@ RERANK_BATCH_LIMIT = 4
 TASK_TIMEOUT = 165
 QUERY_TIMEOUT = 45
 QUERY_RETRY_TIMEOUT = 25
-RANK_TIMEOUT = 35
-RANK_RESERVE = RANK_TIMEOUT + 2
+RANK_TIMEOUT = 50
+RANK_MIN_BATCH_TIMEOUT = 38
+RANK_RESERVE = RANK_TIMEOUT + 15
+THUMB_RESERVE = 12
 RANK_BATCH_SIZE = 4
 SHEET_TILE_EDGE = 192
 SEED_WORKERS = 4
@@ -36,7 +39,6 @@ SKIPPABLE_SEED_ERRORS = {
 }
 QUERY_OPERATION = "similarQueries"
 RANK_OPERATION = "similarRank"
-HAN = re.compile(r"[\u3400-\u9fff]")
 WORDS = re.compile(r"[a-zA-Z]{3,}|[\u3400-\u9fff]{2,4}")
 STOP_WORDS = set("about after also and are been but can could for from have here how into just like "
                  "more only really some than that the their them then there these they this those "
@@ -75,14 +77,20 @@ def valid_strings(values):
     return unique_queries(value for value in values if valid_query(value)) if isinstance(values, list) else []
 
 
-def validated_analysis(result):
+def english_query(value):
+    return value.isascii() and bool(re.search(r"[a-zA-Z]", value))
+
+
+def validated_analysis(result, exclude_chinese=False):
     queries = result.get("queries")
     if isinstance(queries, dict):
         queries = valid_strings(queries.get("zh")) + valid_strings(queries.get("en"))
     queries = valid_strings(queries)
+    if exclude_chinese:
+        queries = [q for q in queries if english_query(q)]
     require(bool(queries), "Model returned no usable queries", "INFERENCE_RESULT_INVALID")
     selected = queries[:6]
-    if not all(language_coverage(selected)) and all(language_coverage(queries)):
+    if not exclude_chinese and not all(language_coverage(selected)) and all(language_coverage(queries)):
         missing_han = not language_coverage(selected)[0]
         selected[-1] = next(q for q in queries if bool(HAN.search(q)) == missing_han
                             and (missing_han or re.search(r"[a-zA-Z]", q)))
@@ -107,8 +115,15 @@ def discovery_infer(model, operation, payload, timeout, cancel):
         raise
 
 
-def discover_queries(model, primary, extra, notes, cancel):
+def discover_queries(model, primary, extra, notes, cancel, *, exclude_chinese=False):
     analysis = {}
+    if exclude_chinese:
+        remaining = cancel.end - monotonic() - RANK_RESERVE - THUMB_RESERVE
+        require(remaining > 0, "No time left for visual query inference", "INFERENCE_TIMEOUT")
+        return validated_analysis(discovery_infer(
+            model, QUERY_OPERATION, {"frames": (primary + extra)[:QUERY_FRAME_LIMIT],
+                                     "excludeChinese": True},
+            min(QUERY_TIMEOUT, remaining), cancel), True)
     for retry, frames, timeout in ((False, (primary + extra)[:QUERY_FRAME_LIMIT], QUERY_TIMEOUT),
                                    (True, representatives(primary, 2), QUERY_RETRY_TIMEOUT)):
         try:
@@ -256,11 +271,12 @@ HAN_FILLERS = re.compile(
 HAN_RUN = re.compile(r"[\u3400-\u9fff]+")
 
 
-def speech_terms(segments):
+def speech_terms(segments, *, exclude_chinese=False):
     text = "\n".join(segment["text"].casefold() for segment in segments)
     counts = Counter(word for word in re.findall(r"[a-z]{3,}", text) if word not in STOP_WORDS)
     positions = {}
-    for run in HAN_RUN.finditer(HAN_FILLERS.sub(lambda match: " " * len(match[0]), text)):
+    han_text = "" if exclude_chinese else HAN_FILLERS.sub(lambda match: " " * len(match[0]), text)
+    for run in HAN_RUN.finditer(han_text):
         for length in (2, 3, 4):
             for position in range(run.start(), run.end() - length + 1):
                 term = text[position:position + length]
@@ -295,7 +311,7 @@ def sample_speech(media, path, duration, audio, max_seconds, cancel):
     media.ffmpeg([*args, *output], timeout=10, cancel_event=cancel)
 
 
-def speech_queries(media, asr, seeds, work, notes, sample_elapsed, progress, cancel):
+def speech_queries(media, asr, seeds, work, notes, sample_elapsed, progress, cancel, *, exclude_chinese=False):
     audio_seeds = [(index, seed[0]) for index, seed in enumerate(seeds) if seed[3]]
     if not audio_seeds or not asr or not asr.ready():
         return []
@@ -304,7 +320,7 @@ def speech_queries(media, asr, seeds, work, notes, sample_elapsed, progress, can
         notes.append(f"Audio fallback selected {len(selected)} of {len(audio_seeds)} seeds with audio.")
     max_seconds = min(5 if len(seeds) > 5 else 20, AUDIO_SECONDS_LIMIT // len(selected))
     budget = Deadline(cancel, max(0, min(LOCAL_SAMPLE_TIMEOUT - sample_elapsed,
-                                        cancel.end - monotonic() - 30)))
+                                        cancel.end - monotonic() - (RANK_RESERVE + THUMB_RESERVE if exclude_chinese else 30))))
     queries = []
     for position, (index, entry) in enumerate(selected):
         check_cancel(cancel)
@@ -315,7 +331,7 @@ def speech_queries(media, asr, seeds, work, notes, sample_elapsed, progress, can
         attempt = Deadline(budget, (budget.end - monotonic()) / (len(selected) - position))
         try:
             sample_speech(media, entry["path"], entry["durationSec"], audio, max_seconds, attempt)
-            terms = speech_terms(asr.transcribe(audio, attempt))
+            terms = speech_terms(asr.transcribe(audio, attempt), exclude_chinese=exclude_chinese)
             if terms:
                 queries.append(" ".join(terms))
         except SidecarError as exc:
@@ -328,8 +344,8 @@ def speech_queries(media, asr, seeds, work, notes, sample_elapsed, progress, can
     return queries
 
 
-def recall(ingest, queries, excluded, notes, progress, cancel, *, reserve=25):
-    results, failures, matches, filtered = [], [], {}, set()
+def recall(ingest, queries, excluded, notes, progress, cancel, *, reserve=25, exclude_chinese=True, limit=10):
+    results, failures, matches, filtered, chinese_ids = [], [], {}, set(), set()
     for index, query in enumerate(queries):
         check_cancel(cancel)
         remaining = cancel.end - monotonic() - reserve
@@ -337,8 +353,10 @@ def recall(ingest, queries, excluded, notes, progress, cancel, *, reserve=25):
             notes.append("YouTube search reached its time budget.")
             break
         try:
-            response = ingest.search(query, 10, cancel_event=cancel, excluded=excluded,
-                                     timeout=min(12, remaining))
+            response = ingest.search(query, max(10, limit), cancel_event=cancel, excluded=excluded,
+                                     timeout=min(12, remaining), exclude_chinese=exclude_chinese,
+                                     report_ids=True)
+            chinese_ids.update(response.get("excludedChineseIds", []))
             batch = response["candidates"]
             filtered.update(response.get("excludedIds", []))
             results.append(batch)
@@ -351,7 +369,7 @@ def recall(ingest, queries, excluded, notes, progress, cancel, *, reserve=25):
             if exc.code == "INGEST_RATE_LIMITED":
                 break
         progress("search", 30 + 30 * (index + 1) / len(queries), "Searching YouTube metadata")
-    if failures and (not results or not matches):
+    if failures and not results:
         raise failures[-1]
     if failures:
         notes.append("Partial YouTube search: " + ", ".join(sorted({exc.code for exc in failures})))
@@ -361,7 +379,8 @@ def recall(ingest, queries, excluded, notes, progress, cancel, *, reserve=25):
         for candidate in row:
             if candidate is not None and len(candidates) < 30:
                 candidates.setdefault(candidate["id"], candidate)
-    return [candidate | {"matchedQueries": matches[key]} for key, candidate in candidates.items()], sorted(filtered)
+    return ([candidate | {"matchedQueries": matches[key]} for key, candidate in candidates.items()
+             if key not in chinese_ids], sorted(filtered), len(chinese_ids))
 
 
 def thumbnail(media, candidate_id, path, cancel):
@@ -453,12 +472,15 @@ def rank(media, candidates, queries, seeds, model, allow_fallback, work, notes, 
                      "heuristic scores compared all sampled seeds.")
     eligible = [(candidate, jpeg) for candidate, jpeg in rows if jpeg is not None]
     shortlist = eligible[:min(batch_size * RERANK_BATCH_LIMIT, max(batch_size, limit * 2))]
-    if len(shortlist) < len(eligible):
-        notes.append("Visual model shortlist capped; remaining candidates have heuristic evidence only.")
     scored = {}
+    failure = None
+    if not shortlist:
+        if rows and not allow_fallback:
+            raise SidecarError("INGEST_UNAVAILABLE", "No candidate thumbnails available for visual ranking")
+        return [candidate for candidate, _ in rows]
     for start in range(0, len(shortlist), batch_size):
         check_cancel(cancel)
-        if cancel.end - monotonic() < RANK_RESERVE:
+        if cancel.end - monotonic() < 10:
             notes.append("Visual reranking reached its time budget; keeping completed scores.")
             break
         batch = shortlist[start:start + batch_size]
@@ -466,37 +488,47 @@ def rank(media, candidates, queries, seeds, model, allow_fallback, work, notes, 
         try:
             sheet = candidate_sheet(media, batch, work, cancel)
             remaining = cancel.end - monotonic() - 1
-            if remaining < RANK_TIMEOUT:
+            if remaining < 8:
                 notes.append("Visual reranking reached its time budget; keeping completed scores.")
                 break
+            # A four-seed batch can take about 30 seconds. Avoid spending the
+            # remaining budget on several deadlines too short for any to finish.
+            batches_needed = max(1, ceil((min(len(shortlist), limit) - len(scored)) / batch_size))
+            timeout = min(RANK_TIMEOUT, max(RANK_MIN_BATCH_TIMEOUT, remaining / batches_needed + 3),
+                          remaining)
             result = discovery_infer(model, RANK_OPERATION, {
                 "frames": references + [model_frame(0, sheet, 0)],
                 "seedCount": len(references), "candidates": metadata, "candidateContactSheet": True,
-            }, RANK_TIMEOUT, cancel)
+            }, timeout, cancel)
             ranks = validated_ranks(result, {row["id"] for row in metadata}, len(references))
             scores = {identifier: (score, reason, references[seed]["seedIndex"])
                       for identifier, (score, reason, seed) in ranks.items()}
         except SidecarError as exc:
-            if exc.code == "CANCELLED" or not allow_fallback:
+            if exc.code == "CANCELLED":
                 raise
+            failure = exc
             if exc.code == "INFERENCE_TIMEOUT":
                 notes.append("Visual reranking batch timed out; keeping completed scores "
                              "and using heuristic scores for remaining candidates.")
             else:
                 notes.append(f"Visual reranking attempt failed ({exc.code}): {exc}.")
-            break
+            continue
         scored.update(scores)
         if len(scores) < len(batch):
             notes.append(f"Visual model returned usable ranks for {len(scores)} of {len(batch)} candidates.")
         progress("rerank", 80 + 18 * min(start + batch_size, len(shortlist)) / len(shortlist),
                  "Reranking with local visual model")
-    if rows and not scored and not allow_fallback:
-        raise SidecarError("INGEST_UNAVAILABLE", "No candidate thumbnails available for visual ranking")
+        if len(scored) >= limit:
+            break
+    if len(scored) < min(limit, len(rows)) and len(shortlist) < len(eligible):
+        notes.append("Visual model shortlist capped; remaining candidates have heuristic evidence only.")
+    if not scored and not allow_fallback:
+        raise failure or SidecarError("INFERENCE_TIMEOUT", "Visual reranking reached its time budget")
     ranked = []
     for candidate, _ in rows:
         if candidate["id"] in scored:
             score, reason, seed = scored[candidate["id"]]
-            ranked.append(candidate | {"similarity": round(0.9 * score + candidate["similarity"] / 5),
+            ranked.append(candidate | {"similarity": round(score),
                                        "similarityReason": reason, "seedIndex": seed,
                                        "method": "vlm", "confidence": "medium"})
         elif allow_fallback:
@@ -527,12 +559,18 @@ def _find_similar(media, ingest, payload, vlm, asr, progress, cancel):
     require(type(limit) is int and 1 <= limit <= 20, "limit must be an integer from 1 to 20")
     require(isinstance(supplied, list) and len(supplied) <= 8 and all(valid_query(q) for q in supplied),
             "queries must contain at most eight valid search queries")
+    exclude_chinese = exclude_chinese_option(payload)
     for key in ("useModel", "allowFallback"):
         require(key not in payload or type(payload[key]) is bool, f"{key} must be boolean")
     use_model, allow_fallback = payload.get("useModel", True), payload.get("allowFallback", True)
     require(use_model or allow_fallback, "useModel:false requires allowFallback:true")
     excluded = search_exclusions(payload)
     notes, timings = [], {}
+    if exclude_chinese:
+        original = supplied
+        supplied = [q for q in supplied if english_query(q)]
+        if len(supplied) < len(original):
+            notes.append(f"Discarded {len(original) - len(supplied)} non-ASCII or non-English search queries.")
     start = monotonic()
     progress("analyze", 2, "Sampling reference videos")
     with task_scratch(media.config.work_dir) as directory:
@@ -550,21 +588,28 @@ def _find_similar(media, ingest, payload, vlm, asr, progress, cancel):
                 notes.append(f"Visual query generation used {len(primary)} representative seeds.")
             progress("analyze", 20, "Generating visual search queries")
             try:
-                analysis = discover_queries(vlm, primary, extra, notes, cancel)
-                model = vlm
+                analysis = discover_queries(vlm, primary, extra, notes, cancel,
+                                            exclude_chinese=exclude_chinese)
             except SidecarError as exc:
                 if exc.code == "CANCELLED" or not allow_fallback:
                     raise
-                notes.append(f"Local visual analysis unavailable ({exc.code}): {exc}.")
-        if model:
+                notes.append(f"Local visual query generation unavailable ({exc.code}): {exc}.")
+            model = vlm
+        if analysis:
             generated = analysis["queries"]
         else:
             progress("analyze", 25, "Preparing fallback search queries")
-            generated = speech_queries(media, asr, seeds, work, notes, sample_elapsed, progress, cancel)
+            generated = speech_queries(media, asr, seeds, work, notes, sample_elapsed, progress, cancel,
+                                       exclude_chinese=exclude_chinese)
             if generated:
                 notes.append("Fallback queries contain recurring terms from local audio samples.")
             elif supplied:
                 notes.append("Fallback used caller-provided search queries; topic is unknown.")
+            elif exclude_chinese:
+                generated = ["documentary close up real world process",
+                             "observational documentary practical demonstration",
+                             "hands on work close up documentary"]
+                notes.append("Fallback used general English visual search queries.")
             else:
                 raise SidecarError("NEEDS_QUERIES",
                                    "No usable visual or speech keywords. Supply search queries.",
@@ -573,18 +618,20 @@ def _find_similar(media, ingest, payload, vlm, asr, progress, cancel):
         timings["analyze"] = round((monotonic() - start) * 1000)
         start = monotonic()
         progress("search", 30, "Searching YouTube metadata")
-        candidates, filtered = recall(ingest, queries, excluded, notes, progress, cancel,
-                                      reserve=RANK_RESERVE if model else 25)
+        candidates, filtered, chinese_count = recall(
+            ingest, queries, excluded, notes, progress, cancel,
+            reserve=RANK_RESERVE + THUMB_RESERVE if model else 25, exclude_chinese=exclude_chinese, limit=limit)
+        notes.extend(chinese_filter_summary(chinese_count)["notes"])
         timings["search"] = round((monotonic() - start) * 1000)
         start = monotonic()
         progress("rerank", 60, "Comparing candidate evidence")
         ranked = rank(media, candidates, queries, seeds, model, allow_fallback, work, notes, progress, cancel, limit)
         timings["rerank"] = round((monotonic() - start) * 1000)
     check_cancel(cancel)
-    ranked.sort(key=lambda candidate: -candidate["similarity"])
+    ranked.sort(key=lambda candidate: (candidate["method"] != "vlm", -candidate["similarity"]))
     ranked = ranked[:limit]
     methods = {candidate["method"] for candidate in ranked}
-    method = "mixed" if len(methods) > 1 else next(iter(methods), "vlm" if model else "heuristic")
+    method = "mixed" if len(methods) > 1 else next(iter(methods), "heuristic")
     summaries = [seed[0] for seed in seeds]
     reference = {"durationSec": sum(seed["durationSec"] for seed in summaries),
                  "seedCount": len(summaries)}
@@ -593,7 +640,7 @@ def _find_similar(media, ingest, payload, vlm, asr, progress, cancel):
     reference.update({key: analysis[key] for key in ("topics", "visualStyleNotes") if key in analysis})
     result = {"reference": reference, "seeds": summaries, "references": summaries, "skippedSeeds": skipped,
               "queries": queries, "candidates": ranked, "method": method,
-              "usedFallback": model is None or method != "vlm", "notes": notes, "timingsMs": timings}
+              "usedFallback": not analysis or method != "vlm", "excludedChineseCount": chinese_count, "notes": notes, "timingsMs": timings}
     if excluded:
         result.update(excludedCount=len(filtered), excludedIds=filtered)
     return result

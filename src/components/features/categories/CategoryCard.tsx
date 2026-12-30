@@ -36,7 +36,7 @@ export function CategoryCard({ category, onEnter, onEdit, onDelete }: CategoryCa
                 }}
                 aria-label={`编辑分类 ${category.name}`}
                 title="编辑分类"
-                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg bg-[#173342]/75 text-white backdrop-blur-xs transition-colors hover:bg-[var(--primary)]"
+                className="flex h-[36px] w-[36px] cursor-pointer items-center justify-center rounded-lg bg-[#173342]/75 text-white backdrop-blur-xs transition-colors hover:bg-[var(--primary)]"
               >
                 <Pencil className="h-3.5 w-3.5" />
               </button>
@@ -50,7 +50,7 @@ export function CategoryCard({ category, onEnter, onEdit, onDelete }: CategoryCa
                 }}
                 aria-label={`删除分类 ${category.name}`}
                 title="删除分类"
-                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg bg-[#173342]/75 text-white backdrop-blur-xs transition-colors hover:bg-[var(--destructive)]"
+                className="flex h-[36px] w-[36px] cursor-pointer items-center justify-center rounded-lg bg-[#173342]/75 text-white backdrop-blur-xs transition-colors hover:bg-[var(--destructive)]"
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </button>

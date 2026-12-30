@@ -42,7 +42,7 @@ export const WorkbenchMaterialBar = React.memo(function WorkbenchMaterialBar({
           <button
             type="button"
             onClick={() => setExpanded((v) => !v)}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-1.5 py-0.5 text-xs font-bold text-[#173342] transition-colors hover:bg-[#eff7f3]"
+            className="inline-flex h-[38px] cursor-pointer items-center gap-1.5 rounded-lg px-3 text-[13px] font-bold text-[#173342] transition-colors hover:bg-[#eff7f3]"
             aria-expanded={expanded}
             aria-label={expanded ? '收起工作台视频列表' : '展开工作台视频列表'}
           >
@@ -74,7 +74,7 @@ export const WorkbenchMaterialBar = React.memo(function WorkbenchMaterialBar({
         <Button
           size="sm"
           variant="outline"
-          className="h-7 shrink-0 gap-1 border-[#bfe3d6] bg-[#f4fbf8] px-2.5 text-[11px] font-semibold text-[#0b6b5c] hover:bg-[#e2f5ee]"
+          className="shrink-0 border-[#bfe3d6] bg-[#f4fbf8] font-semibold text-[#0b6b5c] hover:bg-[#e2f5ee]"
           onClick={onOpenAddDialog}
         >
           <Plus className="h-3.5 w-3.5" />
@@ -95,8 +95,8 @@ export const WorkbenchMaterialBar = React.memo(function WorkbenchMaterialBar({
         >
           {entries.length === 0 && (
             <div className="flex w-full items-center justify-between gap-3 rounded-xl border border-dashed border-[#cde4da] bg-[#f8fcfa] px-3 py-2 text-xs text-[#617981]">
-              <span>工作台暂无视频，点击右侧「添加视频」从素材池加入，或导入本地视频开始剪辑。</span>
-              <Button size="sm" className="h-7 shrink-0 px-2.5 text-[11px]" onClick={onOpenAddDialog}>
+              <span>工作台暂无 YouTube 源视频，请先从相似推荐或素材池抓取后加入剪辑。</span>
+              <Button size="sm" className="shrink-0" onClick={onOpenAddDialog}>
                 <Plus className="h-3 w-3" />
                 添加视频
               </Button>
@@ -193,9 +193,9 @@ export const WorkbenchMaterialBar = React.memo(function WorkbenchMaterialBar({
                   }}
                   aria-label={`删除 ${entry.title}`}
                   title="删除此视频"
-                  className="absolute right-1 top-1 flex h-5 w-5 cursor-pointer items-center justify-center rounded-md text-[#8aa3ad] opacity-75 transition-opacity hover:bg-[#ffeaea] hover:text-[#b33838] group-hover:opacity-100"
+                  className="absolute right-1 top-1 flex h-[36px] w-[36px] cursor-pointer items-center justify-center rounded-lg text-[#8aa3ad] opacity-80 transition-opacity hover:bg-[#ffeaea] hover:text-[#b33838] group-hover:opacity-100"
                 >
-                  <Trash2 className="h-3 w-3" />
+                  <Trash2 className="h-3.5 w-3.5" />
                 </button>
               </div>
             )

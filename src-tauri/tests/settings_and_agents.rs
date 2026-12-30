@@ -967,6 +967,7 @@ fn test_db_retention_cleanup_preserves_running_exports_and_budget() {
             duration_sec: Some(60.0),
             thumbnail: None,
             status: Some(MaterialStatus::Ready),
+            role: None,
             rights_status: Some(RightsStatus::Cc),
             file_path: None,
             metadata: None,

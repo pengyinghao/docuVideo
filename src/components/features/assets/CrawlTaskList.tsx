@@ -34,6 +34,7 @@ interface CrawlTaskListProps {
   onSendToWorkbench: (task: CrawlTaskItem) => void
   onManualUpload: (id: string) => void
   onImportLocal?: (categoryId?: string) => void
+  onGoUploadReference?: () => void
   onDiscard: (id: string) => void
   onRestore: (id: string) => void
   onDelete?: (task: CrawlTaskItem) => void
@@ -73,7 +74,8 @@ export function CrawlTaskList({
   onRetry,
   onSendToWorkbench,
   onManualUpload,
-  onImportLocal,
+  onImportLocal: _onImportLocal,
+  onGoUploadReference,
   onDiscard,
   onRestore,
   onDelete,
@@ -104,10 +106,10 @@ export function CrawlTaskList({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {onImportLocal && (
-            <Button size="sm" variant="outline" onClick={() => onImportLocal()}>
+          {onGoUploadReference && (
+            <Button size="sm" variant="outline" onClick={onGoUploadReference}>
               <Upload className="h-3.5 w-3.5" />
-              导入本地视频
+              导入训练参考视频
             </Button>
           )}
           <span className="inline-flex items-center gap-1.5 rounded-full bg-[#edf9f4] px-3 py-1 text-[11px] font-medium text-[#0b6b5c]">
@@ -129,7 +131,7 @@ export function CrawlTaskList({
               key={opt.value}
               type="button"
               onClick={() => setFilter(opt.value)}
-              className={`cursor-pointer rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+              className={`min-h-[36px] cursor-pointer rounded-full px-3.5 py-1.5 text-[13px] font-medium transition-colors ${
                 active
                   ? 'bg-[#0e9f8a] text-white'
                   : 'bg-[#f2f8f5] text-[#526c78] hover:bg-[#e1f2eb]'
@@ -145,7 +147,10 @@ export function CrawlTaskList({
       <div className="divide-y divide-[#edf5f1]">
         {filtered.length === 0 && (
           <div className="py-10 text-center text-sm text-[#7a929e]">
-            当前筛选条件下暂无素材，可先去「相似 YouTube 推荐」或「手动搜索/链接」加入候选视频。
+            从相似推荐/手动搜索选择 YouTube 视频加入素材池并抓取后，可进入工作台剪辑。
+            <div className="mt-1 text-xs text-[#8fa4ae]">
+              你上传的本地参考视频仅保存在「训练参考视频」中用于风格分析与推荐，不会进入此素材池。
+            </div>
           </div>
         )}
 
@@ -226,7 +231,7 @@ export function CrawlTaskList({
                           <SelectTrigger
                             size="small"
                             aria-label={`${task.title} 归属合集`}
-                            className="h-6 min-w-[110px] text-[11px]"
+                            className="h-[38px] min-w-[130px] text-[13px]"
                           >
                             <SelectValue>{task.collection ?? '未归属'}</SelectValue>
                           </SelectTrigger>
@@ -402,7 +407,7 @@ export function CrawlTaskList({
                   <Button
                     variant="ghost"
                     size="icon"
-                    className="h-8 w-8 text-[#7a929e] hover:bg-[#fff0f0] hover:text-[#b33838]"
+                    className="text-[#7a929e] hover:bg-[#fff0f0] hover:text-[#b33838]"
                     onClick={() => onDelete(task)}
                     aria-label={`删除 ${task.title}`}
                     title="删除此素材"
@@ -413,7 +418,7 @@ export function CrawlTaskList({
                   <Button
                     variant="ghost"
                     size="icon"
-                    className="h-8 w-8 text-[#7a929e] hover:text-[#cc3d3d]"
+                    className="text-[#7a929e] hover:text-[#cc3d3d]"
                     onClick={() => onDiscard(task.id)}
                     aria-label="标记废弃"
                   >

@@ -11,7 +11,7 @@ use crate::models::{
     CreateCategoryInput, CreateEpisodeInput, CreateProjectInput, CreateTaskInput,
     CreationHistoryMatch, CreationHistoryRecord, EditSummary, Episode, EpisodeStatus,
     ExportPlaceholderResult, ExportRecord, ExportResultCallback, Material, MaterialResultCallback,
-    MaterialStatus, Project, PublishMetadataInput, PublishStatus, QueueEpisodesInput, QueueState,
+    MaterialStatus, MaterialRole, Project, PublishMetadataInput, PublishStatus, QueueEpisodesInput, QueueState,
     ReasonType, RetryCrawlResult, RightsStatus, ScriptLine, SegmentStatus, SegmentSnapshotInput,
     SplitSegmentResult, StartupRecoveryReport, StyleManualScores, StyleProfile,
     StyleProfileStatus, TaskBudgetState, TaskKind, TaskRecord, TaskStatus, UpdateCategoryInput,
@@ -25,9 +25,11 @@ use crate::state_machine::{
 };
 use crate::time_util::{format_mmss, now_iso8601};
 
+pub const REFERENCE_ONLY_ERROR_MSG: &str = "上传的参考视频仅用于风格训练与相似推荐，不能进入剪辑工作台；请使用从 YouTube 发现并抓取的素材池视频";
+
 const APP_SETTINGS_KEY: &str = "app_settings";
 const TASK_SELECT_COLS: &str = "id, project_id, material_id, kind, status, stage, progress, model_used, error_code, error_message, attempt, idempotency_key, started_at, finished_at, payload_json, created_at, updated_at, priority, queue_seq, reserved_budget, actual_cost, budget_state, interrupted, checkpoint_json, sidecar_task_id, last_callback_seq, sidecar_cursor_seq";
-const MATERIAL_SELECT_COLS: &str = "id, project_id, category_id, episode_id, source_url, title, duration_sec, thumbnail, status, progress, error_message, rights_status, fingerprint, raw_fingerprint, published_fingerprint, file_path, metadata_json, created_at, updated_at";
+const MATERIAL_SELECT_COLS: &str = "id, project_id, category_id, episode_id, source_url, title, duration_sec, thumbnail, status, progress, error_message, rights_status, fingerprint, raw_fingerprint, published_fingerprint, file_path, metadata_json, created_at, updated_at, role";
 const EXPORT_SELECT_COLS: &str = "id, project_id, material_id, task_id, format, package_path, status, title, tags_json, cover_path, ai_disclosure, ai_disclosure_text, publish_status, speed, vertical, bgm_path, bgm_volume, bgm_fade_sec, bgm_approved, metadata_json, created_at";
 const STYLE_PROFILE_SELECT_COLS: &str = "id, project_id, version, scores_json, features_json, confidence, engine, notes_json, fallback_codes_json, source_videos_json, created_at, status, manual_scores_json, reviewer, review_notes, reviewed_at, published_at, sample_count";
 const BATCH_ITEM_SELECT_COLS: &str = "b.id, b.batch_id, b.project_id, b.category_id, b.episode_id, COALESCE(e.number_label, ''), COALESCE(e.title, ''), b.material_id, b.current_stage, b.status, b.last_task_id, b.cache_key, b.cache_hit, b.error_message, b.cut_approved_at, b.script_approved_at, b.requires_script_approval, b.estimated_cost, b.created_at, b.updated_at";
@@ -598,7 +600,10 @@ impl Repository {
                         }
                         Ok(mat) => {
                             material_status = Some(mat.status.as_str().to_string());
-                            if !matches!(mat.status, MaterialStatus::Ready | MaterialStatus::Used) {
+                            if mat.role == MaterialRole::Reference {
+                                block_code = Some("REFERENCE_ONLY_MATERIAL".to_string());
+                                block_reason = Some(REFERENCE_ONLY_ERROR_MSG.to_string());
+                            } else if !matches!(mat.status, MaterialStatus::Ready | MaterialStatus::Used) {
                                 block_code = Some("MATERIAL_NOT_READY".to_string());
                                 block_reason = Some(format!(
                                     "素材状态为 {}，需为 ready/used 才能批量执行",
@@ -1288,7 +1293,7 @@ impl Repository {
         src_material_id: &str,
         dst_material_id: &str,
     ) -> AppResult<usize> {
-        let dst_mat = self.get_material(dst_material_id)?;
+        let dst_mat = self.ensure_material_is_source(dst_material_id)?;
         let src_segs = self.list_workbench_segments(src_material_id)?;
         if src_segs.is_empty() {
             return Err(AppError::validation("源缓存素材没有可复用的分段"));
@@ -1377,6 +1382,7 @@ impl Repository {
         current_segment_id: &str,
     ) -> AppResult<TaskRecord> {
         let seg = self.get_workbench_segment(current_segment_id)?;
+        let _ = self.ensure_material_is_source(&seg.material_id)?;
         let model_label = self.resolve_model_label_for_kind(TaskKind::Script).map(|(n, _)| n);
         let style_ver = self
             .get_latest_published_style_profile(&item.project_id)
@@ -1453,6 +1459,7 @@ impl Repository {
         current_segment_id: &str,
     ) -> AppResult<Option<TaskRecord>> {
         let seg = self.get_workbench_segment(current_segment_id)?;
+        let _ = self.ensure_material_is_source(&seg.material_id)?;
         let settings = self.get_settings()?;
         let text = self
             .list_scripts(&seg.material_id)?
@@ -1525,6 +1532,7 @@ impl Repository {
             .material_id
             .as_deref()
             .ok_or_else(|| AppError::validation("批量项缺少 materialId，无法生成字幕"))?;
+        let _ = self.ensure_material_is_source(mat_id)?;
         let segs = self.list_workbench_segments(mat_id)?;
         let scripts = self.list_scripts(mat_id)?;
         let mut script_by_seg = std::collections::HashMap::new();
@@ -1828,47 +1836,114 @@ impl Repository {
         project_id: Option<&str>,
         status: Option<MaterialStatus>,
     ) -> AppResult<Vec<Material>> {
+        self.list_materials_filtered(project_id, status, None)
+    }
+
+    pub fn list_materials_filtered(
+        &self,
+        project_id: Option<&str>,
+        status: Option<MaterialStatus>,
+        role: Option<MaterialRole>,
+    ) -> AppResult<Vec<Material>> {
         let conn = self.db.lock()?;
+        let mut clauses: Vec<String> = Vec::new();
+        let mut bind: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(pid) = project_id {
+            clauses.push(format!("project_id = ?{}", bind.len() + 1));
+            bind.push(rusqlite::types::Value::Text(pid.to_string()));
+        }
+        if let Some(st) = status {
+            clauses.push(format!("status = ?{}", bind.len() + 1));
+            bind.push(rusqlite::types::Value::Text(st.as_str().to_string()));
+        }
+        if let Some(r) = role {
+            clauses.push(format!("role = ?{}", bind.len() + 1));
+            bind.push(rusqlite::types::Value::Text(r.as_str().to_string()));
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT {MATERIAL_SELECT_COLS} FROM materials {where_sql} ORDER BY created_at DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let mut items = Vec::new();
-        match (project_id, status) {
-            (Some(pid), Some(st)) => {
-                let sql = format!(
-                    "SELECT {MATERIAL_SELECT_COLS} FROM materials WHERE project_id = ?1 AND status = ?2 ORDER BY created_at DESC"
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                for row in stmt.query_map(params![pid, st.as_str()], map_material)? {
-                    items.push(row??);
-                }
-            }
-            (Some(pid), None) => {
-                let sql = format!(
-                    "SELECT {MATERIAL_SELECT_COLS} FROM materials WHERE project_id = ?1 ORDER BY created_at DESC"
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                for row in stmt.query_map(params![pid], map_material)? {
-                    items.push(row??);
-                }
-            }
-            (None, Some(st)) => {
-                let sql = format!(
-                    "SELECT {MATERIAL_SELECT_COLS} FROM materials WHERE status = ?1 ORDER BY created_at DESC"
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                for row in stmt.query_map(params![st.as_str()], map_material)? {
-                    items.push(row??);
-                }
-            }
-            (None, None) => {
-                let sql = format!(
-                    "SELECT {MATERIAL_SELECT_COLS} FROM materials ORDER BY created_at DESC"
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                for row in stmt.query_map([], map_material)? {
-                    items.push(row??);
-                }
-            }
+        for row in stmt.query_map(rusqlite::params_from_iter(bind), map_material)? {
+            items.push(row??);
         }
         Ok(items)
+    }
+
+    pub fn ensure_source_role(mat: &Material) -> AppResult<()> {
+        if mat.role == MaterialRole::Reference {
+            return Err(AppError::reference_only_material(REFERENCE_ONLY_ERROR_MSG));
+        }
+        Ok(())
+    }
+
+    pub fn ensure_material_is_source(&self, material_id: &str) -> AppResult<Material> {
+        let mat = self.get_material(material_id)?;
+        Self::ensure_source_role(&mat)?;
+        Ok(mat)
+    }
+
+    /// Idempotently enforces `materials.role` invariants at startup and cleans up any
+    /// workbench segments/scripts/creation_history mistakenly attached to reference videos.
+    pub fn normalize_material_roles_idempotent(&self) -> AppResult<usize> {
+        let conn = self.db.lock()?;
+        let updated_roles = conn.execute(
+            "UPDATE materials
+             SET role = 'reference'
+             WHERE role != 'reference'
+               AND (
+                    id = 'mat-batie-27'
+                    OR file_path LIKE '/demo/%'
+                    OR file_path LIKE '%/imports/references/%'
+                    OR source_url LIKE 'local://%'
+                    OR TRIM(COALESCE(source_url, '')) = ''
+                    OR json_extract(CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END, '$.isDemo') = 1
+                    OR (
+                         LOWER(TRIM(COALESCE(source_url, ''))) NOT LIKE 'http://%'
+                         AND LOWER(TRIM(COALESCE(source_url, ''))) NOT LIKE 'https://%'
+                         AND (
+                             json_extract(CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END, '$.source')
+                                 IN ('seed-upload', 'local-seed-upload', 'local-manual-upload', 'style-reference', 'manual-upload')
+                             OR json_extract(CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END, '$.evidenceRef')
+                                 IN ('local-seed-upload', 'local-manual-upload')
+                         )
+                    )
+               )",
+            [],
+        )?;
+        conn.execute(
+            "DELETE FROM scripts
+             WHERE segment_id IN (
+                 SELECT ws.id
+                 FROM workbench_segments ws
+                 INNER JOIN materials m ON m.id = ws.material_id
+                 WHERE m.role = 'reference'
+             )",
+            [],
+        )?;
+        conn.execute(
+            "DELETE FROM workbench_segments
+             WHERE material_id IN (SELECT id FROM materials WHERE role = 'reference')",
+            [],
+        )?;
+        conn.execute(
+            "DELETE FROM creation_history
+             WHERE last_material_id IN (SELECT id FROM materials WHERE role = 'reference')",
+            [],
+        )?;
+        let reset_used = conn.execute(
+            "UPDATE materials
+             SET status = 'ready'
+             WHERE role = 'reference' AND status = 'used'",
+            [],
+        )?;
+        Ok(updated_roles + reset_used)
     }
 
     pub fn get_material_related_counts(
@@ -2305,6 +2380,9 @@ impl Repository {
 
         let id = format!("mat-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let status = input.status.unwrap_or(MaterialStatus::Queued);
+        let role = input.role.unwrap_or_else(|| {
+            infer_material_role(&input.source_url, input.file_path.as_deref())
+        });
         let rights_status = input.rights_status.unwrap_or(RightsStatus::Unknown);
         let duration_sec = input.duration_sec.unwrap_or(0.0).max(0.0);
         let thumbnail = input.thumbnail.unwrap_or_default();
@@ -2318,8 +2396,8 @@ impl Repository {
         let conn = self.db.lock()?;
         conn.execute(
             "INSERT INTO materials
-             (id, project_id, category_id, episode_id, source_url, title, duration_sec, thumbnail, status, progress, error_message, rights_status, fingerprint, file_path, metadata_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, NULL, ?12, ?13, ?14, ?15)",
+             (id, project_id, category_id, episode_id, source_url, title, duration_sec, thumbnail, status, role, progress, error_message, rights_status, fingerprint, file_path, metadata_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, NULL, ?13, ?14, ?15, ?16)",
             params![
                 id,
                 input.project_id,
@@ -2330,6 +2408,7 @@ impl Repository {
                 duration_sec,
                 thumbnail,
                 status.as_str(),
+                role.as_str(),
                 progress,
                 rights_status.as_str(),
                 input.file_path,
@@ -2431,6 +2510,9 @@ impl Repository {
 
     pub fn update_material_status(&self, input: UpdateMaterialStatusInput) -> AppResult<Material> {
         let existing = self.get_material(&input.material_id)?;
+        if existing.role == MaterialRole::Reference && input.status == MaterialStatus::Used {
+            return Err(AppError::reference_only_material(REFERENCE_ONLY_ERROR_MSG));
+        }
         validate_material_transition(existing.status, input.status)?;
 
         let progress = input.progress.unwrap_or(match input.status {
@@ -2463,7 +2545,9 @@ impl Repository {
                 input.material_id
             ],
         )?;
-        if matches!(input.status, MaterialStatus::Used | MaterialStatus::Discarded) {
+        if existing.role != MaterialRole::Reference
+            && matches!(input.status, MaterialStatus::Used | MaterialStatus::Discarded)
+        {
             let _ = crate::creation_history::upsert_history_conn(
                 &conn,
                 crate::creation_history::UpsertHistoryArgs {
@@ -2746,6 +2830,11 @@ impl Repository {
     // -----------------------------------------------------------------------
 
     pub fn list_workbench_segments(&self, material_id: &str) -> AppResult<Vec<WorkbenchSegment>> {
+        if let Ok(mat) = self.get_material(material_id) {
+            if mat.role == MaterialRole::Reference {
+                return Ok(Vec::new());
+            }
+        }
         let conn = self.db.lock()?;
         let mut stmt = conn.prepare(
             "SELECT id, project_id, material_id, idx, timeline_order, track, title, start_sec, end_sec, src_in_sec, src_out_sec, thumbnail, audio_src, scene_summary, reason_type, reason, confidence, estimated_saved_sec, ai_suggested_delete, is_kept, status, created_at, updated_at, speed
@@ -2802,6 +2891,7 @@ impl Repository {
         status: SegmentStatus,
     ) -> AppResult<WorkbenchSummary> {
         let seg = self.get_workbench_segment(segment_id)?;
+        let _ = self.ensure_material_is_source(&seg.material_id)?;
         validate_segment_transition(seg.status, status)?;
         let is_kept = if status == SegmentStatus::Keep { 1_i32 } else { 0_i32 };
 
@@ -2831,6 +2921,7 @@ impl Repository {
             )));
         }
         let seg = self.get_workbench_segment(segment_id)?;
+        let _ = self.ensure_material_is_source(&seg.material_id)?;
         let rounded = (speed * 100.0).round() / 100.0;
         let conn = self.db.lock()?;
         conn.execute(
@@ -2866,7 +2957,7 @@ impl Repository {
         }
 
         let target = self.get_workbench_segment(segment_id)?;
-        let material = self.get_material(&target.material_id)?;
+        let material = self.ensure_material_is_source(&target.material_id)?;
         if material.duration_sec > 0.0 && src_out_sec > material.duration_sec + 1e-6 {
             return Err(AppError::validation(format!(
                 "srcOutSec ({src_out_sec}) exceeds material duration ({})",
@@ -2914,6 +3005,7 @@ impl Repository {
         }
 
         let seg = self.get_workbench_segment(segment_id)?;
+        let _ = self.ensure_material_is_source(&seg.material_id)?;
         if !(seg.src_in_sec < at_sec && at_sec < seg.src_out_sec) {
             return Err(AppError::validation(format!(
                 "Split point {at_sec} must be strictly within segment range ({:.3}, {:.3})",
@@ -3019,6 +3111,7 @@ impl Repository {
 
         let first = self.get_workbench_segment(&ordered_ids[0])?;
         let material_id = first.material_id.clone();
+        let _ = self.ensure_material_is_source(&material_id)?;
         let existing = self.list_workbench_segments(&material_id)?;
 
         if existing.len() != ordered_ids.len() {
@@ -3059,7 +3152,7 @@ impl Repository {
     }
 
     pub fn adopt_all_deletion_suggestions(&self, material_id: &str) -> AppResult<WorkbenchSummary> {
-        let _ = self.get_material(material_id)?;
+        let _ = self.ensure_material_is_source(material_id)?;
         let conn = self.db.lock()?;
         conn.execute(
             "UPDATE workbench_segments
@@ -3073,7 +3166,7 @@ impl Repository {
     }
 
     pub fn restore_all_segments(&self, material_id: &str) -> AppResult<WorkbenchSummary> {
-        let _ = self.get_material(material_id)?;
+        let _ = self.ensure_material_is_source(material_id)?;
         let conn = self.db.lock()?;
         conn.execute(
             "UPDATE workbench_segments
@@ -3098,7 +3191,7 @@ impl Repository {
             return Err(AppError::validation("Snapshot segments cannot be empty"));
         }
 
-        let material = self.get_material(material_id)?;
+        let material = self.ensure_material_is_source(material_id)?;
         let mut seen = std::collections::HashSet::with_capacity(segments.len());
         for seg in segments {
             if !seen.insert(seg.id.as_str()) {
@@ -3255,6 +3348,11 @@ impl Repository {
     // -----------------------------------------------------------------------
 
     pub fn list_scripts(&self, material_id: &str) -> AppResult<Vec<ScriptLine>> {
+        if let Ok(mat) = self.get_material(material_id) {
+            if mat.role == MaterialRole::Reference {
+                return Ok(Vec::new());
+            }
+        }
         let conn = self.db.lock()?;
         let mut stmt = conn.prepare(
             "SELECT s.id, s.segment_id, s.idx, s.text, s.time_range, s.char_count, s.target_sec, s.originality_score, s.de_ai_flags_json, s.created_at, s.updated_at
@@ -3284,7 +3382,9 @@ impl Repository {
     }
 
     pub fn update_script(&self, script_id: &str, text: &str) -> AppResult<ScriptLine> {
-        let _ = self.get_script(script_id)?;
+        let existing = self.get_script(script_id)?;
+        let seg = self.get_workbench_segment(&existing.segment_id)?;
+        let _ = self.ensure_material_is_source(&seg.material_id)?;
         let char_count = count_script_chars(text);
         let de_ai_flags = detect_de_ai_flags(text);
         let de_ai_flags_json = serde_json::to_string(&de_ai_flags)?;
@@ -3306,6 +3406,7 @@ impl Repository {
     /// (e.g. for a newly split segment).
     pub fn upsert_script_for_segment(&self, segment_id: &str, text: &str) -> AppResult<ScriptLine> {
         let seg = self.get_workbench_segment(segment_id)?;
+        let _ = self.ensure_material_is_source(&seg.material_id)?;
         let existing_id: Option<String> = {
             let conn = self.db.lock()?;
             conn.query_row(
@@ -3949,7 +4050,7 @@ impl Repository {
         material_id: &str,
         suggested_segments: &[serde_json::Value],
     ) -> AppResult<WorkbenchSummary> {
-        let material = self.get_material(material_id)?;
+        let material = self.ensure_material_is_source(material_id)?;
         if suggested_segments.is_empty() {
             return self.get_workbench_summary(material_id);
         }
@@ -4057,6 +4158,8 @@ impl Repository {
     }
 
     pub fn update_segment_audio_src(&self, segment_id: &str, audio_src: &str) -> AppResult<WorkbenchSegment> {
+        let seg = self.get_workbench_segment(segment_id)?;
+        let _ = self.ensure_material_is_source(&seg.material_id)?;
         let conn = self.db.lock()?;
         conn.execute(
             "UPDATE workbench_segments SET audio_src = ?1, updated_at = ?2 WHERE id = ?3",
@@ -4067,6 +4170,8 @@ impl Repository {
     }
 
     pub fn update_segment_thumbnail(&self, segment_id: &str, thumbnail: &str) -> AppResult<WorkbenchSegment> {
+        let seg = self.get_workbench_segment(segment_id)?;
+        let _ = self.ensure_material_is_source(&seg.material_id)?;
         let conn = self.db.lock()?;
         conn.execute(
             "UPDATE workbench_segments SET thumbnail = ?1, updated_at = ?2 WHERE id = ?3",
@@ -5293,6 +5398,7 @@ impl Repository {
                 .unwrap_or(false);
             if !is_placeholder {
                 if let Some(ref mat) = mat_opt {
+                    if mat.role != MaterialRole::Reference {
                     let now = now_iso8601();
                     let _ = crate::creation_history::upsert_history_conn(
                         &conn,
@@ -5318,6 +5424,7 @@ impl Repository {
                             notes: None,
                         },
                     );
+                    }
                 }
             }
         }
@@ -5346,7 +5453,7 @@ impl Repository {
         publish_meta: Option<PublishMetadataInput>,
         metadata: serde_json::Value,
     ) -> AppResult<ExportRecord> {
-        let material = self.get_material(material_id)?;
+        let material = self.ensure_material_is_source(material_id)?;
         if material.project_id != project_id {
             return Err(AppError::validation(
                 "Material does not belong to the specified project",
@@ -5463,7 +5570,7 @@ impl Repository {
         publish_meta: Option<PublishMetadataInput>,
     ) -> AppResult<ExportPlaceholderResult> {
         let project = self.get_project(project_id)?;
-        let material = self.get_material(material_id)?;
+        let material = self.ensure_material_is_source(material_id)?;
         if material.project_id != project.id {
             return Err(AppError::validation(
                 "Material does not belong to the specified project",
@@ -5634,14 +5741,19 @@ impl Repository {
         )?;
         let next_ver = max_ver + 1;
 
-        // New training outputs are ALWAYS saved as `draft` and do NOT update `projects.style_version`
-        // until human review passes and `publish_style_profile` is explicitly invoked (docs/04).
+        // Auto-publish newly trained style profiles directly (no manual 5D review or draft queue).
+        // Archive all previous profiles for this project so at most one active profile exists.
+        tx.execute(
+            "UPDATE style_profiles SET status = 'archived'
+             WHERE project_id = ?1 AND status != 'archived'",
+            params![project_id],
+        )?;
         tx.execute(
             "INSERT INTO style_profiles
              (id, project_id, version, scores_json, features_json, confidence, engine, notes_json, fallback_codes_json, source_videos_json, created_at,
               status, manual_scores_json, reviewer, review_notes, reviewed_at, published_at, sample_count)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                     'draft', ?12, '', '', NULL, NULL, ?13)",
+                     'published', ?12, '', '', NULL, ?11, ?13)",
             params![
                 id,
                 project_id,
@@ -5658,6 +5770,10 @@ impl Repository {
                 sample_count,
             ],
         )?;
+        tx.execute(
+            "UPDATE projects SET style_version = ?1, updated_at = ?2 WHERE id = ?3",
+            params![next_ver, now, project_id],
+        )?;
         tx.commit()?;
         drop(conn);
 
@@ -5672,13 +5788,13 @@ impl Repository {
             id,
             project_id: project_id.to_string(),
             version: next_ver,
-            status: StyleProfileStatus::Draft,
+            status: StyleProfileStatus::Published,
             scores,
             manual_scores,
             reviewer: String::new(),
             review_notes: String::new(),
             reviewed_at: None,
-            published_at: None,
+            published_at: Some(now.clone()),
             sample_count,
             features,
             confidence,
@@ -5747,31 +5863,88 @@ impl Repository {
         self.get_style_profile(profile_id)
     }
 
+    /// Idempotently ensures each project has no lingering `draft` style profiles and at most
+    /// one `published` profile (promoting the latest version and archiving the rest).
+    pub fn normalize_style_profiles_idempotent(&self) -> AppResult<usize> {
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let promoted = tx.execute(
+            "UPDATE style_profiles
+             SET status = 'published',
+                 published_at = COALESCE(NULLIF(published_at, ''), created_at)
+             WHERE status != 'published'
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM style_profiles sp2
+                   WHERE sp2.project_id = style_profiles.project_id
+                     AND (
+                         sp2.version > style_profiles.version
+                         OR (sp2.version = style_profiles.version AND sp2.id > style_profiles.id)
+                     )
+               )",
+            [],
+        )?;
+        let archived = tx.execute(
+            "UPDATE style_profiles
+             SET status = 'archived'
+             WHERE status != 'archived'
+               AND EXISTS (
+                   SELECT 1
+                   FROM style_profiles sp2
+                   WHERE sp2.project_id = style_profiles.project_id
+                     AND (
+                         sp2.version > style_profiles.version
+                         OR (sp2.version = style_profiles.version AND sp2.id > style_profiles.id)
+                     )
+               )",
+            [],
+        )?;
+        let synced = tx.execute(
+            "UPDATE projects
+             SET style_version = COALESCE(
+                 (
+                     SELECT sp.version
+                     FROM style_profiles sp
+                     WHERE sp.project_id = projects.id
+                       AND sp.status = 'published'
+                     ORDER BY sp.version DESC
+                     LIMIT 1
+                 ),
+                 0
+             )
+             WHERE EXISTS (
+                 SELECT 1 FROM style_profiles sp WHERE sp.project_id = projects.id
+             )
+             AND style_version != COALESCE(
+                 (
+                     SELECT sp.version
+                     FROM style_profiles sp
+                     WHERE sp.project_id = projects.id
+                       AND sp.status = 'published'
+                     ORDER BY sp.version DESC
+                     LIMIT 1
+                 ),
+                 0
+             )",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(promoted + archived + synced)
+    }
+
     pub fn publish_style_profile(&self, profile_id: &str) -> AppResult<StyleProfile> {
         let profile = self.get_style_profile(profile_id)?;
-        let elig = &profile.publish_eligibility;
-        if !elig.can_publish {
-            return Err(AppError::validation(format!(
-                "风格档案 v{} 未满足发布条件：{}",
-                profile.version,
-                elig.blockers.join("；")
-            ))
-            .with_details(serde_json::json!({
-                "eligibility": elig,
-                "blockers": elig.blockers,
-            })));
-        }
         let now = now_iso8601();
         {
             let mut conn = self.db.lock()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
                 "UPDATE style_profiles SET status = 'archived'
-                 WHERE project_id = ?1 AND status = 'published' AND id != ?2",
+                 WHERE project_id = ?1 AND status != 'archived' AND id != ?2",
                 params![profile.project_id, profile.id],
             )?;
             tx.execute(
-                "UPDATE style_profiles SET status = 'published', published_at = ?1 WHERE id = ?2",
+                "UPDATE style_profiles SET status = 'published', published_at = COALESCE(NULLIF(published_at, ''), ?1) WHERE id = ?2",
                 params![now, profile.id],
             )?;
             tx.execute(
@@ -5814,27 +5987,17 @@ impl Repository {
 
     pub fn rollback_style_profile(&self, profile_id: &str) -> AppResult<StyleProfile> {
         let profile = self.get_style_profile(profile_id)?;
-        if profile.published_at.is_none() && !profile.publish_eligibility.can_publish {
-            return Err(AppError::validation(format!(
-                "无法回滚到未曾发布且未通过人工评分门禁的草稿 v{}",
-                profile.version
-            ))
-            .with_details(serde_json::json!({
-                "eligibility": profile.publish_eligibility,
-                "blockers": profile.publish_eligibility.blockers,
-            })));
-        }
         let now = now_iso8601();
         {
             let mut conn = self.db.lock()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
                 "UPDATE style_profiles SET status = 'archived'
-                 WHERE project_id = ?1 AND status = 'published' AND id != ?2",
+                 WHERE project_id = ?1 AND status != 'archived' AND id != ?2",
                 params![profile.project_id, profile.id],
             )?;
             tx.execute(
-                "UPDATE style_profiles SET status = 'published', published_at = COALESCE(published_at, ?1)
+                "UPDATE style_profiles SET status = 'published', published_at = COALESCE(NULLIF(published_at, ''), ?1)
                  WHERE id = ?2",
                 params![now, profile.id],
             )?;
@@ -6658,16 +6821,35 @@ fn map_episode(row: &Row<'_>) -> rusqlite::Result<AppResult<Episode>> {
     }))
 }
 
+fn infer_material_role(source_url: &str, file_path: Option<&str>) -> MaterialRole {
+    let url = source_url.trim();
+    let lower_url = url.to_ascii_lowercase();
+    let fp = file_path.unwrap_or("").trim();
+    if url.is_empty()
+        || lower_url.starts_with("local://")
+        || fp.starts_with("/demo/")
+        || fp.contains("/imports/references/")
+    {
+        return MaterialRole::Reference;
+    }
+    MaterialRole::Source
+}
+
 fn map_material(row: &Row<'_>) -> rusqlite::Result<AppResult<Material>> {
     let status_str: String = row.get(8)?;
     let rights_str: String = row.get(11)?;
     let meta_str: String = row.get(16)?;
+    let role_str: String = row.get::<_, Option<String>>(19)?.unwrap_or_else(|| "source".to_string());
 
     let status = match MaterialStatus::from_str(&status_str) {
         Ok(s) => s,
         Err(e) => return Ok(Err(e)),
     };
     let rights_status = match RightsStatus::from_str(&rights_str) {
+        Ok(r) => r,
+        Err(e) => return Ok(Err(e)),
+    };
+    let role = match MaterialRole::from_str(&role_str) {
         Ok(r) => r,
         Err(e) => return Ok(Err(e)),
     };
@@ -6683,6 +6865,7 @@ fn map_material(row: &Row<'_>) -> rusqlite::Result<AppResult<Material>> {
         duration_sec: row.get(6)?,
         thumbnail: row.get(7)?,
         status,
+        role,
         progress: row.get(9)?,
         error_message: row.get(10)?,
         rights_status,

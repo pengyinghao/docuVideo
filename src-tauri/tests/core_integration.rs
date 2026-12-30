@@ -16,7 +16,7 @@ use docuvideo_lib::models::{
     AddMaterialInput, BatchItemStatus, BatchStage, CreateCategoryInput, CreateEpisodeInput,
     CreateProjectInput, CreateTaskInput, EpisodeStatus, ExportOptionsInput, MaterialStatus,
     PublishMetadataInput, PublishStatus, QueueEpisodesInput, RightsStatus, SegmentStatus,
-    StyleManualScores, StyleProfileStatus, TaskBudgetState, TaskCompleteCallback, TaskFailCallback,
+    StyleProfileStatus, TaskBudgetState, TaskCompleteCallback, TaskFailCallback,
     TaskKind, TaskStatus, UpdateCategoryInput, UpdateEpisodeInput, UpdateExportMetadataInput,
     UpdateMaterialMetadataInput, UpdateMaterialStatusInput,
 };
@@ -34,6 +34,16 @@ fn setup_seeded_repo() -> (TempDir, Repository) {
     let db = Database::open_in_dir(dir.path()).expect("open sqlite db");
     let seeded = seed_demo_data(&db).expect("seed demo data");
     assert!(seeded, "first seed call should populate demo rows");
+    // Legacy workbench/EDL/export integration tests use `mat-batie-27` as a pre-populated
+    // editable fixture; role-isolation tests call `seed_demo_data` directly without this helper.
+    {
+        let conn = db.lock().expect("lock db");
+        conn.execute(
+            "UPDATE materials SET role = 'source' WHERE id = 'mat-batie-27'",
+            [],
+        )
+        .expect("promote mat-batie-27 fixture to source");
+    }
     (dir, Repository::new(db))
 }
 
@@ -46,6 +56,7 @@ fn make_mat_batie_real_for_test(repo: &Repository, dir: &std::path::Path) {
     conn.execute(
         "UPDATE materials
          SET file_path = ?1,
+             role = 'source',
              metadata_json = json_remove(metadata_json, '$.isDemo')
          WHERE id = 'mat-batie-27'",
         rusqlite::params![fake_video.display().to_string()],
@@ -60,7 +71,7 @@ fn test_migrations_wal_foreign_keys_and_seed_idempotency() {
 
     assert_eq!(db.journal_mode().unwrap().to_lowercase(), "wal");
     assert!(db.foreign_keys_enabled().unwrap());
-    assert_eq!(db.schema_version().unwrap(), 14);
+    assert_eq!(db.schema_version().unwrap(), 16);
 
     assert!(seed_demo_data(&db).unwrap());
     assert!(!seed_demo_data(&db).unwrap(), "second seed must be a no-op");
@@ -72,7 +83,21 @@ fn test_migrations_wal_foreign_keys_and_seed_idempotency() {
     assert_eq!(repo.list_episodes(Some("cat-truck"), Some("proj-batie")).unwrap().len(), 4);
     assert_eq!(repo.list_materials(Some("proj-batie"), None).unwrap().len(), 4);
     assert_eq!(repo.list_voice_presets().unwrap().len(), 4);
+    assert_eq!(
+        repo.get_material("mat-batie-27").unwrap().role,
+        docuvideo_lib::models::MaterialRole::Reference
+    );
+    assert_eq!(
+        repo.get_material("mat-batie-28").unwrap().role,
+        docuvideo_lib::models::MaterialRole::Source
+    );
 
+    // Promote demo fixture to source so we can verify re-seed doesn't overwrite user script edits
+    {
+        let conn = db.lock().unwrap();
+        conn.execute("UPDATE materials SET role = 'source' WHERE id = 'mat-batie-27'", [])
+            .unwrap();
+    }
     // Mutate a script and re-seed: user edit must NOT be overwritten
     let updated = repo.update_script("ws-1", "改写后的原创解说文案").unwrap();
     assert!(!seed_demo_data(&db).unwrap());
@@ -152,6 +177,7 @@ fn test_project_and_material_crud_and_state_machine() {
             duration_sec: Some(1200.0),
             thumbnail: None,
             status: Some(MaterialStatus::Candidate),
+            role: None,
             rights_status: Some(RightsStatus::Cc),
             file_path: None,
             metadata: None,
@@ -1153,7 +1179,7 @@ fn test_rs04_wal_checkpoint_backup_and_restore_including_corruption_rejection() 
         .create_backup(Some("测试 WAL 检查点备份".to_string()), None)
         .unwrap();
     assert_eq!(bkp.integrity_status, "ok");
-    assert_eq!(bkp.schema_version, 14);
+    assert_eq!(bkp.schema_version, 16);
     assert!(bkp.size_bytes > 0);
     assert!(std::path::Path::new(&bkp.file_path).is_file());
 
@@ -1220,7 +1246,7 @@ fn test_rs04_wal_checkpoint_backup_and_restore_including_corruption_rejection() 
 
     // Restore valid backup -> data reverts to backup point, rollback snapshot created.
     let restored = backups.restore_backup(&bkp.id).unwrap();
-    assert_eq!(restored.schema_version, 14);
+    assert_eq!(restored.schema_version, 16);
     assert_eq!(repo.list_projects().unwrap().len(), 3);
     assert_eq!(
         repo.get_script("ws-1").unwrap().text,
@@ -1490,6 +1516,11 @@ fn test_legacy_bundle_data_dir_migration_preserves_original() {
 
     let legacy_db = Database::open_in_dir(&legacy_dir).unwrap();
     seed_demo_data(&legacy_db).unwrap();
+    {
+        let conn = legacy_db.lock().unwrap();
+        conn.execute("UPDATE materials SET role = 'source' WHERE id = 'mat-batie-27'", [])
+            .unwrap();
+    }
     let legacy_repo = Repository::new(legacy_db);
     legacy_repo
         .update_script("ws-1", "旧目录中的用户脚本")
@@ -2873,12 +2904,13 @@ async fn test_in03_ed03_and_style_training_with_stub_sidecar() {
         .await
         .unwrap();
     assert_eq!(prof1.version, 1);
-    assert_eq!(prof1.status, docuvideo_lib::models::StyleProfileStatus::Draft);
+    assert_eq!(prof1.status, docuvideo_lib::models::StyleProfileStatus::Published);
+    assert!(prof1.published_at.is_some());
     assert_eq!(prof1.engine, "ffmpeg-heuristic");
     assert!(prof1.source_videos[0].contains("imports/references"));
     assert!(progress_events.iter().any(|e| e.progress == 50));
-    // Draft profiles MUST NOT automatically update projects.style_version (docs/04)
-    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, 0);
+    // Auto-published profiles immediately update projects.style_version
+    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, 1);
 
     let prof2 = exec
         .run_style_training(
@@ -2892,8 +2924,12 @@ async fn test_in03_ed03_and_style_training_with_stub_sidecar() {
         .await
         .unwrap();
     assert_eq!(prof2.version, 2);
-    assert_eq!(prof2.status, docuvideo_lib::models::StyleProfileStatus::Draft);
-    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, 0);
+    assert_eq!(prof2.status, docuvideo_lib::models::StyleProfileStatus::Published);
+    assert_eq!(
+        repo.get_style_profile(&prof1.id).unwrap().status,
+        docuvideo_lib::models::StyleProfileStatus::Archived
+    );
+    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, 2);
 
     let list = repo.list_style_profiles("proj-batie").unwrap();
     assert_eq!(list.len(), 2);
@@ -3408,8 +3444,8 @@ fn test_style_profile_applied_to_script_and_voice_requests() {
     let tasks = TaskService::new(repo.clone(), emitter);
     let exec = TaskExecutor::new(repo.clone(), tasks, dir.path().to_path_buf(), "tok".to_string());
 
-    // Save a fast-paced style profile for proj-batie (starts as draft; MUST NOT apply yet!)
-    let draft_profile = repo
+    // Save a fast-paced style profile for proj-batie (auto-publishes immediately without manual review!)
+    let profile = repo
         .save_style_profile(
             "proj-batie",
             serde_json::json!({ "pacing": 82.0, "shotPacing": 80.0, "speechPacing": 84.0, "audioStyle": 70.0 }),
@@ -3433,9 +3469,10 @@ fn test_style_profile_applied_to_script_and_voice_requests() {
             ],
         )
         .unwrap();
-    assert_eq!(draft_profile.version, 1);
-    assert_eq!(draft_profile.status, StyleProfileStatus::Draft);
-    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, 0);
+    assert_eq!(profile.version, 1);
+    assert_eq!(profile.status, StyleProfileStatus::Published);
+    assert!(profile.published_at.is_some());
+    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, 1);
 
     let segs = repo.list_workbench_segments("mat-batie-27").unwrap();
     let script_task = repo
@@ -3462,29 +3499,7 @@ fn test_style_profile_applied_to_script_and_voice_requests() {
         })
         .unwrap();
 
-    // While still draft, build_sidecar_request MUST NOT inject it
-    let draft_req = exec.build_sidecar_request(&script_task).unwrap();
-    assert!(draft_req.payload.get("styleProfile").is_none());
-    assert!((draft_req.payload["charsPerSec"].as_f64().unwrap() - 3.5).abs() < 1e-6);
-
-    // Score and publish profile -> now it applies!
-    repo.save_style_profile_scores(
-        &draft_profile.id,
-        StyleManualScores {
-            pacing: Some(4.0),
-            narration: Some(5.0),
-            subtitle: Some(4.0),
-            cover: Some(4.0),
-            editing: Some(4.0),
-        },
-        Some("reviewer-qa"),
-        Some("节奏明快，适合纪实解说"),
-    )
-    .unwrap();
-    let profile = repo.publish_style_profile(&draft_profile.id).unwrap();
-    assert_eq!(profile.status, StyleProfileStatus::Published);
-    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, 1);
-
+    // Auto-published profile applies immediately to script/voice generation without manual scoring.
     let script_req = exec.build_sidecar_request(&script_task).unwrap();
     assert_eq!(script_req.kind, "pipeline.script");
     assert!((script_req.payload["charsPerSec"].as_f64().unwrap() - 4.2).abs() < 1e-6);
@@ -3540,6 +3555,7 @@ async fn test_ensure_segment_thumbnails_extracts_caches_and_tolerates_failure() 
             duration_sec: Some(20.0),
             thumbnail: None,
             status: Some(MaterialStatus::Ready),
+            role: Some(docuvideo_lib::models::MaterialRole::Source),
             rights_status: Some(RightsStatus::Authorized),
             file_path: Some(real_video.display().to_string()),
             metadata: None,
@@ -3967,6 +3983,7 @@ async fn get_media_peaks_stub_success_cache_invalidation_and_failure() {
             duration_sec: Some(12.0),
             thumbnail: None,
             status: Some(MaterialStatus::Ready),
+            role: None,
             rights_status: Some(RightsStatus::Cc),
             file_path: Some(media_file.display().to_string()),
             metadata: None,
@@ -4528,12 +4545,12 @@ async fn test_full_fidelity_edl_persistence_rollback_and_real_export_gates() {
 fn test_style_profile_draft_scoring_publish_gate_and_rollback() {
     let (_dir, repo) = setup_seeded_repo();
 
-    // 1) Insufficient sample count (< 3) blocks publish even with perfect 5/5 manual scores
-    let p_short = repo
+    // 1) Any newly saved profile auto-publishes immediately (no sample count/duration/manual-score gate)
+    let p_v1 = repo
         .save_style_profile(
             "proj-batie",
             serde_json::json!({ "pacing": 80.0 }),
-            serde_json::json!({ "videos": [{ "durationSec": 45.0 }, { "durationSec": 50.0 }] }),
+            serde_json::json!({ "videos": [{ "durationSec": 18.0 }, { "durationSec": 150.0 }] }),
             0.7,
             "ffmpeg-heuristic",
             vec![],
@@ -4541,188 +4558,115 @@ fn test_style_profile_draft_scoring_publish_gate_and_rollback() {
             vec!["/tmp/a.mp4".to_string(), "/tmp/b.mp4".to_string()],
         )
         .unwrap();
-    assert_eq!(p_short.status, StyleProfileStatus::Draft);
-    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, 0);
-    assert!(!p_short.publish_eligibility.can_publish);
-
-    let p_short = repo
-        .save_style_profile_scores(
-            &p_short.id,
-            StyleManualScores {
-                pacing: Some(5.0),
-                narration: Some(5.0),
-                subtitle: Some(5.0),
-                cover: Some(5.0),
-                editing: Some(5.0),
-            },
-            Some("alice"),
-            Some("样本不足测试"),
-        )
-        .unwrap();
-    assert!(!p_short.publish_eligibility.can_publish);
-    assert!(repo.publish_style_profile(&p_short.id).is_err());
-
-    // 2) Sample duration outside 30-90s blocks publish
-    let p_dur = repo
-        .save_style_profile(
-            "proj-batie",
-            serde_json::json!({ "pacing": 75.0 }),
-            serde_json::json!({
-                "videos": [
-                    { "durationSec": 18.0 },
-                    { "durationSec": 45.0 },
-                    { "durationSec": 60.0 }
-                ]
-            }),
-            0.7,
-            "ffmpeg-heuristic",
-            vec![],
-            vec![],
-            vec!["/tmp/1.mp4".to_string(), "/tmp/2.mp4".to_string(), "/tmp/3.mp4".to_string()],
-        )
-        .unwrap();
-    repo.save_style_profile_scores(
-        &p_dur.id,
-        StyleManualScores {
-            pacing: Some(5.0),
-            narration: Some(5.0),
-            subtitle: Some(5.0),
-            cover: Some(5.0),
-            editing: Some(5.0),
-        },
-        Some("alice"),
-        None,
-    )
-    .unwrap();
-    let dur_err = repo.publish_style_profile(&p_dur.id).unwrap_err();
-    assert_eq!(dur_err.code, ErrorCode::ValidationError);
-    assert!(dur_err.message.contains("30–90s"));
-
-    // 3) Valid 3 samples (30-90s), but avg < 4.0 OR min < 3.0 blocks publish
-    let p_v1 = repo
-        .save_style_profile(
-            "proj-batie",
-            serde_json::json!({ "pacing": 78.0 }),
-            serde_json::json!({
-                "videos": [
-                    { "durationSec": 35.0 },
-                    { "durationSec": 55.0 },
-                    { "durationSec": 85.0 }
-                ]
-            }),
-            0.8,
-            "ffmpeg-heuristic+faster-whisper",
-            vec![],
-            vec![],
-            vec!["/tmp/1.mp4".to_string(), "/tmp/2.mp4".to_string(), "/tmp/3.mp4".to_string()],
-        )
-        .unwrap();
-    // Min < 3 (even though avg = 4.2!)
-    repo.save_style_profile_scores(
-        &p_v1.id,
-        StyleManualScores {
-            pacing: Some(5.0),
-            narration: Some(5.0),
-            subtitle: Some(5.0),
-            cover: Some(4.0),
-            editing: Some(2.0),
-        },
-        Some("bob"),
-        Some("剪辑习惯评分过低"),
-    )
-    .unwrap();
-    assert!(repo.publish_style_profile(&p_v1.id).is_err());
-
-    // Avg < 4.0 (3.8)
-    repo.save_style_profile_scores(
-        &p_v1.id,
-        StyleManualScores {
-            pacing: Some(4.0),
-            narration: Some(4.0),
-            subtitle: Some(4.0),
-            cover: Some(4.0),
-            editing: Some(3.0),
-        },
-        Some("bob"),
-        Some("均分不足"),
-    )
-    .unwrap();
-    assert!(repo.publish_style_profile(&p_v1.id).is_err());
-
-    // Passing score (avg = 4.2, min = 3.0) -> publish succeeds!
-    repo.save_style_profile_scores(
-        &p_v1.id,
-        StyleManualScores {
-            pacing: Some(5.0),
-            narration: Some(4.0),
-            subtitle: Some(4.0),
-            cover: Some(5.0),
-            editing: Some(3.0),
-        },
-        Some("bob"),
-        Some("通过评审"),
-    )
-    .unwrap();
-    let published_v1 = repo.publish_style_profile(&p_v1.id).unwrap();
-    assert_eq!(published_v1.status, StyleProfileStatus::Published);
-    assert!(published_v1.published_at.is_some());
-    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, published_v1.version);
+    assert_eq!(p_v1.status, StyleProfileStatus::Published);
+    assert!(p_v1.published_at.is_some());
+    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, p_v1.version);
     assert_eq!(
         repo.get_latest_published_style_profile("proj-batie").unwrap().unwrap().id,
-        published_v1.id
+        p_v1.id
     );
 
-    // 4) Publish a second version -> archives v1; rollback switches back to v1; archive falls back to 0
+    // 2) Saving a newer version auto-archives v1 so only one active published profile exists
     let p_v2 = repo
         .save_style_profile(
             "proj-batie",
             serde_json::json!({ "pacing": 85.0 }),
-            serde_json::json!({
-                "videos": [
-                    { "durationSec": 40.0 },
-                    { "durationSec": 60.0 },
-                    { "durationSec": 70.0 }
-                ]
-            }),
+            serde_json::json!({ "videos": [{ "durationSec": 40.0 }] }),
             0.85,
             "ffmpeg-heuristic+faster-whisper",
             vec![],
             vec![],
-            vec!["/tmp/4.mp4".to_string(), "/tmp/5.mp4".to_string(), "/tmp/6.mp4".to_string()],
+            vec!["/tmp/4.mp4".to_string()],
         )
         .unwrap();
-    repo.save_style_profile_scores(
-        &p_v2.id,
-        StyleManualScores {
-            pacing: Some(5.0),
-            narration: Some(5.0),
-            subtitle: Some(4.0),
-            cover: Some(4.0),
-            editing: Some(4.0),
-        },
-        Some("bob"),
-        Some("v2 ok"),
+    assert_eq!(p_v2.status, StyleProfileStatus::Published);
+    assert!(p_v2.published_at.is_some());
+    assert_eq!(repo.get_style_profile(&p_v1.id).unwrap().status, StyleProfileStatus::Archived);
+    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, p_v2.version);
+    let all = repo.list_style_profiles("proj-batie").unwrap();
+    assert_eq!(all.iter().filter(|p| p.status == StyleProfileStatus::Published).count(), 1);
+    assert_eq!(all.iter().filter(|p| p.status == StyleProfileStatus::Draft).count(), 0);
+
+    // 3) Legacy API rollback/publish work without manual score gates
+    let rolled = repo.rollback_style_profile(&p_v1.id).unwrap();
+    assert_eq!(rolled.status, StyleProfileStatus::Published);
+    assert_eq!(repo.get_style_profile(&p_v2.id).unwrap().status, StyleProfileStatus::Archived);
+    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, p_v1.version);
+
+    // 4) Idempotent startup normalization restores latest version as the single published profile
+    {
+        let conn = repo.db().lock().unwrap();
+        conn.execute(
+            "UPDATE style_profiles SET status = 'draft', published_at = NULL WHERE project_id = 'proj-batie'",
+            [],
+        )
+        .unwrap();
+    }
+    let normalized = repo.normalize_style_profiles_idempotent().unwrap();
+    assert!(normalized > 0);
+    assert_eq!(repo.get_style_profile(&p_v2.id).unwrap().status, StyleProfileStatus::Published);
+    assert_eq!(repo.get_style_profile(&p_v1.id).unwrap().status, StyleProfileStatus::Archived);
+    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, p_v2.version);
+}
+
+#[test]
+fn test_v16_migration_auto_publishes_latest_and_archives_legacy_drafts() {
+    use docuvideo_lib::migrations::run_migrations;
+    use rusqlite::Connection;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("legacy_v15_drafts.db");
+    let mut conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        );",
     )
     .unwrap();
-    let published_v2 = repo.publish_style_profile(&p_v2.id).unwrap();
-    assert_eq!(published_v2.status, StyleProfileStatus::Published);
-    assert_eq!(repo.get_style_profile(&published_v1.id).unwrap().status, StyleProfileStatus::Archived);
-    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, published_v2.version);
+    for m in docuvideo_lib::migrations::MIGRATIONS {
+        if m.version >= 16 {
+            continue;
+        }
+        if m.version == 14 {
+            conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        }
+        conn.execute_batch(m.sql).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, '2026-12-30T00:00:00Z')",
+            rusqlite::params![m.version, m.name],
+        )
+        .unwrap();
+        if m.version == 14 {
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        }
+    }
 
-    // Cannot rollback to unreviewed draft `p_short`
-    assert!(repo.rollback_style_profile(&p_short.id).is_err());
+    conn.execute(
+        "INSERT INTO projects (id, name, group_name, avatar, is_favorite, budget_used, budget_limit, style_version, created_at, updated_at)
+         VALUES ('p1', '项目一', 'recent', '', 0, 0.0, 100.0, 0, '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO style_profiles (id, project_id, version, scores_json, features_json, confidence, engine, notes_json, fallback_codes_json, source_videos_json, created_at, status, manual_scores_json, reviewer, review_notes, reviewed_at, published_at, sample_count) VALUES
+         ('sp-1', 'p1', 1, '{}', '{}', 0.7, 'ffmpeg-heuristic', '[]', '[]', '[]', '2026-12-30T10:00:00Z', 'draft', '{}', '', '', NULL, NULL, 4),
+         ('sp-2', 'p1', 2, '{}', '{}', 0.8, 'ffmpeg-heuristic', '[]', '[]', '[]', '2026-12-30T11:00:00Z', 'draft', '{}', '', '', NULL, NULL, 4);",
+    )
+    .unwrap();
 
-    // Rollback to v1 switches active version cleanly
-    let rolled = repo.rollback_style_profile(&published_v1.id).unwrap();
-    assert_eq!(rolled.status, StyleProfileStatus::Published);
-    assert_eq!(repo.get_style_profile(&published_v2.id).unwrap().status, StyleProfileStatus::Archived);
-    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, published_v1.version);
+    let ver = run_migrations(&mut conn).unwrap();
+    assert_eq!(ver, 16);
+    drop(conn);
 
-    // Archive v1 -> active style_version resets to 0
-    let archived = repo.archive_style_profile(&published_v1.id).unwrap();
-    assert_eq!(archived.status, StyleProfileStatus::Archived);
-    assert_eq!(repo.get_project("proj-batie").unwrap().style_version, 0);
-    assert!(repo.get_latest_published_style_profile("proj-batie").unwrap().is_none());
+    let db = Database::open(&db_path).unwrap();
+    let repo = Repository::new(db);
+    assert_eq!(repo.get_style_profile("sp-2").unwrap().status, StyleProfileStatus::Published);
+    assert!(repo.get_style_profile("sp-2").unwrap().published_at.is_some());
+    assert_eq!(repo.get_style_profile("sp-1").unwrap().status, StyleProfileStatus::Archived);
+    assert_eq!(repo.get_project("p1").unwrap().style_version, 2);
 }
 
 #[tokio::test]
@@ -4751,6 +4695,7 @@ async fn test_batch_multistage_orchestration_approval_gates_retry_and_cache_reus
             duration_sec: Some(12.0),
             thumbnail: None,
             status: Some(MaterialStatus::Ready),
+            role: Some(docuvideo_lib::models::MaterialRole::Source),
             rights_status: Some(RightsStatus::Cc),
             file_path: Some(vid1.display().to_string()),
             metadata: Some(serde_json::json!({ "collection": "测试合集" })),
@@ -4776,6 +4721,7 @@ async fn test_batch_multistage_orchestration_approval_gates_retry_and_cache_reus
             duration_sec: Some(12.0),
             thumbnail: None,
             status: Some(MaterialStatus::Ready),
+            role: Some(docuvideo_lib::models::MaterialRole::Source),
             rights_status: Some(RightsStatus::Cc),
             file_path: Some(vid2.display().to_string()),
             metadata: Some(serde_json::json!({ "collection": "测试合集" })),
@@ -5064,6 +5010,7 @@ async fn test_export_burn_subtitles_setting_and_payload_passthrough() {
             duration_sec: Some(6.0),
             thumbnail: None,
             status: Some(MaterialStatus::Ready),
+            role: Some(docuvideo_lib::models::MaterialRole::Source),
             rights_status: Some(RightsStatus::Cc),
             file_path: Some(vid.display().to_string()),
             metadata: None,
@@ -5227,6 +5174,7 @@ async fn test_search_similar_youtube_with_stub_sidecar() {
             duration_sec: Some(420.0),
             thumbnail: Some("/demo/seed.jpg".to_string()),
             status: Some(MaterialStatus::Ready),
+            role: Some(docuvideo_lib::models::MaterialRole::Reference),
             rights_status: Some(RightsStatus::Authorized),
             file_path: Some(vid1.display().to_string()),
             metadata: None,
@@ -5242,6 +5190,7 @@ async fn test_search_similar_youtube_with_stub_sidecar() {
             duration_sec: Some(120.0),
             thumbnail: None,
             status: Some(MaterialStatus::Queued),
+            role: None,
             rights_status: Some(RightsStatus::Unknown),
             file_path: None,
             metadata: None,
@@ -5572,6 +5521,7 @@ async fn test_search_similar_youtube_with_stub_sidecar() {
         }
         assert_eq!(subs[0]["payload"]["limit"], 18); // over-fetched for creation_history filter
         assert_eq!(subs[0]["payload"]["queries"], serde_json::json!(["重卡变速箱"]));
+        assert_eq!(subs[0]["payload"]["excludeChinese"], serde_json::json!(true));
     }
 
     // 2) Auto-discovery via include_project_seeds (picks ready material + style profile ref)
@@ -5676,8 +5626,8 @@ async fn test_search_similar_youtube_with_stub_sidecar() {
         .start_export_task("proj-batie", "mat-batie-27", None, None, None, None, None, None)
         .await
         .unwrap_err();
-    assert_eq!(demo_export_err.code, ErrorCode::ValidationError);
-    assert!(demo_export_err.message.contains("示例素材仅用于界面演示"));
+    assert_eq!(demo_export_err.code, ErrorCode::ReferenceOnlyMaterial);
+    assert!(demo_export_err.message.contains("上传的参考视频仅用于风格训练与相似推荐"));
     let demo_style_err = exec
         .run_style_training("proj-batie", &["/demo/demo-source.mp4".to_string()], None, None, None, |_| {})
         .await
@@ -5904,6 +5854,7 @@ async fn test_creation_history_migration_filtering_force_and_persistence() {
             duration_sec: Some(360.0),
             thumbnail: Some("https://i.ytimg.com/vi/simHist0001/hqdefault.jpg".to_string()),
             status: Some(MaterialStatus::Ready),
+            role: None,
             rights_status: Some(RightsStatus::Authorized),
             file_path: Some(seed_file.display().to_string()),
             metadata: None,
@@ -5968,6 +5919,7 @@ async fn test_creation_history_migration_filtering_force_and_persistence() {
                 duration_sec: Some(360.0),
                 thumbnail: None,
                 status: Some(MaterialStatus::Queued),
+            role: None,
                 rights_status: Some(RightsStatus::Unknown),
                 file_path: None,
                 metadata: None,
@@ -5994,6 +5946,7 @@ async fn test_creation_history_migration_filtering_force_and_persistence() {
                 duration_sec: Some(360.0),
                 thumbnail: None,
                 status: Some(MaterialStatus::Queued),
+            role: None,
                 rights_status: Some(RightsStatus::Unknown),
                 file_path: None,
                 metadata: None,
@@ -6183,6 +6136,7 @@ async fn test_delete_material_all_statuses_and_safety() {
             duration_sec: Some(45.0),
             thumbnail: None,
             status: Some(MaterialStatus::Ready),
+            role: Some(docuvideo_lib::models::MaterialRole::Source),
             rights_status: Some(RightsStatus::Authorized),
             file_path: Some(managed_file.display().to_string()),
             metadata: Some(serde_json::json!({"fingerprint": "fp-del-1"})),
@@ -6265,6 +6219,7 @@ async fn test_delete_material_all_statuses_and_safety() {
             duration_sec: Some(45.0),
             thumbnail: None,
             status: Some(MaterialStatus::Ready),
+            role: None,
             rights_status: Some(RightsStatus::Authorized),
             file_path: Some(external_file.display().to_string()),
             metadata: None,
@@ -6295,6 +6250,7 @@ async fn test_delete_material_all_statuses_and_safety() {
                 duration_sec: Some(10.0),
                 thumbnail: None,
                 status: Some(st),
+                role: None,
                 rights_status: Some(RightsStatus::Unknown),
                 file_path: None,
                 metadata: None,
@@ -6316,6 +6272,7 @@ async fn test_delete_material_all_statuses_and_safety() {
             duration_sec: Some(60.0),
             thumbnail: None,
             status: Some(MaterialStatus::Ready),
+            role: None,
             rights_status: Some(RightsStatus::Authorized),
             file_path: None,
             metadata: None,
@@ -6472,6 +6429,7 @@ async fn test_search_similar_youtube_auto_collects_over_5_and_skipped_seeds() {
             duration_sec: Some(30.0 + i as f64),
             thumbnail: None,
             status: Some(st),
+            role: Some(docuvideo_lib::models::MaterialRole::Reference),
             rights_status: Some(RightsStatus::Authorized),
             file_path: Some(p.display().to_string()),
             metadata: None,
@@ -6652,6 +6610,7 @@ async fn test_reconcile_legacy_refs_and_delete_material_cleans_profile_and_files
             duration_sec: Some(42.0),
             thumbnail: None,
             status: Some(MaterialStatus::Ready),
+            role: None,
             rights_status: Some(RightsStatus::Authorized),
             file_path: Some(mat_file.display().to_string()),
             metadata: None,
@@ -6991,11 +6950,12 @@ fn test_multiple_used_materials_have_isolated_workbench_segments_and_scripts() {
             project_id: project.id.clone(),
             category_id: None,
             episode_id: None,
-            source_url: "".to_string(),
+            source_url: "https://www.youtube.com/watch?v=multi_vid_a1".to_string(),
             title: "视频 A".to_string(),
             duration_sec: Some(60.0),
             thumbnail: None,
             status: Some(MaterialStatus::Ready),
+            role: Some(docuvideo_lib::models::MaterialRole::Source),
             rights_status: Some(RightsStatus::Authorized),
             file_path: Some("/tmp/multi-a.mp4".to_string()),
             metadata: None,
@@ -7006,11 +6966,12 @@ fn test_multiple_used_materials_have_isolated_workbench_segments_and_scripts() {
             project_id: project.id.clone(),
             category_id: None,
             episode_id: None,
-            source_url: "".to_string(),
+            source_url: "https://www.youtube.com/watch?v=multi_vid_b2".to_string(),
             title: "视频 B".to_string(),
             duration_sec: Some(90.0),
             thumbnail: None,
             status: Some(MaterialStatus::Ready),
+            role: Some(docuvideo_lib::models::MaterialRole::Source),
             rights_status: Some(RightsStatus::Authorized),
             file_path: Some("/tmp/multi-b.mp4".to_string()),
             metadata: None,
@@ -7095,4 +7056,482 @@ fn test_multiple_used_materials_have_isolated_workbench_segments_and_scripts() {
     assert_eq!(repo.get_material(&mat_b.id).unwrap().status, MaterialStatus::Used);
     assert_eq!(repo.get_workbench_summary(&mat_b.id).unwrap().segments.len(), 1);
     assert_eq!(repo.list_scripts(&mat_b.id).unwrap()[0].text, "视频 B 的独立文案");
+}
+
+#[test]
+fn test_v15_migration_role_backfill_and_cleanup() {
+    use docuvideo_lib::migrations::run_migrations;
+    use docuvideo_lib::models::MaterialRole;
+    use rusqlite::Connection;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("legacy_v14.db");
+    let mut conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+
+    // Apply migrations v1..v14 only by executing them directly, simulating an existing user DB.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        );",
+    )
+    .unwrap();
+    for m in docuvideo_lib::migrations::MIGRATIONS {
+        if m.version >= 15 {
+            continue;
+        }
+        if m.version == 14 {
+            conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        }
+        conn.execute_batch(m.sql).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, '2026-12-30T00:00:00Z')",
+            rusqlite::params![m.version, m.name],
+        )
+        .unwrap();
+        if m.version == 14 {
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        }
+    }
+
+    // Seed project + uploaded reference material (mistakenly marked used with segments/scripts/history)
+    // + demo mat-batie-27 + YouTube source material + YouTube manual-fallback material.
+    conn.execute(
+        "INSERT INTO projects (id, name, group_name, avatar, is_favorite, budget_used, budget_limit, style_version, created_at, updated_at)
+         VALUES ('p1', '项目一', 'recent', '', 0, 0.0, 100.0, 0, '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO materials (id, project_id, source_url, title, duration_sec, thumbnail, status, progress, rights_status, file_path, metadata_json, created_at, updated_at) VALUES
+         ('mat-up-1', 'p1', 'local://mat-local-1', '本地上传1', 120.0, '', 'used', 100, 'authorized', '/data/p1/media/mat-local-1.mp4', '{\"source\":\"seed-upload\"}', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z'),
+         ('mat-batie-27', 'p1', 'https://www.youtube.com/watch?v=docuvideo_27', '示例27', 64.0, '', 'ready', 100, 'cc', '/demo/demo-source.mp4', '{\"isDemo\":true}', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z'),
+         ('mat-yt-1', 'p1', 'https://www.youtube.com/watch?v=abcDEF12345', 'YT源视频', 200.0, '', 'used', 100, 'cc', '/data/p1/media/yt1.mp4', '{\"source\":\"youtube\"}', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z'),
+         ('mat-yt-fallback', 'p1', 'https://www.youtube.com/watch?v=xyz789_ABCD', 'YT手动兜底', 180.0, '', 'ready', 100, 'authorized', '/data/p1/media/yt_fb.mp4', '{\"evidenceRef\":\"local-manual-upload\"}', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z');
+         INSERT INTO workbench_segments (id, project_id, material_id, idx, timeline_order, track, title, start_sec, end_sec, src_in_sec, src_out_sec, thumbnail, audio_src, scene_summary, reason_type, reason, confidence, estimated_saved_sec, ai_suggested_delete, is_kept, status, created_at, updated_at, speed) VALUES
+         ('seg-ref', 'p1', 'mat-up-1', 1, 1, 'video', '误分析段', 0, 10, 0, 10, '', '', '', 'keep', '', 90, 0, 0, 1, 'keep', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z', 1.0),
+         ('seg-yt', 'p1', 'mat-yt-1', 1, 1, 'video', 'YT正常段', 0, 10, 0, 10, '', '', '', 'keep', '', 90, 0, 0, 1, 'keep', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z', 1.0);
+         INSERT INTO scripts (id, segment_id, idx, text, time_range, char_count, target_sec, originality_score, de_ai_flags_json, created_at, updated_at) VALUES
+         ('sc-ref', 'seg-ref', 1, '误生成文案', '00:00-00:10', 5, 10.0, 90, '[]', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z'),
+         ('sc-yt', 'seg-yt', 1, 'YT正常文案', '00:00-00:10', 6, 10.0, 90, '[]', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z');
+         INSERT INTO creation_history (id, source_kind, video_id, canonical_url, title, duration_sec, thumbnail, first_project_id, last_project_id, last_material_id, first_used_at, last_used_at, export_count, status, notes, created_at, updated_at) VALUES
+         ('ch-ref', 'local', NULL, 'file:///data/p1/media/mat-local-1.mp4', '本地上传1', 120.0, '', 'p1', 'p1', 'mat-up-1', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z', 0, 'used', '', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z'),
+         ('ch-yt', 'youtube', 'abcDEF12345', 'https://www.youtube.com/watch?v=abcDEF12345', 'YT源视频', 200.0, '', 'p1', 'p1', 'mat-yt-1', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z', 0, 'used', '', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z');",
+    )
+    .unwrap();
+
+    // Run v15 & v16 migrations
+    let ver = run_migrations(&mut conn).unwrap();
+    assert_eq!(ver, 16);
+    drop(conn);
+
+    let db = Database::open(&db_path).unwrap();
+    let repo = Repository::new(db);
+
+    let m_up = repo.get_material("mat-up-1").unwrap();
+    assert_eq!(m_up.role, MaterialRole::Reference);
+    assert_eq!(m_up.status, MaterialStatus::Ready, "reference used must reset to ready");
+
+    let m_demo = repo.get_material("mat-batie-27").unwrap();
+    assert_eq!(m_demo.role, MaterialRole::Reference);
+
+    let m_yt = repo.get_material("mat-yt-1").unwrap();
+    assert_eq!(m_yt.role, MaterialRole::Source);
+    assert_eq!(m_yt.status, MaterialStatus::Used);
+
+    let m_fb = repo.get_material("mat-yt-fallback").unwrap();
+    assert_eq!(m_fb.role, MaterialRole::Source, "YouTube manual fallback must stay source");
+
+    // Reference segments, scripts, and history cleaned; YouTube ones preserved
+    assert!(repo.list_workbench_segments("mat-up-1").unwrap().is_empty());
+    assert!(repo.list_scripts("mat-up-1").unwrap().is_empty());
+    assert_eq!(repo.list_workbench_segments("mat-yt-1").unwrap().len(), 1);
+    assert_eq!(repo.list_scripts("mat-yt-1").unwrap().len(), 1);
+
+    let hist = repo.list_creation_history(None, None, None, None).unwrap();
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0].video_id.as_deref(), Some("abcDEF12345"));
+}
+
+#[tokio::test]
+async fn test_reference_material_blocked_from_workbench_scripts_voice_export_and_batch() {
+    use docuvideo_lib::models::MaterialRole;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::open_in_dir(tmp.path()).unwrap();
+    let repo = Repository::new(db);
+    let tasks = TaskService::new(repo.clone(), Arc::new(RecordingEmitter::new()));
+    let exec = TaskExecutor::new(repo.clone(), tasks, tmp.path().to_path_buf(), "tok".to_string());
+
+    let project = repo
+        .create_project(CreateProjectInput {
+            name: "隔离测试".to_string(),
+            group_name: None,
+            avatar: None,
+            is_favorite: None,
+            budget_limit: None,
+        })
+        .unwrap();
+    let cat = repo
+        .create_category(CreateCategoryInput {
+            project_id: project.id.clone(),
+            name: "分类1".to_string(),
+            subtitle: None,
+            cover: None,
+            style_version: None,
+        })
+        .unwrap();
+
+    let ref_file = tmp.path().join("ref.mp4");
+    std::fs::write(&ref_file, b"ref-bytes").unwrap();
+    let mat_ref = repo
+        .add_material_to_pool(AddMaterialInput {
+            project_id: project.id.clone(),
+            category_id: Some(cat.id.clone()),
+            episode_id: None,
+            source_url: "local://ref-1".to_string(),
+            title: "上传参考视频".to_string(),
+            duration_sec: Some(60.0),
+            thumbnail: None,
+            status: Some(MaterialStatus::Ready),
+            role: None, // inferred as Reference from local://
+            rights_status: Some(RightsStatus::Authorized),
+            file_path: Some(ref_file.display().to_string()),
+            metadata: Some(serde_json::json!({ "source": "seed-upload" })),
+        })
+        .unwrap();
+    assert_eq!(mat_ref.role, MaterialRole::Reference);
+
+    let err_used = repo
+        .update_material_status(UpdateMaterialStatusInput {
+            material_id: mat_ref.id.clone(),
+            status: MaterialStatus::Used,
+            progress: Some(100),
+            error_message: None,
+        })
+        .unwrap_err();
+    assert_eq!(err_used.code, ErrorCode::ReferenceOnlyMaterial);
+
+    let err_seg = repo
+        .apply_analysis_segments(
+            &mat_ref.id,
+            &[serde_json::json!({ "title": "seg", "srcIn": 0.0, "srcOut": 10.0 })],
+        )
+        .unwrap_err();
+    assert_eq!(err_seg.code, ErrorCode::ReferenceOnlyMaterial);
+
+    let err_adopt = repo.adopt_all_deletion_suggestions(&mat_ref.id).unwrap_err();
+    assert_eq!(err_adopt.code, ErrorCode::ReferenceOnlyMaterial);
+
+    let err_edl = build_edl_for_material(&repo, &mat_ref.id).unwrap_err();
+    assert_eq!(err_edl.code, ErrorCode::ReferenceOnlyMaterial);
+
+    let err_exp = repo
+        .create_export_placeholder(&project.id, &mat_ref.id, None)
+        .unwrap_err();
+    assert_eq!(err_exp.code, ErrorCode::ReferenceOnlyMaterial);
+
+    let err_start_exp = exec
+        .start_export_task(&project.id, &mat_ref.id, None, None, None, None, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err_start_exp.code, ErrorCode::ReferenceOnlyMaterial);
+
+    let err_sub = exec
+        .run_export_subtitle_check(&project.id, &mat_ref.id)
+        .await
+        .unwrap_err();
+    assert_eq!(err_sub.code, ErrorCode::ReferenceOnlyMaterial);
+
+    let ep = repo
+        .create_episode(CreateEpisodeInput {
+            project_id: project.id.clone(),
+            category_id: cat.id.clone(),
+            episode_number: Some(1),
+            number_label: None,
+            title: "绑定参考视频的集数".to_string(),
+            description: None,
+            status: None,
+            duration: None,
+            thumbnail: None,
+            material_id: Some(mat_ref.id.clone()),
+            cover_path: None,
+            publish_title: None,
+            publish_tags: None,
+            ai_disclosure: None,
+            ai_disclosure_text: None,
+            publish_status: None,
+        })
+        .unwrap();
+    let checks = repo
+        .preview_batch_queue(&QueueEpisodesInput {
+            project_id: Some(project.id.clone()),
+            category_id: None,
+            episode_ids: Some(vec![ep.id]),
+            kind: Some(TaskKind::Analyze),
+            stage: None,
+            model_used: None,
+            estimated_cost: None,
+            skip_blocked: None,
+        })
+        .unwrap();
+    assert!(!checks[0].ready);
+    assert_eq!(checks[0].block_code.as_deref(), Some("REFERENCE_ONLY_MATERIAL"));
+
+    // Deletion of reference material must still succeed cleanly
+    let del = exec.delete_material(&mat_ref.id, true, false).await.unwrap();
+    assert_eq!(del.material_id, mat_ref.id);
+    assert!(repo.get_material(&mat_ref.id).is_err());
+}
+
+#[tokio::test]
+async fn test_search_similar_auto_seeds_only_reference_and_sends_exclude_chinese() {
+    use docuvideo_lib::models::MaterialRole;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::open_in_dir(tmp.path()).unwrap();
+    let repo = Repository::new(db);
+    let tasks = TaskService::new(repo.clone(), Arc::new(RecordingEmitter::new()));
+
+    let project = repo
+        .create_project(CreateProjectInput {
+            name: "外语推荐测试".to_string(),
+            group_name: None,
+            avatar: None,
+            is_favorite: None,
+            budget_limit: None,
+        })
+        .unwrap();
+
+    let ref_vid = tmp.path().join("only_ref.mp4");
+    let src_vid = tmp.path().join("only_src.mp4");
+    std::fs::write(&ref_vid, b"ref-video-unique-bytes").unwrap();
+    std::fs::write(&src_vid, b"src-video-unique-bytes").unwrap();
+
+    repo.add_material_to_pool(AddMaterialInput {
+        project_id: project.id.clone(),
+        category_id: None,
+        episode_id: None,
+        source_url: "local://only-ref".to_string(),
+        title: "上传参考".to_string(),
+        duration_sec: Some(60.0),
+        thumbnail: None,
+        status: Some(MaterialStatus::Ready),
+        role: Some(MaterialRole::Reference),
+        rights_status: Some(RightsStatus::Authorized),
+        file_path: Some(ref_vid.display().to_string()),
+        metadata: None,
+    })
+    .unwrap();
+    repo.add_material_to_pool(AddMaterialInput {
+        project_id: project.id.clone(),
+        category_id: None,
+        episode_id: None,
+        source_url: "https://www.youtube.com/watch?v=srcVid12345".to_string(),
+        title: "YT已抓取源视频".to_string(),
+        duration_sec: Some(120.0),
+        thumbnail: None,
+        status: Some(MaterialStatus::Ready),
+        role: Some(MaterialRole::Source),
+        rights_status: Some(RightsStatus::Cc),
+        file_path: Some(src_vid.display().to_string()),
+        metadata: None,
+    })
+    .unwrap();
+
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let cap_clone = captured.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let stub = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let cap = cap_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("POST /tasks ") {
+                    let body = req.find("\r\n\r\n").map(|i| &req[i + 4..]).unwrap_or("{}");
+                    let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                    let tid = parsed["taskId"].as_str().unwrap_or("t1").to_string();
+                    let kind = parsed["kind"].as_str().unwrap_or("").to_string();
+                    cap.lock().unwrap().push(parsed);
+                    let resp = serde_json::json!({
+                        "taskId": tid, "kind": kind, "status": "queued", "stage": kind, "progress": 0, "seq": 0
+                    })
+                    .to_string();
+                    let _ = socket
+                        .write_all(
+                            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", resp.len(), resp)
+                                .as_bytes(),
+                        )
+                        .await;
+                } else if req.starts_with("GET /tasks/") {
+                    let evt = serde_json::json!({
+                        "taskId": "t1", "seq": 1, "status": "completed", "stage": "done", "progress": 100,
+                        "result": { "candidates": [], "queries": ["truck repair documentary"], "notes": ["filtered 2 Chinese videos"], "references": [] }
+                    });
+                    let ndjson = format!("{}\n", evt);
+                    let _ = socket
+                        .write_all(
+                            format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\n\r\n{}", ndjson.len(), ndjson)
+                                .as_bytes(),
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    let exec = TaskExecutor::new(repo.clone(), tasks, tmp.path().to_path_buf(), "tok".to_string())
+        .with_base_url(base_url);
+
+    // 1. Auto similar search must ONLY send reference material and set excludeChinese: true
+    let _ = exec
+        .search_similar_youtube(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&project.id),
+            Some(true),
+            Some(5),
+            None,
+            Some(true),
+            Some(true),
+            Some(true),
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+    // 2. Manual search must send excludeChinese: true
+    let _ = exec
+        .search_youtube_candidates("truck repair", Some(5), Some(&project.id))
+        .await
+        .unwrap();
+
+    // 3. run_style_training must reject source-role material path
+    let style_err = exec
+        .run_style_training(
+            &project.id,
+            &[src_vid.display().to_string()],
+            None,
+            None,
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(style_err.code, ErrorCode::ValidationError);
+
+    let subs = captured.lock().unwrap();
+    assert_eq!(subs.len(), 2);
+    assert_eq!(subs[0]["kind"], "ingest.findSimilar");
+    assert_eq!(subs[0]["payload"]["excludeChinese"], serde_json::json!(true));
+    assert_eq!(subs[0]["payload"]["referencePaths"].as_array().unwrap().len(), 1);
+    assert_eq!(subs[1]["kind"], "ingest.search");
+    assert_eq!(subs[1]["payload"]["excludeChinese"], serde_json::json!(true));
+
+    stub.abort();
+}
+
+#[tokio::test]
+async fn test_resolve_candidate_preview_proxy_url_validation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::open_in_dir(tmp.path()).unwrap();
+    let repo = Repository::new(db);
+    let tasks = TaskService::new(repo.clone(), Arc::new(RecordingEmitter::new()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let stub = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = req.find("\r\n\r\n").map(|i| &req[i + 4..]).unwrap_or("");
+                let resp = if body.contains("BAD_PROXY_EXT") {
+                    serde_json::json!({
+                        "videoId": "BAD_PROXY_EXT",
+                        "streamUrl": "https://rr1---sn-test.googlevideo.com/videoplayback",
+                        "proxyUrl": "http://evil.example:8080/preview/stream/0123456789abcdef0123456789abcdef"
+                    })
+                } else if body.contains("BAD_PROXY_PATH") {
+                    serde_json::json!({
+                        "videoId": "BAD_PROXY_PATH",
+                        "streamUrl": "https://rr1---sn-test.googlevideo.com/videoplayback",
+                        "proxyUrl": "http://127.0.0.1:54321/not-preview/0123456789abcdef"
+                    })
+                } else {
+                    serde_json::json!({
+                        "videoId": "dQw4w9WgXcQ",
+                        "streamUrl": "https://rr1---sn-test.googlevideo.com/videoplayback?itag=22",
+                        "proxyUrl": "http://127.0.0.1:54321/preview/stream/0123456789abcdef0123456789abcdef",
+                        "durationSec": 212.0,
+                        "height": 720,
+                        "ext": "mp4"
+                    })
+                }
+                .to_string();
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            resp.len(),
+                            resp
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let exec = TaskExecutor::new(repo, tasks, tmp.path().to_path_buf(), "tok".to_string())
+        .with_base_url(base_url);
+
+    let ok = exec
+        .resolve_candidate_preview(Some("dQw4w9WgXcQ"), None, Some(720))
+        .await
+        .unwrap();
+    assert_eq!(
+        ok.proxy_url.as_deref(),
+        Some("http://127.0.0.1:54321/preview/stream/0123456789abcdef0123456789abcdef")
+    );
+    assert!(ok.stream_url.starts_with("https://"));
+
+    assert_eq!(
+        exec.resolve_candidate_preview(Some("BAD_PROXY_EXT"), None, None)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::IngestFailed
+    );
+    assert_eq!(
+        exec.resolve_candidate_preview(Some("BAD_PROXY_PATH"), None, None)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::IngestFailed
+    );
+
+    stub.abort();
 }

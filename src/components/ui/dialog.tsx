@@ -25,7 +25,7 @@ const DialogContent = React.forwardRef<HTMLDivElement, DialogContentProps>(
       >
         {children}
         {showClose && (
-          <BaseDialog.Close className="absolute right-4 top-4 inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-[#7a929e] transition-colors hover:bg-[#eff7f3] hover:text-[#173342]">
+          <BaseDialog.Close className="absolute right-4 top-4 inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg text-[#7a929e] transition-colors hover:bg-[#eff7f3] hover:text-[#173342]">
             <X className="h-4 w-4" />
             <span className="sr-only">关闭</span>
           </BaseDialog.Close>

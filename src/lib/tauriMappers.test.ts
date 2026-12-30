@@ -1107,6 +1107,42 @@ describe('tauriMappers entity conversions', () => {
     )
   })
 
+  it('collects only reference-role materials as seeds and excludes source-role YouTube videos', () => {
+    const seeds = collectProjectSimilarSeeds(
+      [
+        {
+          id: 'mat-ref',
+          title: 'Reference Upload',
+          subtitle: '',
+          status: 'ready',
+          role: 'reference',
+          progress: 100,
+          stepIndex: 3,
+          thumbnail: '',
+          filePath: '/app/data/ref1.mp4',
+        },
+        {
+          id: 'mat-yt-source',
+          title: 'YouTube Source',
+          subtitle: '',
+          status: 'ready',
+          role: 'source',
+          sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+          progress: 100,
+          stepIndex: 3,
+          thumbnail: '',
+          filePath: '/app/data/yt1.mp4',
+        },
+      ],
+      []
+    )
+    const usable = seeds.filter((s) => !s.disabled)
+    assert.deepEqual(
+      usable.map((s) => s.materialId),
+      ['mat-ref']
+    )
+  })
+
   it('collects deduplicated project seeds from ready/used materials, style profiles, and local paths', () => {
     const seeds = collectProjectSimilarSeeds(
       [
@@ -1331,6 +1367,36 @@ describe('major revamp: 6-item nav, auto seeds, delete helpers, export checklist
     const idMatches = navMatch[0].match(/\bid:\s*'/g) ?? []
     assert.equal(idMatches.length, 6, 'Sidebar should have exactly 6 top-level nav items')
     assert.ok(!navMatch[0].includes("label: '素材中心'"), 'Standalone 素材中心 nav item must be removed')
+  })
+
+  it('removes manual review UI and enforces >=36px button and >=42px tab trigger heights', () => {
+    const manualCardExists = fs.existsSync(
+      new URL('../components/features/style/StyleManualReviewCard.tsx', import.meta.url)
+    )
+    assert.equal(manualCardExists, false, 'StyleManualReviewCard must be removed')
+
+    const resultSrc = fs.readFileSync(
+      new URL('../pages/TrainingResultPage.tsx', import.meta.url),
+      'utf8'
+    )
+    assert.ok(!resultSrc.includes('人工复核'), 'TrainingResultPage must not contain 人工复核 UI')
+    assert.ok(!resultSrc.includes('保存草稿评分'), 'TrainingResultPage must not contain 保存草稿评分')
+
+    const buttonSrc = fs.readFileSync(
+      new URL('../components/ui/button.tsx', import.meta.url),
+      'utf8'
+    )
+    assert.ok(buttonSrc.includes("xs: 'h-[36px]"), 'Button xs must be 36px (explicit px; root font-size is 14px)')
+    assert.ok(buttonSrc.includes("sm: 'h-[40px]"), 'Button sm must be 40px')
+    assert.ok(buttonSrc.includes("default: 'h-[44px]"), 'Button default must be 44px')
+    assert.ok(buttonSrc.includes("lg: 'h-[48px]"), 'Button lg must be 48px')
+    assert.ok(buttonSrc.includes("icon: 'h-[38px] w-[38px]"), 'Button icon must be 38x38')
+
+    const tabsSrc = fs.readFileSync(
+      new URL('../components/ui/tabs.tsx', import.meta.url),
+      'utf8'
+    )
+    assert.ok(tabsSrc.includes('h-[42px]'), 'TabsTrigger must be >= 42px tall')
   })
 
   it('collects all real project videos across statuses up to 50 and validates task deletion helpers', () => {

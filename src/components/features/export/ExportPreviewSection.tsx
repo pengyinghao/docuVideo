@@ -222,7 +222,7 @@ export function ExportChecklistCard({
                   type="button"
                   variant="ghost"
                   size="sm"
-                  className="h-7 px-2 text-[11px] text-[#0a7c6b] hover:bg-[#e8f6f0]"
+                  className="h-[38px] px-3 text-[13px] text-[#0a7c6b] hover:bg-[#e8f6f0]"
                   disabled={item.fixAction === 'subtitle-check' && checkingQuality}
                   onClick={() => onFixAction(item.fixAction!)}
                 >

@@ -193,7 +193,7 @@ export function BatchQueueTable({
                 key={opt.value}
                 type="button"
                 onClick={() => setStageFilter(opt.value)}
-                className={`cursor-pointer rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                className={`inline-flex h-[36px] cursor-pointer items-center rounded-full px-4 text-[13px] font-medium transition-colors ${
                   active
                     ? 'bg-[#0e9f8a] text-white'
                     : 'bg-[#f2f8f5] text-[#526c78] hover:bg-[#e1f2eb]'
@@ -349,7 +349,7 @@ export function BatchQueueTable({
                           <Button
                             variant="ghost"
                             size="icon"
-                            className="h-8 w-8 text-[#7a929e] hover:bg-[#fff0f0] hover:text-[#b33838]"
+                            className="h-[38px] w-[38px] text-[#7a929e] hover:bg-[#fff0f0] hover:text-[#b33838]"
                             onClick={() => setDeleteTarget(task)}
                             aria-label={`删除任务 ${task.episodeLabel}`}
                             title="删除此任务记录"
@@ -360,7 +360,7 @@ export function BatchQueueTable({
                           <Button
                             variant="ghost"
                             size="icon"
-                            className="h-8 w-8 text-[#b4c4cb]"
+                            className="h-[38px] w-[38px] text-[#b4c4cb]"
                             disabled
                             aria-label={`运行中不可删除 ${task.episodeLabel}`}
                             title="运行中或排队中任务不可直接删除，请先取消后再删除"

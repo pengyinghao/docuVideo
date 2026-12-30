@@ -22,6 +22,7 @@ FIRST = "AAAAAAAAAAA"
 SECOND = "BBBBBBBBBBB"
 THIRD = "CCCCCCCCCCC"
 EXCLUDED = "DDDDDDDDDDD"
+CHINESE = "EEEEEEEEEEE"
 QUERIES = ["river nature documentary", "rivers and valleys", "河流 自然 纪录片"]
 
 
@@ -47,6 +48,7 @@ def discovery(media, source, monkeypatch):
             }).encode() for identifier, title in [
                 (EXCLUDED, "Made before"), (FIRST, "River scenery"),
                 (FIRST, "Duplicate"), (SECOND, "Nature river"), (THIRD, "Another Documentary"),
+                (CHINESE, "修车频道"),
             ])
         if args[0] == "curl":
             calls["thumb"].append(args[-1])
@@ -77,7 +79,7 @@ def test_multiseed_model_search_and_rank(discovery, monkeypatch):
         if operation == QUERY_OPERATION:
             assert set(json.loads(message["content"])["seedIndices"]) == {0, 1}
             assert len(images) == 4
-            assert set(fields) == {"topics", "queries", "visualStyleNotes"}
+            assert set(fields) == {"queries"}
             return {"topics": ["rivers"], "queries": QUERIES, "visualStyleNotes": "自然场景"}
         assert len(images) == 3
         assert payload["candidateContactSheet"] is True
@@ -92,7 +94,7 @@ def test_multiseed_model_search_and_rank(discovery, monkeypatch):
     with serving(SidecarServer(config, media=media)) as base:
         task = get_json(base, "/tasks", {"kind": "ingest.findSimilar", "payload": {
             "referencePath": str(source), "referencePaths": [str(source), str(other)],
-            "limit": 2, "queries": ["Extra query", QUERIES[0].upper()], "excludeIds": [EXCLUDED],
+            "limit": 2, "queries": ["Extra query", QUERIES[0].upper(), "钢板"], "excludeIds": [EXCLUDED],
         }})
         received = events(base, task)
     assert [received[0]["status"], received[-1]["status"]] == ["queued", "completed"]
@@ -106,8 +108,12 @@ def test_multiseed_model_search_and_rank(discovery, monkeypatch):
     assert result["method"] == "vlm" and result["usedFallback"] is False
     assert set(result["timingsMs"]) == {"analyze", "search", "rerank"}
     assert result["excludedCount"] == 1 and result["excludedIds"] == [EXCLUDED]
-    assert result["queries"] == ["Extra query", QUERIES[0].upper(), *QUERIES[1:]]
-    assert all(query.startswith("ytsearch11:") for query in calls["search"])
+    assert result["queries"] == ["Extra query", *(q.upper() if i == 0 else q
+                                                   for i, q in enumerate(QUERIES) if q.isascii())]
+    assert all(query.startswith("ytsearch26:") and query.isascii() for query in calls["search"])
+    assert any("Discarded" in note for note in result["notes"])
+    assert result["excludedChineseCount"] == 1
+    assert any("Excluded 1 Chinese" in note for note in result["notes"])
     assert model_calls == [QUERY_OPERATION, RANK_OPERATION]
     assert len(calls["thumb"]) == 3 and all(EXCLUDED not in url for url in calls["thumb"])
     candidates = result["candidates"]
@@ -136,7 +142,7 @@ def test_no_model_offline_signals_and_thumbnail_failure(discovery):
     result = terminal["result"]
     assert result["method"] == "heuristic" and result["usedFallback"] is True
     assert result["reference"]["durationSec"] == 4
-    assert result["queries"] == QUERIES
+    assert result["queries"] == [q for q in QUERIES if q.isascii()]
     by_id = {candidate["id"]: candidate for candidate in result["candidates"]}
     assert set(by_id) == {FIRST, SECOND, THIRD}
     assert by_id[FIRST]["similarity"] > by_id[THIRD]["similarity"]
@@ -152,7 +158,7 @@ def test_keyword_search_exclusions(discovery):
             "query": "river", "limit": 2, "excludeIds": [EXCLUDED, EXCLUDED],
         }})
         result = events(base, task)[-1]["result"]
-    assert calls["search"] == ["ytsearch3:river"]
+    assert calls["search"] == ["ytsearch26:river"]
     assert result["excludedCount"] == 1 and result["excludedIds"] == [EXCLUDED]
     assert [candidate["id"] for candidate in result["candidates"]] == [FIRST, SECOND]
 
@@ -277,7 +283,7 @@ def test_candidate_and_visual_batch_caps(discovery, monkeypatch, count):
     valid_paths = paths[:1] + paths[2:] if count == 20 else paths
 
     def search(self, query, limit, **kwargs):
-        assert limit == 10
+        assert limit == 20
         first = len(seeded)
         candidates = [{"id": f"video{i:06}", "title": query, "durationSec": 4}
                       for i in range(first, first + limit)]
@@ -321,7 +327,7 @@ def test_candidate_and_visual_batch_caps(discovery, monkeypatch, count):
         assert monotonic() - started < similar.SEED_SAMPLE_TIMEOUT
     assert terminal["status"] == "completed", terminal.get("error")
     result = terminal["result"]
-    assert len(seeded) == 40 and len(set(calls)) == 30
+    assert len(seeded) == 60 and len(set(calls)) == 30
     assert len(query_calls) == 1
     assert len(ranks) == 4 and max(ranks) == 4
     assert [seed["path"] for seed in result["seeds"]] == valid_paths
@@ -388,7 +394,7 @@ def test_no_semantic_queries_returns_actionable_error(discovery):
     config = Config(port=0, token="test-token", allowed_roots=str(source.parent))
     with serving(SidecarServer(config, media=media)) as base:
         task = get_json(base, "/tasks", {"kind": "ingest.findSimilar", "payload": {
-            "referencePath": str(source), "useModel": False,
+            "referencePath": str(source), "useModel": False, "excludeChinese": False,
         }})
         terminal = events(base, task)[-1]
     assert terminal["status"] == "failed"
@@ -467,12 +473,15 @@ def test_speech_terms_avoid_overlapping_fragments():
     assert speech_terms([{"text": "制动拉杆接回。制动拉杆接回。"}]) == ["制动拉杆", "接回"]
 
 
-@pytest.mark.parametrize(("elapsed", "timed_out", "expected_batches"), [
-    (12, False, [4, 4, 2]),
-    (64, False, [4]),
-    (12, True, [4, 4]),
+@pytest.mark.parametrize(("budget", "elapsed", "timeout_batches", "expected_batches", "scored_indices"), [
+    (95, 12, set(), [4, 4, 2], set(range(10))),
+    (95, 90, set(), [4], set(range(4))),
+    (95, 12, {2}, [4, 4, 2], {*range(4), 8, 9}),
+    (68, 28, {3}, [4, 4, 2], set(range(8))),
 ])
-def test_four_seed_ten_candidate_rank_budget(discovery, monkeypatch, elapsed, timed_out, expected_batches):
+def test_four_seed_ten_candidate_rank_budget(
+    discovery, monkeypatch, budget, elapsed, timeout_batches, expected_batches, scored_indices,
+):
     from docuvideo_sidecar.pipeline import similar
 
     media, source, _ = discovery
@@ -490,7 +499,7 @@ def test_four_seed_ten_candidate_rank_budget(discovery, monkeypatch, elapsed, ti
         _, _, images, _ = inference_prompt(operation, payload)
         batch = payload["candidates"]
         assert operation == RANK_OPERATION and len(images) == 5
-        assert cancel.end - clock[0] == similar.RANK_TIMEOUT
+        assert 8 <= cancel.end - clock[0] <= similar.RANK_TIMEOUT
         calls.append(len(batch))
         for index, encoded in enumerate(images):
             path = source.parent / f"rank-inspect-{index}.jpg"
@@ -501,23 +510,51 @@ def test_four_seed_ten_candidate_rank_budget(discovery, monkeypatch, elapsed, ti
             assert max(size) <= 384
             if index == 4:
                 assert size == (384, 384 if len(batch) > 2 else 192)
-        if timed_out and len(calls) == 2:
-            clock[0] += similar.RANK_TIMEOUT
+        if len(calls) in timeout_batches:
+            clock[0] = cancel.end
             check_cancel(cancel)
+        if elapsed < budget - 10:
+            assert cancel.end - clock[0] >= elapsed
         clock[0] += elapsed
         return {"ranks": [{"id": row["id"], "score": 90, "reason": "River", "seedIndex": 3}
                           for row in batch]}
 
     monkeypatch.setattr(similar, "infer_with_cancel", infer)
     result = similar.rank(media, candidates, ["river"], seeds, object(), True, source.parent, notes,
-                          lambda *_: None, similar.Deadline(None, 95), 10)
+                          lambda *_: None, similar.Deadline(None, budget), 10)
     assert calls == expected_batches
-    first_ranks = 10 if len(calls) == 3 else 4
-    assert all(row["method"] == "vlm" and row["seedIndex"] == 3 for row in result[:first_ranks])
-    assert all(row["method"] == "heuristic" and row["confidence"] == "low" for row in result[first_ranks:])
-    if timed_out:
+    for index, row in enumerate(result):
+        if index in scored_indices:
+            assert row["method"] == "vlm" and row["seedIndex"] == 3
+        else:
+            assert row["method"] == "heuristic" and row["confidence"] == "low"
+    if timeout_batches:
         assert any("batch timed out" in note for note in notes)
-    elif first_ranks < 10:
+    elif len(scored_indices) < 10:
         assert any("reached its time budget" in note for note in notes)
     else:
         assert not notes
+
+
+def test_english_query_failure_still_runs_visual_rank(discovery, monkeypatch):
+    media, source, calls = discovery
+
+    def infer(self, operation, payload, *, cancel_event):
+        if operation == QUERY_OPERATION:
+            return {"queries": ["钢板", "师傅"]}
+        return {"ranks": [{"id": row["id"], "score": 20, "reason": "Different scene", "seedIndex": 0}
+                          for row in payload["candidates"]]}
+
+    monkeypatch.setattr(LocalHTTPProvider, "infer", infer)
+    config = Config(port=0, token="test-token", allowed_roots=str(source.parent))
+    with serving(SidecarServer(config, media=media)) as base:
+        task = get_json(base, "/tasks", {"kind": "ingest.findSimilar", "payload": {
+            "referencePath": str(source), "limit": 2, "queries": ["钢板", "river"], "useModel": True,
+            "excludeIds": [EXCLUDED],
+        }})
+        result = events(base, task)[-1]["result"]
+    assert result["queries"] == ["river"]
+    assert calls["search"] == ["ytsearch26:river"]
+    assert result["method"] == "vlm" and result["usedFallback"]
+    assert [row["similarity"] for row in result["candidates"]] == [20, 20]
+    assert any("INFERENCE_RESULT_INVALID" in note for note in result["notes"])

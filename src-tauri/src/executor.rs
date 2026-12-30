@@ -1373,6 +1373,7 @@ impl TaskExecutor {
     ) -> AppResult<ScriptLine> {
         let line = self.repo.get_script(script_id)?;
         let seg = self.repo.get_workbench_segment(&line.segment_id)?;
+        self.repo.ensure_material_is_source(&seg.material_id)?;
         let client = self.sidecar_client()?;
         let health = client.health(2000).await.map_err(|e| {
             AppError::inference_unavailable(format!(
@@ -1450,6 +1451,7 @@ impl TaskExecutor {
         draft_override: Option<String>,
     ) -> AppResult<crate::models::ScriptCandidatesResult> {
         let seg = self.repo.get_workbench_segment(segment_id)?;
+        self.repo.ensure_material_is_source(&seg.material_id)?;
         let existing_script = self
             .repo
             .list_scripts(&seg.material_id)?
@@ -1767,6 +1769,7 @@ impl TaskExecutor {
                 duration_sec: dur_sec,
                 thumbnail: None,
                 status: Some(MaterialStatus::WaitingUpload),
+                role: Some(crate::models::MaterialRole::Reference),
                 rights_status: Some(eff_rights),
                 file_path: Some(out_file.clone()),
                 metadata: Some(serde_json::json!({
@@ -1962,6 +1965,7 @@ impl TaskExecutor {
         let mut payload = serde_json::json!({
             "query": trimmed,
             "limit": request_limit,
+            "excludeChinese": true,
         });
         if hide_created {
             if let Ok((exclude_ids, exclude_urls)) = self.repo.list_excluded_youtube_ids_and_urls() {
@@ -2441,6 +2445,7 @@ impl TaskExecutor {
                                     duration_sec: None,
                                     thumbnail: None,
                                     status: Some(MaterialStatus::WaitingUpload),
+                                    role: Some(crate::models::MaterialRole::Reference),
                                     rights_status: Some(RightsStatus::Authorized),
                                     file_path: Some(trimmed.to_string()),
                                     metadata: Some(serde_json::json!({
@@ -2769,8 +2774,11 @@ impl TaskExecutor {
         if raw_seeds.is_empty() && include_project_seeds.unwrap_or(true) {
             if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
                 let mut seen_auto_paths = std::collections::HashSet::new();
-                if let Ok(mut mats) = self.repo.list_materials(Some(pid), None) {
-                    // Prioritize ready/used materials first, then any other status with a real local file.
+                if let Ok(mut mats) = self
+                    .repo
+                    .list_materials_filtered(Some(pid), None, Some(crate::models::MaterialRole::Reference))
+                {
+                    // Prioritize ready materials first, then any other reference row with a real local file.
                     mats.sort_by_key(|m| match m.status {
                         MaterialStatus::Ready | MaterialStatus::Used => 0_u8,
                         _ => 1_u8,
@@ -3034,6 +3042,7 @@ impl TaskExecutor {
             "limit": request_limit,
             "useModel": use_model.unwrap_or(true),
             "allowFallback": allow_fallback.unwrap_or(true),
+            "excludeChinese": true,
         });
         if hide_created {
             if let Ok((exclude_ids, exclude_urls)) = self.repo.list_excluded_youtube_ids_and_urls() {
@@ -3310,11 +3319,39 @@ impl TaskExecutor {
             }
         }
 
+        // Reject any path that belongs to a `source`-role (YouTube crawled) material in the project pool.
+        let source_mat_paths: std::collections::HashSet<String> = self
+            .repo
+            .list_materials_filtered(Some(project_id), None, Some(crate::models::MaterialRole::Source))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|m| {
+                let fp = m.file_path?.trim().to_string();
+                if fp.is_empty() {
+                    return None;
+                }
+                Some(
+                    std::fs::canonicalize(&fp)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or(fp),
+                )
+            })
+            .collect();
+
         let refs_dir = self.data_dir.join("imports").join("references");
         let mut imported_paths = Vec::with_capacity(video_paths.len());
         for raw in video_paths {
             if is_demo_media_path(raw) {
                 return Err(AppError::validation(DEMO_MATERIAL_ERROR_MSG));
+            }
+            let raw_trimmed = raw.trim();
+            let raw_canon = std::fs::canonicalize(raw_trimmed)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| raw_trimmed.to_string());
+            if source_mat_paths.contains(&raw_canon) {
+                return Err(AppError::validation(
+                    "素材池中的 YouTube 源视频仅用于剪辑制作，不能用于风格训练；请选择上传的参考视频",
+                ));
             }
             let raw_path = Path::new(raw.trim());
             let already_managed = raw_path.is_absolute()
@@ -3486,6 +3523,7 @@ impl TaskExecutor {
                 "Material does not belong to the specified project",
             ));
         }
+        crate::repo::Repository::ensure_source_role(&mat)?;
         if is_demo_material(&mat) {
             return Err(AppError::validation(DEMO_MATERIAL_ERROR_MSG));
         }
@@ -4865,6 +4903,7 @@ impl TaskExecutor {
         project_id: &str,
         material_id: &str,
     ) -> AppResult<TaskRecord> {
+        let _ = self.repo.ensure_material_is_source(material_id)?;
         let scripts = self.repo.list_scripts(material_id)?;
         let segments = self.repo.list_workbench_segments(material_id)?;
         let kept: Vec<_> = segments
@@ -5181,6 +5220,7 @@ fn err_code_to_wire(code: crate::error::ErrorCode) -> &'static str {
         ErrorCode::QualityBlocked => "QUALITY_BLOCKED",
         ErrorCode::BudgetBlocked => "BUDGET_BLOCKED",
         ErrorCode::DuplicateAsset => "DUPLICATE_ASSET",
+        ErrorCode::ReferenceOnlyMaterial => "REFERENCE_ONLY_MATERIAL",
         ErrorCode::NoRealSeedVideo => "NO_REAL_SEED_VIDEO",
         ErrorCode::BadRequest => "BAD_REQUEST",
         ErrorCode::PathForbidden => "PATH_FORBIDDEN",

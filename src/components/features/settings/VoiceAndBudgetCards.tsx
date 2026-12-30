@@ -174,7 +174,7 @@ export function VoiceSettingsCard({
             <Button
               variant="ghost"
               size="sm"
-              className="h-7 w-7 p-0"
+              className="h-[38px] w-[38px] p-0"
               disabled={syncing}
               onClick={() => void syncVoices()}
               aria-label="刷新声线状态"
@@ -270,7 +270,7 @@ export function VoiceSettingsCard({
                     e.stopPropagation()
                     void handlePreview(voice)
                   }}
-                  className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors ${
+                  className={`flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-full transition-colors ${
                     !selectable
                       ? 'cursor-not-allowed bg-[#eceff0] text-[#9aa9b0]'
                       : playing
@@ -612,7 +612,7 @@ export function ApiBudgetCard({
                 <button
                   type="button"
                   onClick={() => setEditingEpisodeCap(true)}
-                  className="cursor-pointer rounded-md p-1 text-[#7a929e] hover:bg-[#eff7f3] hover:text-[#0e9f8a]"
+                  className="inline-flex h-[36px] w-[36px] cursor-pointer items-center justify-center rounded-lg text-[#7a929e] hover:bg-[#eff7f3] hover:text-[#0e9f8a]"
                   aria-label="编辑单集预算上限"
                 >
                   <Pencil className="h-3.5 w-3.5" />
@@ -632,7 +632,7 @@ export function ApiBudgetCard({
               <button
                 type="button"
                 onClick={() => void loadBudgetSummary()}
-                className="cursor-pointer text-[#7a929e] hover:text-[#0e9f8a]"
+                className="inline-flex h-[36px] w-[36px] cursor-pointer items-center justify-center rounded-lg text-[#7a929e] hover:bg-[#eff7f3] hover:text-[#0e9f8a]"
                 aria-label="刷新预算统计"
               >
                 <RefreshCw className="h-3 w-3" />
@@ -663,7 +663,7 @@ export function ApiBudgetCard({
                 <button
                   type="button"
                   onClick={() => setEditingMonthlyCap(true)}
-                  className="cursor-pointer rounded-md p-1 text-[#7a929e] hover:bg-[#eff7f3] hover:text-[#0e9f8a]"
+                  className="inline-flex h-[36px] w-[36px] cursor-pointer items-center justify-center rounded-lg text-[#7a929e] hover:bg-[#eff7f3] hover:text-[#0e9f8a]"
                   aria-label="编辑月度预算上限"
                 >
                   <Pencil className="h-3.5 w-3.5" />
@@ -708,14 +708,14 @@ export function ApiBudgetCard({
             onChange={(e) => setBaseUrlDraft(e.target.value)}
             placeholder="Base URL（如 https://api.openai.com/v1）"
             disabled={!isTauri || configBusy}
-            className="h-8 font-mono text-[11px]"
+            className="h-10 font-mono text-[13px]"
           />
           <Input
             value={modelDraft}
             onChange={(e) => setModelDraft(e.target.value)}
             placeholder="模型名（如 gpt-4o-mini）"
             disabled={!isTauri || configBusy}
-            className="h-8 font-mono text-[11px]"
+            className="h-10 font-mono text-[13px]"
           />
         </div>
 
@@ -742,7 +742,7 @@ export function ApiBudgetCard({
             <Button
               variant="outline"
               size="sm"
-              className="h-7 gap-1 px-2.5 text-[11px]"
+              className="h-[38px] gap-1.5 px-3.5 text-[13px]"
               disabled={!isTauri || testing || !baseUrlDraft.trim()}
               onClick={() => void handleTestConnection()}
             >
@@ -756,7 +756,7 @@ export function ApiBudgetCard({
             <Button
               variant="secondary"
               size="sm"
-              className="h-7 px-2.5 text-[11px]"
+              className="h-[36px] px-3.5 text-[13px]"
               disabled={!isTauri || configBusy}
               onClick={() => void handleSaveCloudConfig()}
             >
@@ -778,7 +778,7 @@ export function ApiBudgetCard({
                   : '填写 API Key 后点击存入钥匙串'
             }
             disabled={!isTauri || secretBusy}
-            className="h-8 flex-1 text-xs"
+            className="h-10 flex-1 text-[13px]"
             autoComplete="off"
           />
           <Button

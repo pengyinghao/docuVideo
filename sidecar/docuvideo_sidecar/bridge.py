@@ -121,6 +121,12 @@ def inference_prompt(operation, payload):
                 system = "看图生成 YouTube 搜索词。queries.en 只写英文。queries.zh 只写简体中文。每种各写两条。"
             user = {"frameTimes": times, "seedIndices": seed_indices}
             fields = DISCOVERY_QUERIES
+            if payload.get("excludeChinese") is True:
+                system = ("Generate 4-6 English-only ASCII search queries for YouTube. Describe visible "
+                          "subjects, actions, scenes, tools and work or repair steps. Use concrete visual "
+                          "details. Omit channel names, on-screen text and guessed identities.")
+                fields = {"queries": {"type": "array", "minItems": 4, "maxItems": 6,
+                                      "items": {"type": "string", "maxLength": 100}}}
         elif operation == RANK_OPERATION:
             seed_count = payload.get("seedCount")
             candidates = payload.get("candidates")

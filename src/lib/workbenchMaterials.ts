@@ -238,6 +238,18 @@ const EMPTY_STATS: WorkbenchMaterialStats = {
   loaded: false,
 }
 
+export function isReferenceOnlyMaterial(
+  m: Pick<Material, 'role' | 'sourceUrl' | 'filePath' | 'metadata'>
+): boolean {
+  if (m.role === 'reference') return true
+  if (m.role === 'source') return false
+  const url = (m.sourceUrl ?? '').trim().toLowerCase()
+  const fp = (m.filePath ?? '').trim()
+  if (Boolean(m.metadata?.isDemo === true) || isDemoMediaPath(fp)) return true
+  if (!url || url.startsWith('local://') || fp.includes('/imports/references/')) return true
+  return false
+}
+
 export function deriveWorkbenchMaterials(params: {
   materials: Material[]
   statsByMaterial: Record<string, WorkbenchMaterialStats>
@@ -265,6 +277,7 @@ export function deriveWorkbenchMaterials(params: {
 
   for (const m of materials) {
     if (m.status === 'discarded') continue
+    if (isReferenceOnlyMaterial(m)) continue
     const stats = statsByMaterial[m.id] ?? EMPTY_STATS
     const matTasks = tasksByMat.get(m.id) ?? []
     const hasActiveWorkbenchTask = matTasks.some(isActiveWorkbenchTask)
@@ -331,6 +344,7 @@ export function deriveAddablePoolMaterials(params: {
 
   for (const m of materials) {
     if (m.status !== 'ready') continue
+    if (isReferenceOnlyMaterial(m)) continue
     if (workbenchMaterialIds.has(m.id)) continue
     const isDemo = Boolean(m.metadata?.isDemo === true) || isDemoMediaPath(m.filePath)
     if (isDemo) continue

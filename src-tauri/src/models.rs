@@ -62,6 +62,43 @@ impl FromStr for MaterialStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MaterialRole {
+    Reference,
+    #[default]
+    Source,
+}
+
+impl MaterialRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Reference => "reference",
+            Self::Source => "source",
+        }
+    }
+}
+
+impl fmt::Display for MaterialRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MaterialRole {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "reference" => Ok(Self::Reference),
+            "source" => Ok(Self::Source),
+            other => Err(AppError::validation(format!(
+                "Unknown material role: {other}"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RightsStatus {
@@ -688,6 +725,8 @@ pub struct Material {
     pub duration_sec: f64,
     pub thumbnail: String,
     pub status: MaterialStatus,
+    #[serde(default)]
+    pub role: MaterialRole,
     pub progress: i32,
     pub error_message: Option<String>,
     pub rights_status: RightsStatus,
@@ -713,6 +752,8 @@ pub struct AddMaterialInput {
     pub duration_sec: Option<f64>,
     pub thumbnail: Option<String>,
     pub status: Option<MaterialStatus>,
+    #[serde(default)]
+    pub role: Option<MaterialRole>,
     pub rights_status: Option<RightsStatus>,
     pub file_path: Option<String>,
     pub metadata: Option<serde_json::Value>,
@@ -2162,6 +2203,8 @@ pub struct ClearTaskHistoryResult {
 pub struct CandidatePreviewResult {
     pub video_id: String,
     pub stream_url: String,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
     #[serde(default)]
     pub duration_sec: Option<f64>,
     #[serde(default)]

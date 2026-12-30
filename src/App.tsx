@@ -104,7 +104,7 @@ export function App() {
               <div className="flex shrink-0 items-center gap-2">
                 <Button
                   size="sm"
-                  className="h-7 px-2.5 text-[11px]"
+                  className="h-[38px] px-3.5 text-[13px]"
                   onClick={() => store.setActivePage('settings')}
                 >
                   <Download className="h-3 w-3" />
@@ -113,10 +113,10 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => store.setModelBannerDismissed(true)}
-                  className="cursor-pointer rounded-md p-1 text-[#8f6015] hover:bg-[#f7e7c5]"
+                  className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg text-[#8f6015] hover:bg-[#f7e7c5]"
                   aria-label="暂时关闭模型提醒"
                 >
-                  <X className="h-3.5 w-3.5" />
+                  <X className="h-4 w-4" />
                 </button>
               </div>
             </div>
@@ -187,7 +187,14 @@ export function App() {
               const ok = await store.runStyleTraining(sampleText, overridePaths)
               if (ok) store.setActivePage('training-result')
             }}
-            onViewLatestResult={() => store.setActivePage('training-result')}
+            onViewLatestResult={() => {
+              const active =
+                store.styleProfiles.find((p) => p.status === 'published') ??
+                store.styleProfiles[0] ??
+                null
+              if (active) store.setSelectedStyleProfile(active)
+              store.setActivePage('training-result')
+            }}
             onSelectHistoryProfile={(prof) => {
               store.setSelectedStyleProfile(prof)
               store.setActivePage('training-result')
@@ -254,10 +261,6 @@ export function App() {
             profile={store.selectedStyleProfile}
             styleProfiles={store.styleProfiles}
             onSelectProfile={store.setSelectedStyleProfile}
-            onSaveScores={store.saveStyleProfileScores}
-            onPublishProfile={store.publishStyleProfile}
-            onArchiveProfile={store.archiveStyleProfile}
-            onRollbackProfile={store.rollbackStyleProfile}
             onBackToTraining={() => store.setActivePage('style-training', 'videos')}
             onApplyToProject={() => {
               store.setActivePage('categories')
@@ -299,7 +302,6 @@ export function App() {
             onAddMaterials={store.addMaterialsToWorkbench}
             onGetMaterialRelatedCounts={store.getMaterialRelatedCounts}
             onDeleteMaterial={store.deleteMaterial}
-            onImportLocal={() => void store.importNewLocalMaterial()}
             onGoPool={() => store.setActivePage('style-training', 'pool')}
             styleVersion={
               store.styleProfiles.find((p) => p.status === 'published')?.version ??

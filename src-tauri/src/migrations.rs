@@ -81,10 +81,20 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0014_exports_nullable_material",
         sql: include_str!("migrations/0014_exports_nullable_material.sql"),
     },
+    Migration {
+        version: 15,
+        name: "0015_materials_role",
+        sql: include_str!("migrations/0015_materials_role.sql"),
+    },
+    Migration {
+        version: 16,
+        name: "0016_style_profiles_auto_publish",
+        sql: include_str!("migrations/0016_style_profiles_auto_publish.sql"),
+    },
 ];
 
 /// Latest schema version defined by embedded migrations.
-pub const LATEST_SCHEMA_VERSION: i64 = 14;
+pub const LATEST_SCHEMA_VERSION: i64 = 16;
 
 /// Runs all unapplied migrations inside transactions and returns the latest schema version.
 pub fn run_migrations(conn: &mut Connection) -> AppResult<i64> {

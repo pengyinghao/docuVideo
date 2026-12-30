@@ -538,11 +538,20 @@ pub fn seed_demo_data(db: &Database) -> AppResult<bool> {
         ),
     ];
     for (id, proj, url, title, dur, thumb, status, prog, err, rights, fp, fpath, meta) in materials {
+        let role = if id == "mat-batie-27"
+            || fpath.is_some_and(|p| p.starts_with("/demo/"))
+            || url.starts_with("local://")
+            || url.trim().is_empty()
+        {
+            "reference"
+        } else {
+            "source"
+        };
         tx.execute(
             "INSERT OR IGNORE INTO materials
-             (id, project_id, source_url, title, duration_sec, thumbnail, status, progress, error_message, rights_status, fingerprint, file_path, metadata_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-            params![id, proj, url, title, dur, thumb, status, prog, err, rights, fp, fpath, meta, now, now],
+             (id, project_id, source_url, title, duration_sec, thumbnail, status, role, progress, error_message, rights_status, fingerprint, file_path, metadata_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![id, proj, url, title, dur, thumb, status, role, prog, err, rights, fp, fpath, meta, now, now],
         )?;
     }
 

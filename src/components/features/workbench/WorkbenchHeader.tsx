@@ -67,7 +67,7 @@ export const WorkbenchHeader = React.memo(function WorkbenchHeader({
                 <button
                   type="button"
                   onClick={() => setEditingTitle(true)}
-                  className="cursor-pointer rounded-md p-1 text-[#7a929e] hover:bg-[#eff7f3] hover:text-[#0e9f8a]"
+                  className="inline-flex h-[36px] w-[36px] cursor-pointer items-center justify-center rounded-lg text-[#7a929e] hover:bg-[#eff7f3] hover:text-[#0e9f8a]"
                   aria-label="编辑标题"
                 >
                   <Pencil className="h-3.5 w-3.5" />

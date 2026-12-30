@@ -61,6 +61,31 @@ def canonical_url(url):
     return f"https://www.youtube.com/watch?v={video_id}"
 
 
+HAN = re.compile(r"[㐀-䶿一-鿿豈-﫿𠀀-𲎯]")
+KANA = re.compile(r"[ぁ-ゖァ-ヺㇰ-ㇿｦ-ﾝ]")
+
+
+def chinese_text(value):
+    return isinstance(value, str) and bool(HAN.search(value)) and not KANA.search(value)
+
+
+def chinese_metadata(entry):
+    tags = entry.get("tags")
+    return any(chinese_text(entry.get(field)) for field in ("title", "channel", "uploader", "description")) or (
+        isinstance(tags, list) and any(map(chinese_text, tags))
+    )
+
+
+def exclude_chinese_option(payload):
+    value = payload.get("excludeChinese", True)
+    require(type(value) is bool, "excludeChinese must be boolean")
+    return value
+
+
+def chinese_filter_summary(count):
+    return {"excludedChineseCount": count, "notes": [f"Excluded {count} Chinese YouTube videos."]}
+
+
 def search_exclusions(payload):
     ids, urls = payload.get("excludeIds", []), payload.get("excludeUrls", [])
     require(isinstance(ids, list) and all(isinstance(item, str)
@@ -209,19 +234,21 @@ class Ingest:
 
 
     def search(self, query, limit=10, *, project_id=None, cancel_event=None,
-               excluded=frozenset(), timeout=30):
+               excluded=frozenset(), timeout=30, exclude_chinese=True, report_ids=False):
         require(isinstance(query, str) and 0 < len(query.strip()) <= 200
                 and all(char.isprintable() for char in query.strip()), "Invalid search query")
         require(type(limit) is int and 1 <= limit <= 20, "limit must be an integer from 1 to 20")
+        require(not exclude_chinese or not chinese_text(query),
+                "Use a non-Chinese search query or set excludeChinese to false")
         if project_id is not None:
             validate_id(project_id, "projectId")
         try:
-            recall_limit = limit + min(20, len(excluded))
+            recall_limit = (max(25, limit * 2) if exclude_chinese else limit) + min(20, len(excluded))
             raw = self._run(f"ytsearch{recall_limit}:{query.strip()}", [
                 "--yes-playlist", "--simulate", "--flat-playlist",
-                "--print", "%(.{id,title,duration,thumbnail,channel,uploader})j",
+                "--print", "%(.{id,title,duration,thumbnail,channel,uploader,description,tags})j",
             ], cancel_event, timeout=timeout)
-            candidates, seen, filtered = [], set(), []
+            candidates, seen, filtered, chinese_ids = [], set(), [], []
             for line in raw.splitlines():
                 entry = json.loads(line)
                 if not isinstance(entry, dict):
@@ -234,6 +261,9 @@ class Ingest:
                 seen.add(identifier)
                 if identifier in excluded:
                     filtered.append(identifier)
+                    continue
+                if exclude_chinese and chinese_metadata(entry):
+                    chinese_ids.append(identifier)
                     continue
                 if len(candidates) == limit:
                     continue
@@ -251,7 +281,7 @@ class Ingest:
                     "webpageUrl": f"https://www.youtube.com/watch?v={identifier}",
                     "rightsStatus": "unknown",
                 })
-                if len(candidates) == limit and not excluded:
+                if len(candidates) == limit and not excluded and not exclude_chinese:
                     break
         except ValueError as exc:
             raise classify("") from exc
@@ -262,6 +292,9 @@ class Ingest:
         result = {"candidates": candidates}
         if excluded:
             result.update(excludedCount=len(filtered), excludedIds=filtered)
+        result.update(chinese_filter_summary(len(chinese_ids)))
+        if report_ids:
+            result["excludedChineseIds"] = chinese_ids
         return result
 
     def download(self, url, dest, progress_cb=None, cancel_event=None, *, rights,

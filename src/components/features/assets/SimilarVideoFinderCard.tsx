@@ -56,9 +56,9 @@ const SOURCE_BADGE: Record<
   SimilarSeedItem['source'],
   { label: string; variant: 'default' | 'neutral' | 'warning' }
 > = {
-  material: { label: '项目视频', variant: 'default' },
+  material: { label: '参考视频', variant: 'default' },
   style_reference: { label: '风格参考', variant: 'neutral' },
-  local: { label: '本地视频', variant: 'warning' },
+  local: { label: '本地参考', variant: 'warning' },
 }
 
 function resolveActiveStep(progress: SimilarSearchProgressEvent | null): 0 | 1 | 2 {
@@ -160,10 +160,13 @@ export function SimilarVideoFinderCard({
             {usableSeeds.length > 0 && (
               <Badge variant="default" className="text-[11px] tabular-nums">
                 {activeSeeds.length > MAX_AUTO_SIMILAR_SEEDS
-                  ? `自动分析前 ${willAnalyzeCount}/${activeSeeds.length} 条`
-                  : `项目内 ${activeSeeds.length} 条视频 · 自动全部参与分析`}
+                  ? `自动分析前 ${willAnalyzeCount}/${activeSeeds.length} 条参考视频`
+                  : `训练参考视频 ${activeSeeds.length} 条 · 自动参与分析`}
               </Badge>
             )}
+            <Badge variant="info" className="text-[11px]">
+              默认仅外语 / 排除中文
+            </Badge>
             {excludedKeys.length > 0 && (
               <Badge variant="neutral" className="text-[11px] tabular-nums">
                 已排除 {excludedKeys.length} 条
@@ -172,7 +175,7 @@ export function SimilarVideoFinderCard({
           </div>
           {usableSeeds.length > 0 && (
             <p className="text-xs text-[#5a7280]">
-              上传或切换项目视频后将自动分析并推荐相似候选（仅获取元数据，不自动下载）。
+              仅基于上传的训练参考视频分析并推荐外语 YouTube 相似视频（自动排除中文频道/标题，仅获取元数据，不自动下载）。
             </p>
           )}
         </div>
@@ -221,7 +224,7 @@ export function SimilarVideoFinderCard({
                   type="button"
                   onClick={() => onPreviewSeed?.(seed)}
                   title={`播放：${seed.label}`}
-                  className="group relative h-9 w-14 shrink-0 cursor-pointer overflow-hidden rounded-lg border-2 border-white bg-[#162730] shadow-xs transition-transform hover:z-10 hover:scale-105"
+                  className="group relative h-[42px] w-[64px] shrink-0 cursor-pointer overflow-hidden rounded-lg border-2 border-white bg-[#162730] shadow-xs transition-transform hover:z-10 hover:scale-105"
                 >
                   <MediaThumb
                     src={seed.thumbnail}
@@ -242,7 +245,7 @@ export function SimilarVideoFinderCard({
               )}
             </div>
             <span className="truncate text-xs text-[#35515e]">
-              项目内 <strong className="tabular-nums">{usableSeeds.length}</strong> 条视频 · 点击缩略图可直接预览
+              训练参考视频 <strong className="tabular-nums">{usableSeeds.length}</strong> 条 · 点击缩略图可直接预览
             </span>
           </div>
 
@@ -251,13 +254,13 @@ export function SimilarVideoFinderCard({
               type="button"
               variant="ghost"
               size="sm"
-              className="h-7 px-2 text-xs text-[#46616e]"
+              className="text-[#46616e]"
               onClick={() => setShowSeedList((v) => !v)}
             >
               {showSeedList ? (
-                <ChevronUp className="h-3.5 w-3.5" />
+                <ChevronUp className="h-4 w-4" />
               ) : (
-                <ChevronDown className="h-3.5 w-3.5" />
+                <ChevronDown className="h-4 w-4" />
               )}
               {showSeedList ? '收起详情' : '展开视频列表'}
             </Button>
@@ -266,7 +269,6 @@ export function SimilarVideoFinderCard({
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-7 px-2.5 text-xs"
                 onClick={onGoManageVideos}
               >
                 查看/管理项目视频
@@ -282,13 +284,13 @@ export function SimilarVideoFinderCard({
           <Film className="h-8 w-8 text-[#8fb4a7]" />
           <div className="text-sm font-semibold text-[#173342]">
             {disabledSeeds.length > 0
-              ? '当前项目暂无可用于相似推荐的真实视频'
-              : '当前项目还没有任何本地视频'}
+              ? '当前项目暂无可用于相似推荐的训练参考视频'
+              : '当前项目还没有上传训练参考视频'}
           </div>
           <p className="max-w-xl text-xs leading-relaxed text-[#617981]">
             {disabledSeeds.length > 0
-              ? '演示示例或缺失本地文件的条目不会参与分析。请导入本地视频到项目（入库后自动纳入风格分析与相似推荐），或前往素材池抓取。'
-              : '导入本地视频到项目后，将自动保存在项目素材库中，下次点击即可一次性分析全部视频并发现相似 YouTube 内容。'}
+              ? '演示示例或缺失本地文件的条目不会参与分析。请上传本地参考视频（仅用于风格训练与推荐，不会进入剪辑工作台）。'
+              : '上传本地参考视频后，将仅用于风格训练与相似外语 YouTube 推荐（默认排除中文频道/标题），不会进入工作台剪辑。'}
           </p>
           <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
             <Button
@@ -302,7 +304,7 @@ export function SimilarVideoFinderCard({
               ) : (
                 <Upload className="h-3.5 w-3.5" />
               )}
-              {isUploadingSeed ? '正在导入…' : '导入本地视频到项目'}
+              {isUploadingSeed ? '正在导入…' : '上传训练参考视频'}
             </Button>
             {onGoPool && (
               <Button
@@ -408,7 +410,7 @@ export function SimilarVideoFinderCard({
                       aria-label={`删除 ${seed.label}`}
                       title="从项目中删除此视频"
                       onClick={() => !isSearching && onDeleteSeed(seed)}
-                      className="shrink-0 cursor-pointer rounded-md p-1 text-[#99aeb4] hover:bg-[#feeeee] hover:text-[#b33838]"
+                      className="inline-flex h-[36px] w-[36px] shrink-0 cursor-pointer items-center justify-center rounded-lg text-[#99aeb4] hover:bg-[#feeeee] hover:text-[#b33838]"
                       disabled={isSearching}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -418,7 +420,7 @@ export function SimilarVideoFinderCard({
                       type="button"
                       aria-label={`移除本地视频 ${seed.label}`}
                       onClick={() => !isSearching && onRemoveLocalSeed(seed.filePath)}
-                      className="shrink-0 cursor-pointer rounded-md p-1 text-[#99aeb4] hover:bg-[#feeeee] hover:text-[#b33838]"
+                      className="inline-flex h-[36px] w-[36px] shrink-0 cursor-pointer items-center justify-center rounded-lg text-[#99aeb4] hover:bg-[#feeeee] hover:text-[#b33838]"
                       disabled={isSearching}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -442,9 +444,9 @@ export function SimilarVideoFinderCard({
           <button
             type="button"
             onClick={() => setShowAdvanced((v) => !v)}
-            className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-[#46616e] hover:text-[#0a7c6b]"
+            className="inline-flex min-h-[38px] cursor-pointer items-center gap-2 rounded-lg px-2.5 text-[13px] font-medium text-[#46616e] transition-colors hover:bg-[#eff7f3] hover:text-[#0a7c6b]"
           >
-            <Settings2 className="h-3.5 w-3.5" />
+            <Settings2 className="h-4 w-4" />
             <span>高级设置</span>
             <span className="text-[11px] text-[#7a929e] tabular-nums">
               （返回 {limit} 条
@@ -459,7 +461,7 @@ export function SimilarVideoFinderCard({
           </button>
 
           {onToggleHideCreated && (
-            <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-[#e0efe8] bg-[#f7fcfa] px-2.5 py-1 text-xs text-[#35515e]">
+            <label className="inline-flex min-h-[38px] cursor-pointer items-center gap-2 rounded-lg border border-[#e0efe8] bg-[#f7fcfa] px-3 text-[13px] text-[#35515e]">
               <Switch
                 checked={hideCreatedVideos}
                 onCheckedChange={(checked) => void onToggleHideCreated(checked)}
@@ -473,7 +475,7 @@ export function SimilarVideoFinderCard({
             <button
               type="button"
               onClick={onToggleHistoryPanel}
-              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+              className={`inline-flex h-[38px] cursor-pointer items-center gap-1.5 rounded-lg border px-3.5 text-[13px] font-medium transition-colors ${
                 showHistoryPanel
                   ? 'border-[#0a7c6b] bg-[#eaf8f3] text-[#085e51]'
                   : 'border-[#dcece5] bg-white text-[#46616e] hover:border-[#0a7c6b]'

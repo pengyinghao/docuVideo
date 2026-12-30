@@ -276,16 +276,16 @@ export function LocalModelCard({
                 <Input
                   value={dirDraft}
                   onChange={(e) => setDirDraft(e.target.value)}
-                  className="h-7 flex-1 font-mono text-[11px]"
+                  className="h-10 flex-1 font-mono text-[13px]"
                   placeholder="输入可写的绝对路径，例如 ~/Movies/docuVideo-models"
                 />
-                <Button size="sm" className="h-7 px-2.5 text-[11px]" onClick={() => void handleSaveDir()}>
+                <Button size="sm" className="px-3" onClick={() => void handleSaveDir()}>
                   保存
                 </Button>
                 <Button
                   size="sm"
                   variant="ghost"
-                  className="h-7 px-2 text-[11px]"
+                  className="px-3"
                   onClick={() => {
                     setEditingDir(false)
                     setDirDraft(effectiveRoot)
@@ -307,7 +307,7 @@ export function LocalModelCard({
                 <Button
                   size="sm"
                   variant="ghost"
-                  className="h-7 px-2 text-[11px]"
+                  className="px-3"
                   onClick={() => void handleCopyPath()}
                 >
                   {copiedPath ? <Check className="h-3 w-3 text-[#0e9f8a]" /> : <Copy className="h-3 w-3" />}
@@ -317,7 +317,7 @@ export function LocalModelCard({
                   <Button
                     size="sm"
                     variant="outline"
-                    className="h-7 px-2.5 text-[11px]"
+                    className="px-3"
                     onClick={() => setEditingDir(true)}
                   >
                     更改目录
@@ -326,7 +326,7 @@ export function LocalModelCard({
                 <Button
                   size="sm"
                   variant="secondary"
-                  className="h-7 px-2.5 text-[11px]"
+                  className="px-3"
                   onClick={() => {
                     if (isTauri) {
                       onOpenModelsDir?.()
@@ -341,7 +341,7 @@ export function LocalModelCard({
                 <Button
                   size="sm"
                   variant="ghost"
-                  className="h-7 px-2 text-[11px]"
+                  className="px-3"
                   disabled={modelsLoading}
                   onClick={onRefreshModels}
                   aria-label="刷新模型状态"
@@ -423,7 +423,7 @@ export function LocalModelCard({
           <Button
             size="sm"
             variant="secondary"
-            className="h-7 px-2.5 text-[11px]"
+            className="px-3"
             onClick={() => {
               onStartSidecar?.()
               window.setTimeout(() => onRefreshModels?.(), 1500)
@@ -461,7 +461,7 @@ export function LocalModelCard({
               key={f.id}
               type="button"
               onClick={() => setRoleFilter(f.id)}
-              className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+              className={`inline-flex h-[36px] cursor-pointer items-center gap-1 rounded-full px-4 text-[13px] font-medium transition-colors ${
                 active
                   ? 'bg-[#0e9f8a] text-white'
                   : 'bg-[#f1f8f5] text-[#46616e] hover:bg-[#e1f2eb]'
@@ -645,7 +645,7 @@ export function LocalModelCard({
                   <Button
                     size="sm"
                     variant="outline"
-                    className="h-7 px-2.5 text-[11px]"
+                    className="px-3"
                     onClick={() => onCancelModelDownload?.(model.id)}
                   >
                     <X className="h-3 w-3" />
@@ -657,7 +657,7 @@ export function LocalModelCard({
                       <Button
                         size="sm"
                         variant="secondary"
-                        className="h-7 px-2.5 text-[11px]"
+                        className="px-3"
                         disabled={isBusy}
                         onClick={() => onSelectActiveModel(selectableRole, model.id)}
                       >
@@ -668,7 +668,7 @@ export function LocalModelCard({
                     <Button
                       size="sm"
                       variant="outline"
-                      className="h-7 px-2.5 text-[11px]"
+                      className="px-3"
                       disabled={isBusy}
                       onClick={() => onVerifyModel?.(model.id)}
                     >
@@ -679,7 +679,7 @@ export function LocalModelCard({
                       <Button
                         size="sm"
                         variant="ghost"
-                        className="h-7 px-2.5 text-[11px] text-[#9aaeb7]"
+                        className="px-3 text-[#9aaeb7]"
                         disabled
                         title="当前正被设为默认在用模型，请先切换到其他已安装模型后再删除"
                       >
@@ -691,7 +691,7 @@ export function LocalModelCard({
                         <Button
                           size="sm"
                           variant="destructive"
-                          className="h-7 px-2.5 text-[11px]"
+                          className="px-3"
                           onClick={() => {
                             setConfirmDeleteId(null)
                             onDeleteModel?.(model.id)
@@ -702,7 +702,7 @@ export function LocalModelCard({
                         <Button
                           size="sm"
                           variant="ghost"
-                          className="h-7 px-2 text-[11px]"
+                          className="px-3"
                           onClick={() => setConfirmDeleteId(null)}
                         >
                           取消
@@ -712,7 +712,7 @@ export function LocalModelCard({
                       <Button
                         size="sm"
                         variant="ghost"
-                        className="h-7 px-2.5 text-[11px] text-[#7a929e] hover:text-[#cc3d3d]"
+                        className="h-[38px] px-3.5 text-[13px] text-[#7a929e] hover:text-[#cc3d3d]"
                         disabled={isBusy}
                         onClick={() => setConfirmDeleteId(model.id)}
                       >
@@ -727,7 +727,7 @@ export function LocalModelCard({
                       <Button
                         size="sm"
                         variant="outline"
-                        className="h-7 px-2.5 text-[11px]"
+                        className="px-3"
                         disabled={isBusy}
                         onClick={() => onVerifyModel?.(model.id)}
                       >
@@ -738,7 +738,7 @@ export function LocalModelCard({
                     <Button
                       size="sm"
                       variant="secondary"
-                      className="h-7 px-2.5 text-[11px]"
+                      className="px-3"
                       disabled={isBusy}
                       onClick={() => onDownloadModel?.(model.id)}
                     >
@@ -828,7 +828,7 @@ export function LocalModelCard({
               <Button
                 size="sm"
                 variant="secondary"
-                className="h-7 px-2.5 text-[11px]"
+                className="px-3"
                 onClick={onStartSidecar}
               >
                 <Play className="h-3 w-3" />
@@ -837,7 +837,7 @@ export function LocalModelCard({
               <Button
                 size="sm"
                 variant="outline"
-                className="h-7 px-2.5 text-[11px]"
+                className="px-3"
                 onClick={onStopSidecar}
               >
                 <Square className="h-3 w-3" />
@@ -846,7 +846,7 @@ export function LocalModelCard({
               <Button
                 size="sm"
                 variant="outline"
-                className="h-7 px-2.5 text-[11px]"
+                className="px-3"
                 onClick={onCheckSidecarHealth}
               >
                 <Activity className="h-3 w-3" />
@@ -855,7 +855,7 @@ export function LocalModelCard({
               <Button
                 size="sm"
                 variant="ghost"
-                className="h-7 px-2 text-[11px]"
+                className="px-3"
                 onClick={onRefreshSidecarStatus}
                 aria-label="刷新 sidecar 状态"
               >

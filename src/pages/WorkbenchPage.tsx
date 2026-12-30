@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { AlertTriangle, FolderOpen, Loader2, Plus, Sparkles, Upload } from 'lucide-react'
+import { AlertTriangle, FolderOpen, Loader2, Plus, Sparkles } from 'lucide-react'
 import { WorkbenchHeader } from '@/components/features/workbench/WorkbenchHeader'
 import { WorkbenchMaterialBar } from '@/components/features/workbench/WorkbenchMaterialBar'
 import { AddToWorkbenchDialog } from '@/components/features/workbench/AddToWorkbenchDialog'
@@ -139,7 +139,7 @@ export function WorkbenchPage({
   onAddMaterials,
   onGetMaterialRelatedCounts,
   onDeleteMaterial,
-  onImportLocal,
+  onImportLocal: _onImportLocal,
   onGoPool,
   styleVersion,
   defaultVoiceId,
@@ -413,25 +413,19 @@ export function WorkbenchPage({
           <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-[#eaf8f3] text-[#0e9f8a]">
             <Sparkles className="h-6 w-6" />
           </div>
-          <h2 className="text-base font-bold text-[#173342]">工作台当前没有选中的视频</h2>
+          <h2 className="text-base font-bold text-[#173342]">工作台当前没有选中的 YouTube 源视频</h2>
           <p className="mt-1.5 max-w-md text-xs leading-relaxed text-[#617981]">
-            你可以从项目素材池中添加一个或多个已就绪的视频到工作台，或直接导入本地视频文件开始分析与解说制作。
+            请从素材池中选择已抓取就绪的 YouTube 视频加入工作台剪辑。上传的训练参考视频仅用于风格分析与相似推荐，不会进入剪辑工作台。
           </p>
           <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
             <Button onClick={() => setAddDialogOpen(true)}>
               <Plus className="h-4 w-4" />
-              添加视频
+              添加素材池视频
             </Button>
-            {onImportLocal && (
-              <Button variant="outline" onClick={() => void onImportLocal()}>
-                <Upload className="h-4 w-4" />
-                导入本地视频
-              </Button>
-            )}
             {onGoPool && (
               <Button variant="outline" onClick={onGoPool}>
                 <FolderOpen className="h-4 w-4" />
-                去素材池
+                去素材池 / 相似推荐
               </Button>
             )}
           </div>
@@ -687,7 +681,6 @@ export function WorkbenchPage({
           player.pause()
           await onSelectMaterial?.(id)
         }}
-        onImportLocal={onImportLocal}
         onGoPool={onGoPool}
       />
 

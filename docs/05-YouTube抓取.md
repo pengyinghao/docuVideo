@@ -26,3 +26,9 @@
 - **自动推荐**：任意本地视频导入项目完成（批次防抖）后自动按项目全部真实视频触发一次相似推荐；切到推荐 Tab 时按项目真实视频签名自动触发（同签名已有结果不重复发起，并发防重；手动「重新推荐」可强制刷新）；删除素材后若仍有真实视频自动重跑，否则清空旧结果。空/演示/无真实视频不触发；状态文案为「已导入 N 条到项目，正在自动分析并寻找相似视频…」。
 - **VLM 重排防超时**：每批最多 4 张种子图 + 1 张候选拼图（缩略图长边 ≤384，contact sheet）；查询首轮 ≤45s、单批重排 ≤35s，按 165s 预算动态规划；预算不足/批次超时保留已完成评分，剩余候选在允许回退时用低置信度启发式，不再整批 `INFERENCE_TIMEOUT`。真实 `docuvideo-qwen3-vl:2b` 4 种子 10 候选三批 23.24/22.58/20.69s 全部获得模型评分。
 - 全量 sidecar pytest **255 passed / 1 skipped**。
+
+
+## 外语过滤与本地代理播放（2026-12-30 四次反馈）
+- `ingest.findSimilar` / `ingest.search` 新增 `excludeChinese`（默认 true；Rust 默认传 true）：查询仅发送 ASCII 英文（VLM prompt 强制 English-only；启发式/ASR 回退过滤中文 query）；结果按标题/频道/uploader 过滤中文（含汉字且无日文假名视为中文；英文标题+中文频道也剔除；韩文/西里尔/带假名日文保留）；提高 ytsearch 召回填补 limit；返回 `excludedChineseCount` 与 notes。真实端到端（4 参考视频 + 真实 yt-dlp + 本机 qwen3-vl:2b）5 条英文查询、10 条候选全部外语、全部 `vlm`/`medium` 评分，耗时 113.4s。
+- `POST /preview` 除 `streamUrl` 外返回 `proxyUrl = http://127.0.0.1:<port>/preview/stream/<32hex>`；新增 `GET/HEAD /preview/stream/<id>` 本地 Range 流代理（无需 header token，凭不可预测 streamId；仅回环 Host；只转发内存注册的 https googlevideo 地址；透传 Range/200/206/Content-Range/Content-Length/Accept-Ranges；分块流式、客户端断开即关闭上游；缓存 4 分钟/LRU≤64）。真实 `txqiwrbYGrs` 经代理两个 Range 均返回 206/video/mp4（bytes 0-1023、4096-5119），HEAD 206。
+- 前端 `pickPreviewStreamUrls` 优先回环 `proxyUrl`，失败自动回退 HTTPS 直链一次，再失败显示浏览器打开兜底；Rust `validate_preview_proxy_url` 严格校验 proxyUrl；CSP `media-src` 增加 `http://127.0.0.1:* http://localhost:*`。

@@ -104,6 +104,34 @@ pub fn run() {
                     tracing::warn!("legacy style reference reconcile failed (non-fatal): {err}");
                 }
             }
+            // Idempotently enforce role isolation (`reference` vs `source`) and clean legacy workbench rows.
+            match repo.normalize_material_roles_idempotent() {
+                Ok(count) => {
+                    if count > 0 {
+                        tracing::info!(
+                            normalized_rows = count,
+                            "Normalized material roles and reset reference workbench states"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!("material role normalization failed (non-fatal): {err}");
+                }
+            }
+            // Idempotently ensure style profiles have no lingering drafts and at most one published profile per project.
+            match repo.normalize_style_profiles_idempotent() {
+                Ok(count) => {
+                    if count > 0 {
+                        tracing::info!(
+                            normalized_profiles = count,
+                            "Auto-published latest style profile and archived older drafts"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!("style profile normalization failed (non-fatal): {err}");
+                }
+            }
 
             let app_state = AppState::new(
                 data_dir.clone(),

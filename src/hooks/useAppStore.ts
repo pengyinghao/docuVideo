@@ -66,6 +66,7 @@ import {
   isModelMissingError,
   isSimilarSearchCancelledError,
   NO_REAL_SEED_VIDEO_MSG,
+  REFERENCE_ONLY_MATERIAL_MSG,
   mapCategoryFromRust,
   mapChaptersToSnapshotInputs,
   mapEpisodeFromRust,
@@ -689,7 +690,9 @@ export function useAppStore() {
 
       if (stylesRes.status === 'fulfilled') {
         setStyleProfiles(stylesRes.value)
-        setSelectedStyleProfile(stylesRes.value[0] ?? null)
+        setSelectedStyleProfile(
+          stylesRes.value.find((p) => p.status === 'published') ?? stylesRes.value[0] ?? null
+        )
       } else {
         setStyleProfiles([])
         setSelectedStyleProfile(null)
@@ -1770,10 +1773,13 @@ export function useAppStore() {
       if (!isTauri) {
         setIsStyleTraining(true)
         await new Promise((r) => window.setTimeout(r, 450))
+        const nowIso = new Date().toISOString()
         const demoProfile: StyleProfile = {
           id: `style-demo-${Date.now()}`,
           projectId: activeProjectIdRef.current,
           version: (styleProfiles[0]?.version ?? 0) + 1,
+          status: 'published',
+          publishedAt: nowIso,
           scores: { pacing: 74, shotPacing: 68, speechPacing: 80, audioStyle: 72 },
           features: {
             durationSec: 120,
@@ -1801,10 +1807,13 @@ export function useAppStore() {
           createdAt: new Date().toISOString(),
         }
         void mapStyleProfileToRadar(demoProfile)
-        setStyleProfiles((prev) => [demoProfile, ...prev])
+        setStyleProfiles((prev) => [
+          demoProfile,
+          ...prev.map((p) => ({ ...p, status: 'archived' as const })),
+        ])
         setSelectedStyleProfile(demoProfile)
         setIsStyleTraining(false)
-        notify(`演示模式：已生成风格档案 v${demoProfile.version}`)
+        notify(`演示模式：风格档案 v${demoProfile.version} 已自动生效`)
         return true
       }
 
@@ -1827,7 +1836,7 @@ export function useAppStore() {
         const all = await tauriApi.listStyleProfiles(activeProjectIdRef.current)
         setStyleProfiles(all.length > 0 ? all : [saved])
         setSelectedStyleProfile(saved)
-        notify(`风格分析完成，已保存档案 v${saved.version}`)
+        notify(`风格分析完成，档案 v${saved.version} 已自动生效（旧版本已归档）`)
         return true
       } catch (err) {
         const code = isAppError(err) ? err.code : null
@@ -2015,14 +2024,14 @@ export function useAppStore() {
       }
 
       if (newMaterials.length > 0 && dupCount > 0) {
-        notify(`已导入 ${newMaterials.length} 条本地视频（${dupCount} 条已存在并复用），正在自动分析并寻找相似视频…`)
+        notify(`已导入 ${newMaterials.length} 条训练参考视频（${dupCount} 条已存在并复用），仅用于风格训练与相似推荐`)
       } else if (newMaterials.length > 0) {
-        notify(`已导入 ${newMaterials.length} 条到项目，正在自动分析并寻找相似视频…`)
+        notify(`已导入 ${newMaterials.length} 条训练参考视频，仅用于风格训练与相似推荐，正在自动寻找相似外语视频…`)
       } else if (dupCount > 0) {
         notify(
           selectedMaterialIds.length > 0
-            ? '所选视频已存在于项目素材池中，已自动选中'
-            : '所选视频指纹已存在于项目素材池中，无需重复导入',
+            ? '所选参考视频已存在，已自动选中'
+            : '所选参考视频指纹已存在，无需重复导入',
           'info'
         )
       }
@@ -2399,6 +2408,7 @@ export function useAppStore() {
             durationSec: parseClockDurationSec(target.duration),
             thumbnail: target.thumbnail,
             status: 'queued',
+            role: 'source',
             rightsStatus: target.rightsStatus,
             metadata: {
               channel: target.channel,
@@ -2589,18 +2599,18 @@ export function useAppStore() {
     const run = async () => {
       const picked = await tauriApi.pickFile('video')
       if (!picked) return
-      notify('正在校验并导入本地视频至素材池...', 'info')
+      notify('正在校验并导入训练参考视频（仅用于风格训练与相似推荐）...', 'info')
       const created = await tauriApi.importLocalMaterial({
         projectId: activeProjectIdRef.current,
         filePath: picked,
         categoryId: categoryId ?? activeCategoryId,
         rightsStatus: 'authorized',
-        evidenceRef: 'local-manual-upload',
+        evidenceRef: 'local-seed-upload',
       })
       rustMaterialsRef.current.set(created.id, created)
       setMaterialsVersion((v) => v + 1)
       setCrawlTasks((prev) => [mapMaterialFromRust(created), ...prev])
-      notify(`已导入「${created.title}」到项目，正在自动分析并寻找相似视频…`)
+      notify(`已导入训练参考视频「${created.title}」（仅用于训练与推荐，不会进入工作台），正在自动寻找相似视频…`)
       lastSimilarAttemptedSigRef.current = null
       lastSimilarSucceededSigRef.current = null
       pendingAutoSimilarRef.current = { projectId: activeProjectIdRef.current }
@@ -2616,6 +2626,11 @@ export function useAppStore() {
       setActiveEpisodeId(matchedEp?.id ?? null)
 
       if (!isTauri) {
+        const demoTask = crawlTasks.find((t) => t.id === id)
+        if (demoTask?.role === 'reference') {
+          notify(REFERENCE_ONLY_MATERIAL_MSG, 'warning')
+          return
+        }
         setCrawlTasks((prev) =>
           prev.map((t) =>
             t.id === id && t.status === 'ready'
@@ -2630,6 +2645,10 @@ export function useAppStore() {
       }
 
       const current = rustMaterialsRef.current.get(id)
+      if (current?.role === 'reference') {
+        notify(REFERENCE_ONLY_MATERIAL_MSG, 'warning')
+        return
+      }
       const wasReady = current?.status === 'ready'
 
       // Clear stale chapters/scripts/undo/redo immediately so previous video never flashes
@@ -2698,6 +2717,10 @@ export function useAppStore() {
       let firstOkId: string | null = null
       for (const id of uniqueIds) {
         const current = rustMaterialsRef.current.get(id)
+        if (current?.role === 'reference') {
+          notify(REFERENCE_ONLY_MATERIAL_MSG, 'warning')
+          continue
+        }
         try {
           if (current?.status === 'ready') {
             const updated = await tauriApi.updateMaterialStatus({

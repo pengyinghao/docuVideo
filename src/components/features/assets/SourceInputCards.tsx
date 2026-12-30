@@ -97,7 +97,7 @@ export function SourceInputCards({
       <div className="flex items-center gap-2 rounded-xl border border-[#d6ebe2] bg-[#f4fbf8] px-3.5 py-2 text-xs text-[#46616e]">
         <Info className="h-3.5 w-3.5 shrink-0 text-[#0e9f8a]" />
         <span>
-          此为手动补充入口；主流程请在「相似视频推荐」中基于项目已有视频自动发现。仅获取画面元数据，不下载视频、不抓取源站字幕/文案。
+          此为手动补充入口；主流程请在「相似视频推荐」中基于训练参考视频自动发现。默认仅返回外语视频（自动排除中文频道/标题）；仅获取画面元数据，不下载视频、不抓取源站字幕/文案。
         </span>
       </div>
     </div>

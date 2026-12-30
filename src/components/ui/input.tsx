@@ -8,9 +8,9 @@ export type InputVariant = 'outlined' | 'filled' | 'borderless'
 export type InputStatus = 'error' | 'warning'
 
 const SIZE_STYLES: Record<ControlSize, string> = {
-  small: 'h-6 rounded-[4px] px-[7px] text-xs leading-[20px]',
-  middle: 'h-8 rounded-[6px] px-[11px] text-sm leading-[22px]',
-  large: 'h-10 rounded-[8px] px-[11px] text-[15px] leading-[24px]',
+  small: 'h-[36px] rounded-[8px] px-3 text-[13px] leading-[20px]',
+  middle: 'h-[42px] rounded-[9px] px-3.5 text-sm leading-[22px]',
+  large: 'h-[46px] rounded-[10px] px-4 text-[15px] leading-[24px]',
 }
 
 const TEXTAREA_SIZE_STYLES: Record<ControlSize, string> = {
@@ -20,9 +20,9 @@ const TEXTAREA_SIZE_STYLES: Record<ControlSize, string> = {
 }
 
 const ADDON_SIZE_STYLES: Record<ControlSize, string> = {
-  small: 'h-6 px-[7px] text-xs',
-  middle: 'h-8 px-[11px] text-sm',
-  large: 'h-10 px-[11px] text-[15px]',
+  small: 'h-[36px] px-3 text-[13px]',
+  middle: 'h-[42px] px-3.5 text-sm',
+  large: 'h-[46px] px-4 text-[15px]',
 }
 
 const ADDON_RADIUS_LEFT: Record<ControlSize, string> = {

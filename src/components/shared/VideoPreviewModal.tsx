@@ -14,7 +14,7 @@ import { tauriApi } from '@/lib/tauriBridge'
 import { formatDurationMmSs } from '@/lib/tauriMappers'
 import {
   formatVideoPlaybackError,
-  isPlayableStreamUrl,
+  pickPreviewStreamUrls,
   validateLocalPreviewPath,
   type VideoPreviewTarget,
 } from '@/lib/videoPreview'
@@ -28,6 +28,9 @@ interface VideoPreviewModalProps {
 export function VideoPreviewModal({ target, onClose, onNotify }: VideoPreviewModalProps) {
   const videoRef = React.useRef<HTMLVideoElement | null>(null)
   const [resolvedUrl, setResolvedUrl] = React.useState<string>('')
+  const [activeSourceKind, setActiveSourceKind] = React.useState<'local' | 'proxy' | 'direct'>('local')
+  const [fallbackUrl, setFallbackUrl] = React.useState<string | null>(null)
+  const [triedFallback, setTriedFallback] = React.useState(false)
   const [resolvedDurationLabel, setResolvedDurationLabel] = React.useState<string | null>(null)
   const [resolvedQualityLabel, setResolvedQualityLabel] = React.useState<string | null>(null)
   const [loading, setLoading] = React.useState(false)
@@ -50,6 +53,9 @@ export function VideoPreviewModal({ target, onClose, onNotify }: VideoPreviewMod
     if (!target) {
       releaseVideo()
       setResolvedUrl('')
+      setFallbackUrl(null)
+      setTriedFallback(false)
+      setActiveSourceKind('local')
       setResolvedDurationLabel(null)
       setResolvedQualityLabel(null)
       setLoading(false)
@@ -59,6 +65,8 @@ export function VideoPreviewModal({ target, onClose, onNotify }: VideoPreviewMod
 
     let cancelled = false
     setResolvedUrl('')
+    setFallbackUrl(null)
+    setTriedFallback(false)
     setResolvedDurationLabel(target.durationLabel ?? null)
     setResolvedQualityLabel(null)
     setErrorMessage(null)
@@ -76,6 +84,7 @@ export function VideoPreviewModal({ target, onClose, onNotify }: VideoPreviewMod
         setErrorMessage('无法解析本地视频播放地址')
         return
       }
+      setActiveSourceKind('local')
       setLoading(false)
       setResolvedUrl(nextSrc)
       return () => {
@@ -84,7 +93,7 @@ export function VideoPreviewModal({ target, onClose, onNotify }: VideoPreviewMod
       }
     }
 
-    // YouTube candidate: resolve progressive HTTPS stream via Rust -> sidecar POST /preview
+    // YouTube candidate: resolve local loopback proxy URL + fallback HTTPS stream via Rust -> sidecar POST /preview
     setLoading(true)
     tauriApi
       .resolveCandidatePreview({
@@ -94,12 +103,16 @@ export function VideoPreviewModal({ target, onClose, onNotify }: VideoPreviewMod
       })
       .then((res) => {
         if (cancelled) return
-        if (!isPlayableStreamUrl(res.streamUrl)) {
-          setErrorMessage('预览服务返回了无效的视频流地址')
+        const choice = pickPreviewStreamUrls(res)
+        if (!choice) {
+          setErrorMessage('预览服务返回了无效的视频流地址（仅允许本地代理流或 HTTPS 直链）')
           setLoading(false)
           return
         }
-        setResolvedUrl(res.streamUrl)
+        setActiveSourceKind(choice.primaryKind)
+        setFallbackUrl(choice.fallbackUrl)
+        setTriedFallback(false)
+        setResolvedUrl(choice.primaryUrl)
         if (typeof res.durationSec === 'number' && Number.isFinite(res.durationSec) && res.durationSec > 0) {
           setResolvedDurationLabel(formatDurationMmSs(res.durationSec))
         }
@@ -131,7 +144,23 @@ export function VideoPreviewModal({ target, onClose, onNotify }: VideoPreviewMod
 
   const handleVideoElementError = () => {
     if (!target) return
+    // If local proxy stream fails once and a direct HTTPS URL exists, automatically fall back once.
+    if (target.kind === 'youtube' && activeSourceKind === 'proxy' && fallbackUrl && !triedFallback) {
+      setTriedFallback(true)
+      setActiveSourceKind('direct')
+      setLoading(true)
+      setResolvedUrl(fallbackUrl)
+      return
+    }
     const mediaErr = videoRef.current?.error
+    const sourceLabel =
+      activeSourceKind === 'proxy'
+        ? '本地代理流'
+        : activeSourceKind === 'direct'
+          ? triedFallback
+            ? '本地代理流与 HTTPS 直链均'
+            : 'HTTPS 直链'
+          : '本地视频'
     if (mediaErr) {
       const codeHint =
         mediaErr.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED
@@ -142,12 +171,14 @@ export function VideoPreviewModal({ target, onClose, onNotify }: VideoPreviewMod
               ? '视频解码失败，文件可能损坏或编码不受支持'
               : '视频播放出错'
       setErrorMessage(
-        target.kind === 'youtube' ? `${codeHint}，可重试或在浏览器打开` : codeHint
+        target.kind === 'youtube'
+          ? `${sourceLabel}播放失败：${codeHint}，可重试或在浏览器打开`
+          : codeHint
       )
     } else {
       setErrorMessage(
         target.kind === 'youtube'
-          ? '视频流加载失败，可点击重试或在浏览器打开'
+          ? `${sourceLabel}加载失败，可点击重试或在浏览器打开`
           : '无法播放该本地视频文件，请确认文件存在且编码受支持'
       )
     }

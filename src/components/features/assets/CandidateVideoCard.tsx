@@ -139,6 +139,9 @@ export function CandidateVideoCard({
           <Badge variant="neutral" className="tabular-nums">
             {candidates.length} 条
           </Badge>
+          <Badge variant="info" className="text-[11px]">
+            仅外语 / 排除中文
+          </Badge>
           {methodMeta && (
             <Badge variant={methodMeta.tone} className="text-[11px]">
               {methodMeta.label}
@@ -151,7 +154,7 @@ export function CandidateVideoCard({
               type="button"
               onClick={onRetry}
               disabled={loading}
-              className="inline-flex cursor-pointer items-center gap-1 font-medium text-[#46616e] hover:text-[#0e9f8a] disabled:opacity-50"
+              className="inline-flex h-[38px] cursor-pointer items-center gap-1.5 rounded-lg px-3 text-[13px] font-medium text-[#46616e] hover:bg-[#eff7f3] hover:text-[#0e9f8a] disabled:opacity-50"
             >
               <RotateCcw className="h-3.5 w-3.5" />
               再次推荐
@@ -162,7 +165,7 @@ export function CandidateVideoCard({
               type="button"
               onClick={onResetSimilar}
               disabled={loading}
-              className="inline-flex cursor-pointer items-center gap-1 font-medium text-[#46616e] hover:text-[#0e9f8a] disabled:opacity-50"
+              className="inline-flex h-[38px] cursor-pointer items-center gap-1.5 rounded-lg px-3 text-[13px] font-medium text-[#46616e] hover:bg-[#eff7f3] hover:text-[#0e9f8a] disabled:opacity-50"
             >
               重新选择
             </button>
@@ -171,7 +174,7 @@ export function CandidateVideoCard({
             type="button"
             onClick={onRefresh}
             disabled={loading}
-            className="inline-flex cursor-pointer items-center gap-1 font-medium text-[#46616e] hover:text-[#0e9f8a] disabled:opacity-50"
+            className="inline-flex h-[38px] cursor-pointer items-center gap-1.5 rounded-lg px-3 text-[13px] font-medium text-[#46616e] hover:bg-[#eff7f3] hover:text-[#0e9f8a] disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             刷新去重状态
@@ -213,7 +216,7 @@ export function CandidateVideoCard({
                 <button
                   type="button"
                   onClick={() => setShowSeedDetails((v) => !v)}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-[#0a7c6b] hover:bg-[#e6f7f1]"
+                  className="inline-flex h-[34px] cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-[12px] font-medium text-[#0a7c6b] hover:bg-[#e6f7f1]"
                 >
                   {showSeedDetails ? (
                     <ChevronUp className="h-3 w-3" />
@@ -227,7 +230,7 @@ export function CandidateVideoCard({
                 <button
                   type="button"
                   onClick={() => setShowTechDetails((v) => !v)}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-[#5a7280] hover:bg-[#ebf3ef]"
+                  className="inline-flex h-[34px] cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-[12px] font-medium text-[#5a7280] hover:bg-[#ebf3ef]"
                 >
                   <Info className="h-3 w-3" />
                   {showTechDetails ? '收起技术详情' : '技术详情'}
@@ -364,9 +367,9 @@ export function CandidateVideoCard({
           <p className="max-w-md text-xs text-[#617981]">
             {isSimilarMode
               ? similarResult
-                ? '可尝试调整选中的种子视频、在高级设置中补充附加关键词，或增加返回数量后重试。'
-                : '点击上方「分析项目视频并发现相似」，系统将自动分析项目全部真实视频并推荐相似候选。'
-              : '输入关键词搜索 YouTube 或粘贴视频 URL 解析，发现结果将显示在此处。'}
+                ? '当前默认仅返回外语视频（已自动排除中文频道/标题）。可尝试调整参考视频、补充英文附加关键词或增加返回数量后重试。'
+                : '基于上传的训练参考视频自动推荐外语 YouTube 候选（默认排除中文频道/标题）。'
+              : '输入关键词搜索 YouTube（默认排除中文频道/标题）或粘贴视频 URL 解析，发现结果将显示在此处。'}
           </p>
         </div>
       ) : (

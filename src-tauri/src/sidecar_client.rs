@@ -248,8 +248,13 @@ impl SidecarClient {
                 "预览服务返回了无效的视频流地址（仅允许 HTTPS）",
             ));
         }
+        let validated_proxy = match parsed.proxy_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_proxy) => Some(validate_preview_proxy_url(raw_proxy)?),
+            None => None,
+        };
         Ok(CandidatePreviewResult {
             stream_url: trimmed_stream.to_string(),
+            proxy_url: validated_proxy,
             ..parsed
         })
     }
@@ -402,6 +407,35 @@ impl SidecarClient {
 
         Ok(last_event)
     }
+}
+
+pub fn validate_preview_proxy_url(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("http://127.0.0.1:").ok_or_else(|| {
+        AppError::new(
+            ErrorCode::IngestFailed,
+            "预览服务返回了非法的代理流地址（仅允许 http://127.0.0.1:<port>/preview/stream/<hex>）",
+        )
+    })?;
+    let (port_str, path) = rest.split_once('/').ok_or_else(|| {
+        AppError::new(ErrorCode::IngestFailed, "预览代理流地址缺少路径")
+    })?;
+    let port: u16 = port_str.parse().map_err(|_| {
+        AppError::new(ErrorCode::IngestFailed, "预览代理流地址端口无效")
+    })?;
+    if port == 0 {
+        return Err(AppError::new(ErrorCode::IngestFailed, "预览代理流地址端口无效"));
+    }
+    let token = path.strip_prefix("preview/stream/").ok_or_else(|| {
+        AppError::new(ErrorCode::IngestFailed, "预览代理流地址路径不合法")
+    })?;
+    if token.is_empty()
+        || token.len() > 128
+        || !token.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(AppError::new(ErrorCode::IngestFailed, "预览代理流地址令牌格式不合法"));
+    }
+    Ok(trimmed.to_string())
 }
 
 pub fn is_terminal_status(status: &str) -> bool {

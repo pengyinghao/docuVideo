@@ -4,7 +4,7 @@ import { cva, type VariantProps } from 'class-variance-authority'
 import { cn } from '@/lib/utils'
 
 const buttonVariants = cva(
-  'inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-[6px] text-sm font-medium cursor-pointer select-none outline-none transition-[background-color,border-color,color,box-shadow,transform] duration-150 focus-visible:shadow-[0_0_0_2px_rgba(14,159,138,0.14)] disabled:pointer-events-none disabled:opacity-50 active:scale-[0.985] [&_svg]:pointer-events-none [&_svg]:shrink-0',
+  'inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-[8px] text-sm font-medium cursor-pointer select-none outline-none transition-[background-color,border-color,color,box-shadow,transform] duration-150 focus-visible:shadow-[0_0_0_2px_rgba(14,159,138,0.14)] disabled:pointer-events-none disabled:opacity-50 active:scale-[0.985] [&_svg]:pointer-events-none [&_svg]:shrink-0',
   {
     variants: {
       variant: {
@@ -26,11 +26,11 @@ const buttonVariants = cva(
           'rounded-full border border-[#cde2d8] bg-white text-[#0b6b5c] hover:border-[#26b8a0] hover:bg-[#f2faf7]',
       },
       size: {
-        xs: 'h-6 rounded-[4px] px-[7px] text-xs',
-        sm: 'h-7 rounded-[5px] px-2.5 text-xs',
-        default: 'h-8 rounded-[6px] px-[15px] text-sm',
-        lg: 'h-10 rounded-[8px] px-5 text-sm font-semibold',
-        icon: 'h-8 w-8 rounded-[6px] p-0',
+        xs: 'h-[36px] rounded-[8px] px-3.5 text-[13px] [&_svg]:size-4',
+        sm: 'h-[40px] rounded-[9px] px-4 text-[14px] [&_svg]:size-4',
+        default: 'h-[44px] rounded-[10px] px-5 text-[15px] font-medium [&_svg]:size-[18px]',
+        lg: 'h-[48px] rounded-[11px] px-6 text-[16px] font-semibold [&_svg]:size-5',
+        icon: 'h-[38px] w-[38px] rounded-[10px] p-0 [&_svg]:size-[18px]',
       },
     },
     defaultVariants: {

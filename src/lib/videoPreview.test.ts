@@ -4,7 +4,9 @@ import {
   computeProjectSeedsSignature,
   extractYoutubeVideoId,
   formatVideoPlaybackError,
+  isLoopbackPreviewProxyUrl,
   isPlayableStreamUrl,
+  pickPreviewStreamUrls,
   shouldAutoTriggerSimilarSearch,
   validateLocalPreviewPath,
 } from './videoPreview.ts'
@@ -21,12 +23,49 @@ describe('videoPreview helpers', () => {
 
   it('validates playable stream URLs safely', () => {
     assert.equal(isPlayableStreamUrl('https://rr1---sn-abc.googlevideo.com/videoplayback?id=1'), true)
+    assert.equal(
+      isPlayableStreamUrl('http://127.0.0.1:54321/preview/stream/0123456789abcdef0123456789abcdef'),
+      true
+    )
+    assert.equal(isLoopbackPreviewProxyUrl('http://127.0.0.1:8765/preview/stream/deadbeef'), true)
+    assert.equal(isLoopbackPreviewProxyUrl('http://127.0.0.1:8765/other/path'), false)
+    assert.equal(isLoopbackPreviewProxyUrl('http://localhost:8765/preview/stream/deadbeef'), false)
+    assert.equal(isLoopbackPreviewProxyUrl('http://example.com:8765/preview/stream/deadbeef'), false)
+    assert.equal(isPlayableStreamUrl('http://evil.example/video.mp4'), false)
+    assert.equal(isPlayableStreamUrl('http://127.0.0.1:8765/arbitrary'), false)
     assert.equal(isPlayableStreamUrl('asset://localhost/path/to/video.mp4'), true)
     assert.equal(isPlayableStreamUrl('blob:http://localhost:5173/123'), true)
     assert.equal(isPlayableStreamUrl('/demo/demo-source.mp4'), true)
     assert.equal(isPlayableStreamUrl('javascript:alert(1)'), false)
     assert.equal(isPlayableStreamUrl('file:///etc/passwd'), false)
     assert.equal(isPlayableStreamUrl(''), false)
+  })
+
+  it('prefers valid loopback proxyUrl over direct HTTPS streamUrl with fallback', () => {
+    const proxy = 'http://127.0.0.1:55123/preview/stream/abcdef0123456789abcdef0123456789'
+    const direct = 'https://rr1---sn-abc.googlevideo.com/videoplayback?id=1'
+    assert.deepEqual(pickPreviewStreamUrls({ proxyUrl: proxy, streamUrl: direct }), {
+      primaryUrl: proxy,
+      primaryKind: 'proxy',
+      fallbackUrl: direct,
+    })
+    assert.deepEqual(pickPreviewStreamUrls({ proxyUrl: null, streamUrl: direct }), {
+      primaryUrl: direct,
+      primaryKind: 'direct',
+      fallbackUrl: null,
+    })
+    assert.deepEqual(
+      pickPreviewStreamUrls({ proxyUrl: 'http://evil.example/proxy', streamUrl: direct }),
+      {
+        primaryUrl: direct,
+        primaryKind: 'direct',
+        fallbackUrl: null,
+      }
+    )
+    assert.equal(
+      pickPreviewStreamUrls({ proxyUrl: 'http://evil.example/proxy', streamUrl: 'http://bad.example/v.mp4' }),
+      null
+    )
   })
 
   it('validates local preview paths', () => {

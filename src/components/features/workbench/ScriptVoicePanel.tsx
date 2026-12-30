@@ -562,14 +562,14 @@ export const ScriptVoicePanel = React.memo(function ScriptVoicePanel({
                             <Button
                               size="sm"
                               variant="outline"
-                              className="h-6 px-2 text-[11px]"
+                              className="h-[36px] px-3 text-[13px]"
                               onClick={() => handleDiscardPolish(ch.id)}
                             >
                               放弃
                             </Button>
                             <Button
                               size="sm"
-                              className="h-6 px-2.5 text-[11px]"
+                              className="h-[36px] px-3.5 text-[13px]"
                               onClick={() => handleApplyPolish(ch.id)}
                             >
                               采用改写
@@ -586,7 +586,7 @@ export const ScriptVoicePanel = React.memo(function ScriptVoicePanel({
                             e.stopPropagation()
                             handleOpenPolish(ch)
                           }}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-[#0b6b5c] ring-1 ring-[#cce4db] hover:bg-[#e5f5ee] disabled:opacity-60"
+                          className="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-full bg-white px-3 py-1.5 text-[12px] font-semibold text-[#0b6b5c] ring-1 ring-[#cce4db] hover:bg-[#e5f5ee] disabled:opacity-60"
                         >
                           {polishingId === ch.id ? (
                             <Loader2 className="h-2.5 w-2.5 animate-spin" />
@@ -602,7 +602,7 @@ export const ScriptVoicePanel = React.memo(function ScriptVoicePanel({
                             e.stopPropagation()
                             handleRegenSegmentScript(ch)
                           }}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-white px-2 py-0.5 text-[10px] font-medium text-[#5a7280] ring-1 ring-[#dce8e3] hover:text-[#0e9f8a] disabled:opacity-60"
+                          className="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-full bg-white px-3 py-1.5 text-[12px] font-medium text-[#5a7280] ring-1 ring-[#dce8e3] hover:text-[#0e9f8a] disabled:opacity-60"
                         >
                           {regenScriptId === ch.id ? (
                             <Loader2 className="h-2.5 w-2.5 animate-spin" />
@@ -618,7 +618,7 @@ export const ScriptVoicePanel = React.memo(function ScriptVoicePanel({
                             handleRegenSegmentVoice(ch)
                           }}
                           disabled={voiceState === 'generating' || !selectedVoice || !isVoiceUsable(selectedVoice)}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-white px-2 py-0.5 text-[10px] font-medium text-[#5a7280] ring-1 ring-[#dce8e3] hover:text-[#0e9f8a] disabled:cursor-not-allowed disabled:opacity-60"
+                          className="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-full bg-white px-3 py-1.5 text-[12px] font-medium text-[#5a7280] ring-1 ring-[#dce8e3] hover:text-[#0e9f8a] disabled:cursor-not-allowed disabled:opacity-60"
                         >
                           {voiceState === 'generating' ? (
                             <Loader2 className="h-2.5 w-2.5 animate-spin" />
@@ -658,7 +658,7 @@ export const ScriptVoicePanel = React.memo(function ScriptVoicePanel({
                           e.stopPropagation()
                           setEditingId(isEditing ? null : ch.id)
                         }}
-                        className="cursor-pointer rounded-md p-1 text-[#7a929e] hover:bg-white hover:text-[#0e9f8a]"
+                        className="inline-flex h-[34px] w-[34px] cursor-pointer items-center justify-center rounded-lg text-[#7a929e] hover:bg-white hover:text-[#0e9f8a]"
                         aria-label="编辑解说词"
                       >
                         <Pencil className="h-3.5 w-3.5" />
@@ -669,7 +669,7 @@ export const ScriptVoicePanel = React.memo(function ScriptVoicePanel({
                           e.stopPropagation()
                           onToggleChapter(ch.id)
                         }}
-                        className="cursor-pointer rounded-md p-1 text-[#7a929e] hover:bg-white hover:text-[#cc3d3d]"
+                        className="inline-flex h-[34px] w-[34px] cursor-pointer items-center justify-center rounded-lg text-[#7a929e] hover:bg-white hover:text-[#cc3d3d]"
                         aria-label={isDeleted ? '恢复该段' : '删除该段'}
                         title={isDeleted ? '恢复到成片' : '从成片删除（可恢复）'}
                       >
@@ -686,7 +686,7 @@ export const ScriptVoicePanel = React.memo(function ScriptVoicePanel({
             <button
               type="button"
               onClick={() => setShowStyleParams((v) => !v)}
-              className="flex w-full cursor-pointer items-center justify-between text-[11px] font-medium text-[#5a7280]"
+              className="flex min-h-[38px] w-full cursor-pointer items-center justify-between text-[12px] font-medium text-[#5a7280]"
             >
               <span>
                 可选解说风格参数（称呼：{protagonist} · {narrationStyle}
@@ -787,7 +787,7 @@ export const ScriptVoicePanel = React.memo(function ScriptVoicePanel({
                         e.stopPropagation()
                         setAuditionVoiceId(playing ? null : voice.id)
                       }}
-                      className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                      className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
                         playing
                           ? 'cursor-pointer bg-[#0e9f8a] text-white'
                           : 'cursor-pointer bg-white text-[#0b6b5c] ring-1 ring-[#cce4db] hover:bg-[#ddf3ec]'

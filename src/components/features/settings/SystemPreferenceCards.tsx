@@ -413,7 +413,7 @@ export function RightsAndStorageCards({
               <Button
                 variant="ghost"
                 size="sm"
-                className="h-8 w-8 p-0"
+                className="h-[38px] w-[38px] p-0"
                 disabled={loadingStorage}
                 onClick={() => void refreshStorage()}
                 aria-label="刷新存储统计"
@@ -526,7 +526,7 @@ export function RightsAndStorageCards({
                     }
                   }}
                 >
-                  <SelectTrigger className="h-7 w-40 bg-white text-[11px]">
+                  <SelectTrigger className="h-10 w-44 bg-white text-[13px]">
                     <SelectValue>{retentionLabel}</SelectValue>
                   </SelectTrigger>
                   <SelectContent>
@@ -540,7 +540,7 @@ export function RightsAndStorageCards({
                 <Button
                   variant="outline"
                   size="sm"
-                  className="h-7 gap-1 px-2.5 text-[11px]"
+                  className="h-[38px] gap-1.5 px-3.5 text-[13px]"
                   disabled={cleaningHistory}
                   onClick={() => void handleCleanupHistory()}
                 >
@@ -574,14 +574,14 @@ export function RightsAndStorageCards({
               value={backupNote}
               onChange={(e) => setBackupNote(e.target.value)}
               placeholder="可选备注（如：导出前快照）"
-              className="h-8 w-48 text-xs"
+              className="h-[40px] w-52 text-[13px]"
               disabled={!isTauri || backupBusyId !== null}
             />
             <Button
               size="sm"
               onClick={() => void handleCreateBackup()}
               disabled={backupBusyId !== null}
-              className="h-8 gap-1.5"
+              className="h-[40px] gap-1.5"
             >
               <Database className="h-3.5 w-3.5" />
               {backupBusyId === 'create' ? '备份中...' : '立即备份'}
@@ -592,7 +592,7 @@ export function RightsAndStorageCards({
               onClick={() => void refreshBackups()}
               disabled={!isTauri || backupsLoading}
               aria-label="刷新备份列表"
-              className="h-8 w-8 p-0"
+              className="h-[38px] w-[38px] p-0"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${backupsLoading ? 'animate-spin' : ''}`} />
             </Button>
@@ -611,7 +611,7 @@ export function RightsAndStorageCards({
               <Button
                 variant="ghost"
                 size="sm"
-                className="h-7 shrink-0 px-2"
+                className="h-[38px] shrink-0 px-3"
                 aria-label="复制数据目录路径"
                 onClick={() => void handleCopyPath(appInfo.dataDir, '数据目录路径')}
               >
@@ -662,7 +662,7 @@ export function RightsAndStorageCards({
                     size="sm"
                     disabled={backupBusyId !== null}
                     onClick={() => void handleRestoreBackup(bkp.id)}
-                    className="h-7 gap-1 px-2.5 text-[11px]"
+                    className="h-[38px] gap-1.5 px-3.5 text-[13px]"
                   >
                     <RotateCcw className="h-3 w-3" />
                     {backupBusyId === bkp.id ? '恢复中...' : '恢复'}
@@ -673,7 +673,7 @@ export function RightsAndStorageCards({
                     disabled={backupBusyId !== null}
                     onClick={() => void handleDeleteBackup(bkp.id)}
                     aria-label={`删除备份 ${bkp.id}`}
-                    className="h-7 w-7 p-0"
+                    className="h-[38px] w-[38px] p-0"
                   >
                     <Trash2 className="h-3.5 w-3.5 text-[#7a929e]" />
                   </Button>

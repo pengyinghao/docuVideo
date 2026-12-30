@@ -45,7 +45,7 @@ export const ChaptersPanel = React.memo(function ChaptersPanel({
         <button
           type="button"
           onClick={onAddChapter}
-          className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[#edf8f4] px-2 py-1 text-[11px] font-medium text-[#0b6b5c] transition-colors hover:bg-[#d9f1e8]"
+          className="inline-flex h-[36px] cursor-pointer items-center gap-1.5 rounded-lg bg-[#edf8f4] px-3 text-[13px] font-medium text-[#0b6b5c] transition-colors hover:bg-[#d9f1e8]"
           title="在播放头位置分割或新增分段"
         >
           <Plus className="h-3 w-3" />
@@ -66,7 +66,7 @@ export const ChaptersPanel = React.memo(function ChaptersPanel({
           <Button
             size="sm"
             variant="secondary"
-            className="h-7 flex-1 text-[11px]"
+            className="h-[38px] flex-1 text-[13px]"
             onClick={onApplyAllCuts}
           >
             <CheckCheck className="h-3 w-3" />
@@ -75,7 +75,7 @@ export const ChaptersPanel = React.memo(function ChaptersPanel({
           <Button
             size="sm"
             variant="outline"
-            className="h-7 flex-1 text-[11px]"
+            className="h-[38px] flex-1 text-[13px]"
             onClick={onRestoreAll}
           >
             <RotateCcw className="h-3 w-3" />
@@ -169,7 +169,7 @@ export const ChaptersPanel = React.memo(function ChaptersPanel({
                             key={preset}
                             type="button"
                             onClick={() => onChangeChapterSpeed(ch.id, preset)}
-                            className={`cursor-pointer rounded-full px-1.5 py-0 text-[10px] font-semibold tabular-nums transition-colors ${
+                            className={`inline-flex h-[34px] cursor-pointer items-center rounded-full px-2.5 text-[11px] font-semibold tabular-nums transition-colors ${
                               active
                                 ? 'bg-[#0e9f8a] text-white'
                                 : 'text-[#5a7280] hover:bg-[#eff7f3]'
@@ -188,7 +188,7 @@ export const ChaptersPanel = React.memo(function ChaptersPanel({
                       e.stopPropagation()
                       onToggleChapter(ch.id)
                     }}
-                    className={`inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
+                    className={`inline-flex min-h-[36px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-semibold transition-colors ${
                       keep
                         ? 'bg-[#fdecec] text-[#cc3d3d] hover:bg-[#fad8d8]'
                         : 'bg-[#ddf3ec] text-[#0b6b5c] hover:bg-[#cbece1]'

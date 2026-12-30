@@ -57,7 +57,7 @@ export function ConcurrencySidebar({
               <Button
                 size="sm"
                 variant={allReady ? 'ghost' : 'secondary'}
-                className="h-6 px-2 text-[11px]"
+                className="h-[36px] px-3 text-[13px]"
                 onClick={onGoSettings}
               >
                 {allReady ? '管理模型' : '前往下载'}
@@ -103,7 +103,7 @@ export function ConcurrencySidebar({
             <button
               type="button"
               disabled
-              className="flex h-9 w-9 cursor-not-allowed items-center justify-center rounded-xl bg-white text-[#9cb0b8] shadow-xs"
+              className="flex h-[38px] w-[38px] cursor-not-allowed items-center justify-center rounded-xl bg-white text-[#9cb0b8] shadow-xs"
               aria-label="减少并发数（单槽调度不可调）"
             >
               <Minus className="h-4 w-4" />
@@ -112,7 +112,7 @@ export function ConcurrencySidebar({
             <button
               type="button"
               disabled
-              className="flex h-9 w-9 cursor-not-allowed items-center justify-center rounded-xl bg-white text-[#9cb0b8] shadow-xs"
+              className="flex h-[38px] w-[38px] cursor-not-allowed items-center justify-center rounded-xl bg-white text-[#9cb0b8] shadow-xs"
               aria-label="增加并发数（单槽调度已锁定）"
             >
               <Plus className="h-4 w-4" />

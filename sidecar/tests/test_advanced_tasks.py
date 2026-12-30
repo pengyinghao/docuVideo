@@ -24,11 +24,11 @@ def test_search_projects_flat_metadata_with_default_and_limit(media):
         assert {"--flat-playlist", "--simulate", "--yes-playlist", "--no-write-description",
                 "--no-write-subs", "--no-write-info-json"} <= set(args)
         assert args[-2:] == ["--", "ytsearch10:自然 纪录片"]
-        assert args[args.index("--print") + 1] == "%(.{id,title,duration,thumbnail,channel,uploader})j"
+        assert args[args.index("--print") + 1] == "%(.{id,title,duration,thumbnail,channel,uploader,description,tags})j"
         return "\n".join(json.dumps(entry) for entry in entries).encode()
 
     media.run = runner
-    result = Ingest(media).search("  自然 纪录片  ", project_id="project-1")
+    result = Ingest(media).search("  自然 纪录片  ", project_id="project-1", exclude_chinese=False)
     first, second = result["candidates"]
     assert first == {
         "id": "abcdefghijk", "title": "标题", "durationSec": 25, "uploader": "频道",
@@ -37,7 +37,7 @@ def test_search_projects_flat_metadata_with_default_and_limit(media):
     }
     assert second["durationSec"] is None and "foreign.invalid" not in second["thumbnail"]
     media.run = lambda *_args, **_kw: b""
-    assert Ingest(media).search("无结果", 20) == {"candidates": []}
+    assert Ingest(media).search("no results", 20)["candidates"] == []
     media.run = lambda *_args, **_kw: b"\n".join(json.dumps(e).encode() for e in entries)
     assert len(Ingest(media).search("limit", 1)["candidates"]) == 1
 
@@ -310,3 +310,35 @@ def test_full_fidelity_preview_and_export_keep_source_timeline(media, source, tm
     assert "00:00:00,600 --> 00:00:01,400" in (path / "zh-Hans.srt").read_text()
     assert min(media.peaks(path / "video.mp4", 20)) > 0
     print("full-fidelity + speed=2 + vertical + approved BGM: 2.0 s, 50 frames, 1080x1920")
+
+
+def test_search_defaults_to_excluding_chinese_and_refills_limit(media):
+    entries = [
+        {"title": "汽车修复"}, {"title": "Frame repair", "channel": "修车频道", "uploader": "Workshop"},
+        {"title": "Brake repair", "uploader": "修车"},
+        {"title": "Frame repair", "description": "车间"},
+        {"title": "Frame repair", "tags": ["直播"]},
+        {"title": "𠀀 restoration"},
+        {"title": "自動車を修理", "channel": "くるま研究所"},
+        {"title": "자동차 수리"}, {"title": "Ремонт автомобиля"}, {"title": "Truck frame repair"},
+    ]
+    calls = []
+
+    def run(url, args, cancel, *, timeout):
+        calls.append(url)
+        recall_limit = int(url.removeprefix("ytsearch").split(":")[0])
+        return "\n".join(json.dumps({"id": f"{i:011}", **row})
+                         for i, row in enumerate(entries[:recall_limit])).encode()
+
+    ingest = Ingest(media)
+    ingest._run = run
+    with pytest.raises(SidecarError, match="non-Chinese"):
+        ingest.search("车间")
+    assert not calls
+    result = ingest.search("Frame repair", 4)
+    assert calls == ["ytsearch25:Frame repair"]
+    assert [row["title"] for row in result["candidates"]] == [row["title"] for row in entries[6:]]
+    assert result["excludedChineseCount"] == 6 and "Excluded 6" in result["notes"][0]
+    unfiltered = ingest.search("车间", 4, exclude_chinese=False)
+    assert unfiltered["candidates"][0]["title"] == "汽车修复"
+    assert unfiltered["excludedChineseCount"] == 0

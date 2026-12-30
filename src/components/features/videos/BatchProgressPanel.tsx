@@ -121,7 +121,7 @@ export function BatchProgressPanel({
               总体进度 {progressPct}%
             </span>
             {onRefresh && (
-              <Button variant="outline" size="sm" className="h-7 px-2 text-[11px]" onClick={onRefresh}>
+              <Button variant="outline" size="sm" className="px-3" onClick={onRefresh}>
                 <RefreshCw className="h-3 w-3" />
                 刷新
               </Button>
@@ -198,7 +198,7 @@ export function BatchProgressPanel({
                             <Button
                               variant="outline"
                               size="sm"
-                              className="h-7 px-2 text-[11px]"
+                              className="px-3"
                               onClick={() => onOpenEpisode(item.episodeId, 'workbench')}
                             >
                               去工作台
@@ -206,7 +206,7 @@ export function BatchProgressPanel({
                           )}
                           <Button
                             size="sm"
-                            className="h-7 px-2.5 text-[11px]"
+                            className="px-3"
                             disabled={busy}
                             onClick={() => void runAction(item.id, onApproveCutPlan)}
                           >
@@ -220,7 +220,7 @@ export function BatchProgressPanel({
                             <Button
                               variant="outline"
                               size="sm"
-                              className="h-7 px-2 text-[11px]"
+                              className="px-3"
                               onClick={() => onOpenEpisode(item.episodeId, 'workbench')}
                             >
                               审阅文案
@@ -228,7 +228,7 @@ export function BatchProgressPanel({
                           )}
                           <Button
                             size="sm"
-                            className="h-7 px-2.5 text-[11px]"
+                            className="px-3"
                             disabled={busy}
                             onClick={() => void runAction(item.id, onApproveScript)}
                           >
@@ -239,7 +239,7 @@ export function BatchProgressPanel({
                       {actions.canRetry && (
                         <Button
                           size="sm"
-                          className="h-7 px-2 text-[11px]"
+                          className="px-3"
                           disabled={busy}
                           onClick={() => void runAction(item.id, onRetry)}
                         >
@@ -251,7 +251,7 @@ export function BatchProgressPanel({
                         <Button
                           variant="secondary"
                           size="sm"
-                          className="h-7 px-2 text-[11px]"
+                          className="px-3"
                           disabled={busy}
                           onClick={() => void runAction(item.id, onPause)}
                         >
@@ -263,7 +263,7 @@ export function BatchProgressPanel({
                         <Button
                           variant="secondary"
                           size="sm"
-                          className="h-7 px-2 text-[11px]"
+                          className="px-3"
                           disabled={busy}
                           onClick={() => void runAction(item.id, onContinue)}
                         >
@@ -275,7 +275,7 @@ export function BatchProgressPanel({
                         <Button
                           variant="outline"
                           size="sm"
-                          className="h-7 px-2 text-[11px]"
+                          className="px-3"
                           disabled={busy}
                           onClick={() => void runAction(item.id, onSkip)}
                         >
@@ -287,7 +287,7 @@ export function BatchProgressPanel({
                         <Button
                           variant="ghost"
                           size="sm"
-                          className="h-7 px-2 text-[11px] text-[#b33838]"
+                          className="px-3 text-[#b33838]"
                           disabled={busy}
                           onClick={() => void runAction(item.id, onCancel)}
                         >
@@ -299,7 +299,7 @@ export function BatchProgressPanel({
                         <Button
                           variant="outline"
                           size="sm"
-                          className="h-7 px-2 text-[11px]"
+                          className="px-3"
                           onClick={() => onOpenEpisode(item.episodeId, 'export')}
                         >
                           查看导出

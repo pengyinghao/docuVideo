@@ -21,7 +21,7 @@ pub fn build_edl_for_material_with_fidelity(
     material_id: &str,
     full_fidelity: bool,
 ) -> AppResult<EdlDocument> {
-    let material = repo.get_material(material_id)?;
+    let material = repo.ensure_material_is_source(material_id)?;
     let segments = repo.list_workbench_segments(material_id)?;
     validate_and_build_edl_with_fidelity(&material, &segments, full_fidelity)
 }

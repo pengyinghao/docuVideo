@@ -281,7 +281,7 @@ export function ExternalAgentsSection({
             size="sm"
             disabled={quotasLoading}
             onClick={() => onRefreshQuotas?.()}
-            className="h-8 gap-1.5"
+            className="gap-1.5"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${quotasLoading ? 'animate-spin' : ''}`} />
             立即刷新
@@ -364,14 +364,14 @@ export function ExternalAgentsSection({
                         patchDraft(agent.id, { executablePath: e.target.value })
                       }
                       placeholder={agent.defaultExecutablePath ?? `留空则自动探测 ${agent.id}`}
-                      className="h-8 flex-1 font-mono text-[11px]"
+                      className="h-10 flex-1 font-mono text-[13px]"
                     />
                     <Button
                       variant="outline"
                       size="sm"
                       disabled={!isTauri}
                       onClick={() => void handlePickExecutable(agent.id)}
-                      className="h-8 px-2.5"
+                      className="px-3"
                     >
                       <FolderOpen className="h-3.5 w-3.5" />
                       选择
@@ -397,14 +397,14 @@ export function ExternalAgentsSection({
                           ? '留空使用 ~/.codex，或选择独立 CODEX_HOME'
                           : '留空继承本机登录，或选择独立隔离 HOME 目录'
                       }
-                      className="h-8 flex-1 font-mono text-[11px]"
+                      className="h-10 flex-1 font-mono text-[13px]"
                     />
                     <Button
                       variant="outline"
                       size="sm"
                       disabled={!isTauri}
                       onClick={() => void handlePickHomeDir(agent.id)}
-                      className="h-8 px-2.5"
+                      className="px-3"
                     >
                       <FolderOpen className="h-3.5 w-3.5" />
                       选择
@@ -419,7 +419,7 @@ export function ExternalAgentsSection({
                       value={draft.model}
                       onChange={(e) => patchDraft(agent.id, { model: e.target.value })}
                       placeholder={isCodex ? '如 o3 / gpt-5-codex' : '留空使用 CLI 默认'}
-                      className="h-8 font-mono text-[11px]"
+                      className="h-10 font-mono text-[13px]"
                     />
                   </div>
                   <div className="space-y-1">
@@ -430,7 +430,7 @@ export function ExternalAgentsSection({
                         patchDraft(agent.id, { extraArgsText: e.target.value })
                       }
                       placeholder={isCodex ? '如 --full-auto' : '如 --quiet'}
-                      className="h-8 font-mono text-[11px]"
+                      className="h-10 font-mono text-[13px]"
                     />
                   </div>
                 </div>
@@ -458,7 +458,7 @@ export function ExternalAgentsSection({
                   variant="ghost"
                   size="sm"
                   onClick={() => void handleCopyLogin(agent)}
-                  className="h-8 gap-1.5 px-2.5 text-xs"
+                  className="gap-1.5 px-3"
                 >
                   {copiedId === agent.id ? (
                     <Check className="h-3.5 w-3.5 text-[#0e9f8a]" />
@@ -473,7 +473,7 @@ export function ExternalAgentsSection({
                     size="sm"
                     disabled={busyCheck || !isTauri}
                     onClick={() => void handleCheck(agent.id)}
-                    className="h-8 gap-1.5"
+                    className="gap-1.5"
                   >
                     {busyCheck ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -486,7 +486,7 @@ export function ExternalAgentsSection({
                     size="sm"
                     disabled={busySave || !isTauri}
                     onClick={() => void handleSave(agent.id)}
-                    className="h-8 gap-1.5"
+                    className="gap-1.5"
                   >
                     {busySave ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />

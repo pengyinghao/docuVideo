@@ -96,7 +96,7 @@ export function TopHeader({
               type="button"
               onClick={() => onNavigate('style-training')}
               className={cn(
-                'cursor-pointer rounded-full px-3 py-1 text-xs font-medium transition-colors',
+                'inline-flex h-[36px] cursor-pointer items-center rounded-full px-4 text-[13px] font-medium transition-colors',
                 activePage === 'style-training'
                   ? 'bg-white text-[#0b6b5c] shadow-xs'
                   : 'text-[#5a7280] hover:text-[#173342]'
@@ -108,7 +108,7 @@ export function TopHeader({
               type="button"
               onClick={() => onNavigate('training-result')}
               className={cn(
-                'cursor-pointer rounded-full px-3 py-1 text-xs font-medium transition-colors',
+                'inline-flex h-[36px] cursor-pointer items-center rounded-full px-4 text-[13px] font-medium transition-colors',
                 activePage === 'training-result'
                   ? 'bg-white text-[#0b6b5c] shadow-xs'
                   : 'text-[#5a7280] hover:text-[#173342]'
@@ -135,7 +135,7 @@ export function TopHeader({
           onClick={() => onNavigate('tasks')}
           aria-label="前往任务中心"
           className={cn(
-            'inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border text-[#5a7280] outline-none transition-[border-color,background-color,color] hover:border-[#26b8a0] hover:bg-[#f2faf7] hover:text-[#0b6b5c] focus-visible:shadow-[var(--control-focus-shadow)]',
+            'inline-flex h-[38px] w-[38px] cursor-pointer items-center justify-center rounded-full border text-[#5a7280] outline-none transition-[border-color,background-color,color] hover:border-[#26b8a0] hover:bg-[#f2faf7] hover:text-[#0b6b5c] focus-visible:shadow-[var(--control-focus-shadow)]',
             activePage === 'tasks'
               ? 'border-[#0e9f8a] bg-[#eaf8f3] text-[#0b6b5c]'
               : 'border-[#d7e8e0] bg-white'
@@ -149,7 +149,7 @@ export function TopHeader({
           onClick={() => onNavigate('settings')}
           aria-label="前往系统设置"
           className={cn(
-            'inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border text-[#5a7280] outline-none transition-[border-color,background-color,color] hover:border-[#26b8a0] hover:bg-[#f2faf7] hover:text-[#0b6b5c] focus-visible:shadow-[var(--control-focus-shadow)]',
+            'inline-flex h-[38px] w-[38px] cursor-pointer items-center justify-center rounded-full border text-[#5a7280] outline-none transition-[border-color,background-color,color] hover:border-[#26b8a0] hover:bg-[#f2faf7] hover:text-[#0b6b5c] focus-visible:shadow-[var(--control-focus-shadow)]',
             activePage === 'settings'
               ? 'border-[#0e9f8a] bg-[#eaf8f3] text-[#0b6b5c]'
               : 'border-[#d7e8e0] bg-white'

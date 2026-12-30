@@ -56,14 +56,66 @@ export function extractYoutubeVideoId(
 }
 
 /**
+ * Checks whether a URL is a strict local sidecar Range streaming proxy URL:
+ * `http://127.0.0.1:<port>/preview/stream/<hex>`.
+ */
+export function isLoopbackPreviewProxyUrl(url?: string | null): boolean {
+  const trimmed = (url ?? '').trim()
+  if (!trimmed) return false
+  const m = trimmed.match(/^http:\/\/127\.0\.0\.1:(\d{1,5})\/preview\/stream\/([0-9a-fA-F]{1,128})$/)
+  if (!m) return false
+  const port = Number(m[1])
+  return Number.isInteger(port) && port >= 1 && port <= 65535
+}
+
+/**
  * Checks whether a URL/path is safe to assign to `<video src>`.
+ * Allows HTTPS direct streams, loopback sidecar proxy streams, blob/asset URLs, and `/demo/`.
+ * Rejects arbitrary external plain `http://` URLs and dangerous schemes.
  */
 export function isPlayableStreamUrl(url?: string | null): boolean {
   const trimmed = (url ?? '').trim()
   if (!trimmed) return false
-  if (/^(https?:|blob:|asset:)/i.test(trimmed)) return true
+  if (/^(https:|blob:|asset:)/i.test(trimmed)) return true
+  if (isLoopbackPreviewProxyUrl(trimmed)) return true
   if (trimmed.startsWith('/demo/')) return true
   return false
+}
+
+export interface PreviewPlaybackChoice {
+  primaryUrl: string
+  primaryKind: 'proxy' | 'direct'
+  fallbackUrl: string | null
+}
+
+/**
+ * Chooses the preferred playback URL from a `/preview` result.
+ * Prefers the local loopback Range proxy (`proxyUrl`) when valid, falling back to `streamUrl` (HTTPS).
+ */
+export function pickPreviewStreamUrls(preview: {
+  proxyUrl?: string | null
+  streamUrl?: string | null
+}): PreviewPlaybackChoice | null {
+  const proxy = (preview.proxyUrl ?? '').trim()
+  const direct = (preview.streamUrl ?? '').trim()
+  const proxyValid = Boolean(proxy) && isLoopbackPreviewProxyUrl(proxy)
+  const directValid = Boolean(direct) && /^https:\/\//i.test(direct)
+
+  if (proxyValid) {
+    return {
+      primaryUrl: proxy,
+      primaryKind: 'proxy',
+      fallbackUrl: directValid ? direct : null,
+    }
+  }
+  if (directValid) {
+    return {
+      primaryUrl: direct,
+      primaryKind: 'direct',
+      fallbackUrl: null,
+    }
+  }
+  return null
 }
 
 /**

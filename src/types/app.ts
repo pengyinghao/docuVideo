@@ -131,6 +131,7 @@ export interface CrawlTaskItem {
   title: string
   subtitle: string
   status: CrawlTaskStatus
+  role?: 'reference' | 'source'
   progress: number
   stepIndex: number
   thumbnail: string

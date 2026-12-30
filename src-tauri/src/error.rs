@@ -22,6 +22,7 @@ pub enum ErrorCode {
     QualityBlocked,
     BudgetBlocked,
     DuplicateAsset,
+    ReferenceOnlyMaterial,
     NoRealSeedVideo,
     BadRequest,
     PathForbidden,
@@ -126,6 +127,10 @@ impl AppError {
 
     pub fn duplicate_asset(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::DuplicateAsset, message)
+    }
+
+    pub fn reference_only_material(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::ReferenceOnlyMaterial, message)
     }
 
     pub fn budget_blocked(message: impl Into<String>) -> Self {

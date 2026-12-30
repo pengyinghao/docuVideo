@@ -66,6 +66,7 @@ const ERROR_CODE_LABELS: Record<string, string> = {
   QUALITY_BLOCKED: '质检门禁未通过',
   BUDGET_BLOCKED: '超出预算上限',
   DUPLICATE_ASSET: '检测到重复素材指纹',
+  REFERENCE_ONLY_MATERIAL: '上传的参考视频仅用于训练与推荐，不能进入剪辑工作台',
   NO_REAL_SEED_VIDEO: '没有可用的真实种子视频',
   BAD_REQUEST: '请求参数不合法',
   PATH_FORBIDDEN: '文件路径不在允许访问目录内',
@@ -82,10 +83,12 @@ const ERROR_CODE_LABELS: Record<string, string> = {
   INTERNAL_ERROR: '内部错误',
 }
 
+export const REFERENCE_ONLY_MATERIAL_MSG =
+  '上传的参考视频仅用于风格训练与相似推荐，不能进入剪辑工作台；请使用从 YouTube 发现并抓取的素材池视频'
 export const DEMO_MATERIAL_DISABLED_REASON = '示例素材·仅演示，不能用于相似推荐'
 export const DEMO_MATERIAL_ACTION_ERROR = '示例素材仅用于界面演示，请上传/导入真实视频后操作'
 export const NO_REAL_SEED_VIDEO_MSG =
-  '当前项目没有可用于相似推荐的真实视频，请先上传/导入本地视频或抓取 YouTube 视频'
+  '当前项目没有可用于相似推荐的训练参考视频，请先上传/导入本地参考视频'
 
 const BUNDLED_DEMO_PREFIXES = ['/demo/', '/images/', '/assets/', '/icons/']
 
@@ -398,12 +401,22 @@ export function mapMaterialFromRust(m: Material): CrawlTaskItem {
   const sourceUrl = m.sourceUrl || undefined
   const filePath = m.filePath || undefined
   const isDemo = meta.isDemo === true || isDemoMediaPath(filePath)
+  const role: 'reference' | 'source' =
+    m.role === 'reference' || m.role === 'source'
+      ? m.role
+      : isDemo ||
+          !sourceUrl ||
+          sourceUrl.startsWith('local://') ||
+          Boolean(filePath && (filePath.startsWith('/demo/') || filePath.includes('/imports/references/')))
+        ? 'reference'
+        : 'source'
 
   return {
     id: m.id,
     title: m.title,
-    subtitle: subtitleByStatus[status],
+    subtitle: role === 'reference' ? '训练参考视频（仅用于风格分析与相似推荐，不可剪辑）' : subtitleByStatus[status],
     status,
+    role,
     progress: m.progress,
     stepIndex,
     thumbnail: m.thumbnail || '',
@@ -1107,12 +1120,19 @@ export function collectProjectSimilarSeeds(
     usable.push({ ...item, filePath: normalized })
   }
 
-  // 1) Project materials: prioritize ready/used first, then include ANY other status that holds a real local file.
-  const orderedTasks = [...crawlTasks].sort((a, b) => {
-    const aPri = a.status === 'ready' || a.status === 'used' ? 0 : 1
-    const bPri = b.status === 'ready' || b.status === 'used' ? 0 : 1
-    return aPri - bPri
-  })
+  // 1) Training reference materials ONLY (`role === 'reference'`; YouTube `source` videos are excluded).
+  const orderedTasks = [...crawlTasks]
+    .filter((t) => {
+      if (t.role === 'source') return false
+      if (t.role === 'reference') return true
+      const rawUrl = (t.sourceUrl ?? '').trim().toLowerCase()
+      return !rawUrl || rawUrl.startsWith('local://') || Boolean(t.isDemo)
+    })
+    .sort((a, b) => {
+      const aPri = a.status === 'ready' || a.status === 'used' ? 0 : 1
+      const bPri = b.status === 'ready' || b.status === 'used' ? 0 : 1
+      return aPri - bPri
+    })
   for (const task of orderedTasks) {
     const rawPath = task.filePath?.trim() ?? ''
     const isPrimaryStatus = task.status === 'ready' || task.status === 'used'
@@ -1340,9 +1360,9 @@ export function getBatchItemAvailableActions(item: BatchItem): {
 // ---------------------------------------------------------------------------
 
 export const STYLE_STATUS_LABELS: Record<StyleProfileStatus, string> = {
-  draft: '草稿',
-  published: '已发布（生效中）',
-  archived: '已归档',
+  draft: '历史版本',
+  published: '已自动生效',
+  archived: '历史版本',
 }
 
 export const STYLE_MANUAL_DIMENSIONS: Array<{

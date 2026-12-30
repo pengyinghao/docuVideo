@@ -315,7 +315,7 @@ export function ExportSettingsCard({
                 <button
                   type="button"
                   onClick={() => onRemoveTag(tag)}
-                  className="cursor-pointer opacity-70 hover:opacity-100"
+                  className="inline-flex h-[34px] w-[34px] cursor-pointer items-center justify-center rounded-full opacity-80 hover:bg-black/10 hover:opacity-100"
                   aria-label={`移除标签 ${tag}`}
                 >
                   <X className="h-3 w-3" />
@@ -331,7 +331,7 @@ export function ExportSettingsCard({
                   onBlur={() => setAddingTag(false)}
                   placeholder="新标签"
                   aria-label="输入新标签"
-                  className="h-6 w-24 text-xs"
+                  className="h-9 w-28 text-[13px]"
                   autoFocus
                 />
               </form>
@@ -339,10 +339,10 @@ export function ExportSettingsCard({
               <button
                 type="button"
                 onClick={() => setAddingTag(true)}
-                className="inline-flex h-6 cursor-pointer items-center gap-0.5 rounded-full border border-[#cde2d8] bg-[#f7fcfa] px-2 text-[11px] font-medium text-[#0a7c6b] hover:bg-[#e1f5ee]"
+                className="inline-flex h-[38px] cursor-pointer items-center gap-1.5 rounded-full border border-[#cde2d8] bg-[#f7fcfa] px-4 text-[14px] font-medium text-[#0a7c6b] hover:bg-[#e1f5ee]"
                 aria-label="添加标签"
               >
-                <Plus className="h-3 w-3" />
+                <Plus className="h-3.5 w-3.5" />
                 添加
               </button>
             )}
@@ -571,7 +571,7 @@ export function ExportSettingsCard({
                       type="button"
                       variant="ghost"
                       size="sm"
-                      className="h-7 px-2 text-[11px] text-[#b33838]"
+                      className="h-[38px] px-3 text-[13px] text-[#b33838]"
                       onClick={() => {
                         onChangeBgmPath('')
                         onChangeBgmApproved(false)
@@ -585,7 +585,7 @@ export function ExportSettingsCard({
                     type="button"
                     variant="outline"
                     size="sm"
-                    className="h-7 px-2.5 text-[11px]"
+                    className="h-[36px] px-3.5 text-[13px]"
                     onClick={handlePickBgmClick}
                     disabled={!isTauri && !onPickBgm}
                   >
@@ -636,7 +636,7 @@ export function ExportSettingsCard({
                           const val = Number(e.target.value)
                           onChangeBgmFadeSec(Number.isFinite(val) && val >= 0 ? val : 0)
                         }}
-                        className="h-7 w-24 text-right font-mono text-xs"
+                        className="h-9 w-28 text-right font-mono text-[13px]"
                       />
                     </div>
                   </div>

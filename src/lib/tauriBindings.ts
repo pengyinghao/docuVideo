@@ -320,6 +320,8 @@ export interface BatchSummary {
   progressPct: number
 }
 
+export type MaterialRole = 'reference' | 'source'
+
 export interface Material {
   id: string
   projectId: string
@@ -330,6 +332,7 @@ export interface Material {
   durationSec: number
   thumbnail: string
   status: MaterialStatus
+  role?: MaterialRole
   progress: number
   errorMessage: string | null
   rightsStatus: RightsStatus
@@ -351,6 +354,7 @@ export interface AddMaterialInput {
   durationSec?: number
   thumbnail?: string
   status?: MaterialStatus
+  role?: MaterialRole
   rightsStatus?: RightsStatus
   filePath?: string
   metadata?: Record<string, unknown>
@@ -987,6 +991,7 @@ export interface ClearTaskHistoryResult {
 export interface CandidatePreviewResult {
   videoId: string
   streamUrl: string
+  proxyUrl?: string | null
   durationSec?: number | null
   formatId?: string | null
   height?: number | null
@@ -1418,7 +1423,10 @@ export interface TauriCommands {
   cancel_batch_item: { args: { batchItemId: string }; result: BatchItem }
   skip_batch_item: { args: { batchItemId: string }; result: BatchItem }
   retry_batch_item: { args: { batchItemId: string }; result: BatchItem }
-  list_materials: { args: { projectId?: string; status?: MaterialStatus }; result: Material[] }
+  list_materials: {
+    args: { projectId?: string; status?: MaterialStatus; role?: MaterialRole }
+    result: Material[]
+  }
   add_material_to_pool: { args: { input: AddMaterialInput; force?: boolean }; result: Material }
   get_material_related_counts: { args: { materialId: string }; result: MaterialRelatedCounts }
   delete_material: {

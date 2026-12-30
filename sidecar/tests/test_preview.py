@@ -1,4 +1,6 @@
+import io
 import json
+import re
 import socket
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock
@@ -48,6 +50,9 @@ def test_preview_format_and_cache(server, monkeypatch):
         assert len(calls) == 1
         get_json(base, "/preview", {"videoId": VIDEO, "maxHeight": 360})
     assert len(calls) == 2
+    assert re.fullmatch(re.escape(base) + r"/preview/stream/[0-9a-f]{32}", first["proxyUrl"])
+    assert first["proxyUrl"] == second.pop("proxyUrl")
+    first.pop("proxyUrl")
     assert first == {"videoId": VIDEO, "streamUrl": STREAM, "durationSec": 12.5,
                      "formatId": "18", "height": 360, "ext": "mp4", "expiresInSec": 240}
     assert 0 < second.pop("expiresInSec") <= first.pop("expiresInSec")
@@ -220,3 +225,105 @@ def test_preview_falls_back_to_android_with_remaining_budget(server, monkeypatch
         assert get_json(base, "/preview", {"videoId": VIDEO})["streamUrl"] == STREAM
         assert get_json(base, "/preview", {"videoId": VIDEO})["formatId"] == "18"
     assert [timeout for _, timeout in calls] == [30, 21]
+
+
+def test_preview_proxy_ranges_head_and_expiry(server, monkeypatch):
+    from docuvideo_sidecar.pipeline import preview
+
+    clock, calls = [100], []
+    monkeypatch.setattr(preview, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(server.media, "run", lambda *_args, **_kwargs: output())
+
+    class Upstream(io.BytesIO):
+        status = 206
+        headers = {"Content-Type": "video/mp4", "Content-Length": str(130_000),
+                   "Content-Range": "bytes 0-129999/260000", "Accept-Ranges": "bytes",
+                   "Last-Modified": "Wed, 30 Dec 2026 00:00:00 GMT", "ETag": '"preview"'}
+
+        def read(self, count):
+            assert count == 64 * 1024
+            assert calls[-1][2] == "GET"
+            return super().read(count)
+
+    def open_stream(url, headers, method):
+        upstream = Upstream(b"x" * 130_000)
+        calls.append((url, headers, method, upstream))
+        return upstream
+
+    monkeypatch.setattr(preview, "open_stream", open_stream)
+    with serving(server) as base:
+        proxy = get_json(base, "/preview", {"videoId": VIDEO})["proxyUrl"]
+        headers = {"Range": "bytes=0-129999", "Origin": "tauri://localhost"}
+        with urlopen(Request(proxy, headers=headers), timeout=5) as response:
+            assert response.status == 206
+            assert response.headers["Content-Type"] == "video/mp4"
+            assert response.headers["Content-Range"] == "bytes 0-129999/260000"
+            assert response.headers["ETag"] == '"preview"'
+            assert response.read() == b"x" * 130_000
+        with urlopen(Request(proxy, headers={"Range": "bytes=4096-5119"}, method="HEAD"), timeout=5) as response:
+            assert response.status == 206
+            assert response.read() == b""
+        for url, headers, status in [
+            (proxy + "?url=https://example.org", {}, 404),
+            (base + "/preview/stream/xyz", {}, 404),
+            (proxy, {"Host": "example.org"}, 401),
+            (proxy, {"Range": "bytes=1-4,8-9"}, 416),
+        ]:
+            with pytest.raises(HTTPError) as error:
+                urlopen(Request(url, headers=headers), timeout=5)
+            assert error.value.code == status
+        clock[0] += 240
+        with pytest.raises(HTTPError) as error:
+            urlopen(proxy, timeout=5)
+        assert error.value.code == 404 and not server.preview.cache
+    assert [(url, headers["Range"], method) for url, headers, method, _ in calls] == [
+        (STREAM, "bytes=0-129999", "GET"), (STREAM, "bytes=4096-5119", "HEAD")]
+    assert all(headers["User-Agent"] == preview.SAFARI_UA and stream.closed
+               for _, headers, _, stream in calls)
+
+
+def test_preview_proxy_uses_shared_lru(server, monkeypatch):
+    monkeypatch.setattr(server.media, "run", lambda *_args, **_kwargs: output())
+    first = server.preview.resolve({"videoId": "00000000000"})["proxyUrl"]
+    second = server.preview.resolve({"videoId": "00000000001"})["proxyUrl"]
+    for i in range(2, 64):
+        server.preview.resolve({"videoId": f"{i:011}"})
+    identifier = lambda url: url.rsplit("/", 1)[1]
+    assert server.preview.stream(identifier(first))
+    server.preview.resolve({"videoId": "00000000064"})
+    assert server.preview.stream(identifier(first))
+    assert server.preview.stream(identifier(second)) is None
+    assert len(server.preview.cache) == 64
+    server.server_close()
+
+
+@pytest.mark.parametrize(("upstream_status", "proxy_status"), [(302, 502), (403, 502), (404, 404)])
+def test_proxy_maps_upstream_errors_without_exposing_url(server, monkeypatch, upstream_status, proxy_status):
+    from docuvideo_sidecar.pipeline import preview
+
+    monkeypatch.setattr(server.media, "run", lambda *_args, **_kwargs: output())
+
+    def open_stream(url, headers, method):
+        raise HTTPError(url, upstream_status, "failed", {}, io.BytesIO(STREAM.encode()))
+
+    monkeypatch.setattr(preview, "open_stream", open_stream)
+    with serving(server) as base:
+        proxy = get_json(base, "/preview", {"videoId": VIDEO})["proxyUrl"]
+        with pytest.raises(HTTPError) as error:
+            urlopen(proxy, timeout=5)
+        assert error.value.code == proxy_status
+        assert error.value.read() == b"Preview stream unavailable"
+
+
+def test_preview_can_resolve_progressive_mp4_with_android_vr(server, monkeypatch):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return output() if "youtube:player_client=android_vr" in argv else b""
+
+    monkeypatch.setattr(server.media, "run", run)
+    with serving(server) as base:
+        assert get_json(base, "/preview", {"videoId": VIDEO})["streamUrl"] == STREAM
+    assert len(calls) == 3
+    assert "youtube:player_client=android" in calls[1]

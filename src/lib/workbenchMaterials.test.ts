@@ -18,11 +18,12 @@ function makeMaterial(overrides: Partial<Material> & { id: string }): Material {
     projectId: 'proj-1',
     categoryId: null,
     episodeId: null,
-    sourceUrl: '',
+    sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
     title: `Video ${overrides.id}`,
     durationSec: 120,
     thumbnail: '',
     status: 'ready',
+    role: 'source',
     progress: 100,
     errorMessage: null,
     rightsStatus: 'authorized',
@@ -178,8 +179,24 @@ describe('workbenchMaterials helpers', () => {
     ]
     const exportsList = [makeExport('m1')]
 
+    // Reference-role uploaded videos must NEVER appear in workbench list or addable pool list
+    const refMat = makeMaterial({
+      id: 'ref-upload-1',
+      status: 'ready',
+      role: 'reference',
+      sourceUrl: 'local://ref-upload-1',
+      title: '上传的训练参考视频',
+    })
+    const refUsedMat = makeMaterial({
+      id: 'ref-upload-2',
+      status: 'used',
+      role: 'reference',
+      sourceUrl: 'local://ref-upload-2',
+      title: '旧状态误标的参考视频',
+    })
+
     const list = deriveWorkbenchMaterials({
-      materials: [m1, m2, m3, m4, m5, m6],
+      materials: [m1, m2, m3, m4, m5, m6, refMat, refUsedMat],
       statsByMaterial: stats,
       tasks,
       exportsList,
@@ -193,18 +210,21 @@ describe('workbenchMaterials helpers', () => {
     assert.ok(ids.includes('m6'))
     assert.ok(!ids.includes('m4'))
     assert.ok(!ids.includes('m5'))
+    assert.ok(!ids.includes('ref-upload-1'))
+    assert.ok(!ids.includes('ref-upload-2'))
     assert.equal(list.find((e) => e.id === 'm1')?.status.key, 'exported')
     assert.equal(list.find((e) => e.id === 'm2')?.isActive, true)
     assert.equal(list.find((e) => e.id === 'm6')?.status.key, 'analyzing')
 
-    // Addable candidates only include real ready materials not in workbench
+    // Addable candidates only include real ready source-role materials not in workbench
     const addable = deriveAddablePoolMaterials({
       materials: [
         m1,
         m2,
         m3,
         m4,
-        makeMaterial({ id: 'demo', status: 'ready', filePath: '/demo/demo.mp4', metadata: { isDemo: true } }),
+        refMat,
+        makeMaterial({ id: 'demo', status: 'ready', role: 'reference', filePath: '/demo/demo.mp4', metadata: { isDemo: true } }),
       ],
       workbenchMaterialIds: new Set(ids),
       statsByMaterial: stats,

@@ -7,9 +7,9 @@ import type { ControlSize } from './input'
 const Select = BaseSelect.Root
 
 const TRIGGER_SIZE_STYLES: Record<ControlSize, string> = {
-    small: 'h-6 rounded-[4px] px-[7px] text-xs',
-    middle: 'h-8 rounded-[6px] px-[11px] text-sm',
-    large: 'h-10 rounded-[8px] px-[11px] text-[15px]',
+    small: 'h-[36px] rounded-[8px] px-3 text-[13px]',
+    middle: 'h-[42px] rounded-[9px] px-3.5 text-sm',
+    large: 'h-[46px] rounded-[10px] px-4 text-[15px]',
 }
 
 interface SelectTriggerProps extends React.ComponentPropsWithoutRef<typeof BaseSelect.Trigger> {
@@ -32,7 +32,7 @@ const SelectTrigger = React.forwardRef<HTMLButtonElement, SelectTriggerProps>(
                 {children ?? <BaseSelect.Value placeholder={placeholder} />}
             </span>
             <BaseSelect.Icon className="shrink-0 text-[#7a929e] transition-transform duration-150 [[data-popup-open]_&]:rotate-180">
-                <ChevronDown className="h-3.5 w-3.5" />
+                <ChevronDown className="h-4 w-4" />
             </BaseSelect.Icon>
         </BaseSelect.Trigger>
     )
@@ -80,7 +80,7 @@ const SelectItem = React.forwardRef<
     <BaseSelect.Item
         ref={ref}
         className={cn(
-            'relative flex cursor-pointer select-none items-center justify-between gap-2 rounded-[6px] px-3 py-[5px] text-sm leading-[22px] text-[#173342] outline-none transition-colors duration-150 data-[highlighted]:bg-[#e8f6f1] data-[highlighted]:text-[#0b6b5c] data-[selected]:bg-[#edf9f4] data-[selected]:font-medium data-[selected]:text-[#0b6b5c]',
+            'relative flex cursor-pointer select-none items-center justify-between gap-2 rounded-[6px] min-h-[40px] px-3.5 py-2 text-sm leading-[22px] text-[#173342] outline-none transition-colors duration-150 data-[highlighted]:bg-[#e8f6f1] data-[highlighted]:text-[#0b6b5c] data-[selected]:bg-[#edf9f4] data-[selected]:font-medium data-[selected]:text-[#0b6b5c]',
             className
         )}
         {...props}

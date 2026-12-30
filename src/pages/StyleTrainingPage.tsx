@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   Check,
   CheckSquare,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Download,
   FileVideo,
@@ -226,6 +228,7 @@ export function StyleTrainingPage({
 
   const [sampleText, setSampleText] = React.useState('')
   const [showHistoryPanel, setShowHistoryPanel] = React.useState(false)
+  const [showStyleHistory, setShowStyleHistory] = React.useState(false)
   const [styleExcludedPaths, setStyleExcludedPaths] = React.useState<string[]>([])
   const lastSearchOptsRef = React.useRef<{
     limit: number
@@ -322,7 +325,19 @@ export function StyleTrainingPage({
     }
   }
 
-  // Unified project real videos list (single source of truth shared by style training & similar discovery)
+  // Split source materials (YouTube pool, editable) from reference materials (local uploads, training only)
+  const poolTasks = React.useMemo(
+    () =>
+      crawlTasks.filter((t) => {
+        if (t.role === 'reference') return false
+        if (t.role === 'source') return true
+        const url = (t.sourceUrl ?? '').trim().toLowerCase()
+        return Boolean(url) && !url.startsWith('local://') && !t.isDemo
+      }),
+    [crawlTasks]
+  )
+
+  // Unified training reference videos list (ONLY `role === 'reference'`; shared by style training & similar discovery)
   const seeds = React.useMemo(
     () => collectProjectSimilarSeeds(crawlTasks, styleProfiles, [...selectedVideoPaths, ...localSeedPaths]),
     [crawlTasks, styleProfiles, selectedVideoPaths, localSeedPaths]
@@ -349,18 +364,30 @@ export function StyleTrainingPage({
     )
   }
 
+  const activeStyleProfile = React.useMemo(
+    () => styleProfiles.find((p) => p.status === 'published') ?? styleProfiles[0] ?? latestProfile,
+    [styleProfiles, latestProfile]
+  )
+  const archivedStyleProfiles = React.useMemo(
+    () =>
+      styleProfiles
+        .filter((p) => p.id !== activeStyleProfile?.id)
+        .sort((a, b) => b.version - a.version),
+    [styleProfiles, activeStyleProfile?.id]
+  )
+
   const previousProfile = React.useMemo(() => {
-    if (!latestProfile) return null
-    return styleProfiles.find((p) => p.version < latestProfile.version) ?? null
-  }, [latestProfile, styleProfiles])
+    if (!activeStyleProfile) return null
+    return styleProfiles.find((p) => p.version < activeStyleProfile.version) ?? null
+  }, [activeStyleProfile, styleProfiles])
 
   const radarData = React.useMemo(() => {
-    if (!latestProfile) return null
-    return mapStyleProfileToRadar(latestProfile, previousProfile)
-  }, [latestProfile, previousProfile])
+    if (!activeStyleProfile) return null
+    return mapStyleProfileToRadar(activeStyleProfile, previousProfile)
+  }, [activeStyleProfile, previousProfile])
 
-  const confidencePct = latestProfile
-    ? Math.round(Math.max(0, Math.min(1, latestProfile.confidence)) * 100)
+  const confidencePct = activeStyleProfile
+    ? Math.round(Math.max(0, Math.min(1, activeStyleProfile.confidence)) * 100)
     : 0
 
   const canStartTraining = isTauri
@@ -445,22 +472,13 @@ export function StyleTrainingPage({
             <h1 className="text-[28px] font-bold tracking-tight text-[#173342]">
               {projectName} <span className="mx-1.5 font-normal text-[#8aa3ad]">|</span> 风格训练
             </h1>
-            {latestProfile ? (
+            {activeStyleProfile ? (
               <>
                 <Badge variant="default" className="text-xs tabular-nums">
-                  v{latestProfile.version}
+                  v{activeStyleProfile.version}
                 </Badge>
-                <Badge
-                  variant={
-                    (latestProfile.status ?? 'draft') === 'published'
-                      ? 'default'
-                      : (latestProfile.status ?? 'draft') === 'archived'
-                        ? 'neutral'
-                        : 'warning'
-                  }
-                  className="text-xs"
-                >
-                  {STYLE_STATUS_LABELS[latestProfile.status ?? 'draft']}
+                <Badge variant="default" className="text-xs">
+                  {STYLE_STATUS_LABELS.published}
                 </Badge>
               </>
             ) : (
@@ -469,11 +487,11 @@ export function StyleTrainingPage({
               </Badge>
             )}
             <Badge variant="neutral" className="text-xs tabular-nums">
-              项目真实视频 {usableSeeds.length} 条
+              训练参考视频 {usableSeeds.length} 条
             </Badge>
           </div>
           <p className="mt-1.5 text-sm text-[#5a7280]">
-            统一管理项目视频、风格分析与相似 YouTube 推荐——视频只需导入一次，同时用于风格训练与全量相似推荐
+            你上传的参考视频只用于风格训练与相似推荐（不会进入剪辑工作台）；从 YouTube 发现并抓取的素材池视频才可进入工作台剪辑
           </p>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -489,11 +507,11 @@ export function StyleTrainingPage({
             ) : (
               <Upload className="h-3.5 w-3.5" />
             )}
-            {isUploadingSeed ? '导入中…' : '导入本地视频到项目'}
+            {isUploadingSeed ? '导入中…' : '上传训练参考视频'}
           </Button>
-          {latestProfile && (
+          {activeStyleProfile && (
             <Button variant="outline" size="sm" onClick={onViewLatestResult}>
-              查看最新报告 (v{latestProfile.version})
+              查看当前生效风格 (v{activeStyleProfile.version})
             </Button>
           )}
         </div>
@@ -504,32 +522,32 @@ export function StyleTrainingPage({
         onValueChange={(v) => setTab((v as StyleHubTab) || 'videos')}
         className="space-y-4"
       >
-        <TabsList className="flex-wrap">
-          <TabsTrigger value="videos" className="px-4">
+        <TabsList className="w-fit flex-wrap gap-1.5">
+          <TabsTrigger value="videos" className="h-[44px] px-5 text-[14px]">
             <FileVideo className="h-4 w-4" />
-            项目视频 / 上传管理
-            <Badge variant="default" className="ml-1 px-1.5 py-0 text-[10px] tabular-nums">
+            训练参考视频
+            <Badge variant="default" className="ml-1 px-2 py-0.5 text-xs tabular-nums">
               {usableSeeds.length}
             </Badge>
           </TabsTrigger>
-          <TabsTrigger value="discover" className="px-4">
+          <TabsTrigger value="discover" className="h-[44px] px-5 text-[14px]">
             <Sparkles className="h-4 w-4" />
             相似 YouTube 推荐
-            <Badge variant="neutral" className="ml-1 px-1.5 py-0 text-[10px] tabular-nums">
+            <Badge variant="neutral" className="ml-1 px-2 py-0.5 text-xs tabular-nums">
               {similarCandidates.length}
             </Badge>
           </TabsTrigger>
-          <TabsTrigger value="pool" className="px-4">
+          <TabsTrigger value="pool" className="h-[44px] px-5 text-[14px]">
             <FolderOpen className="h-4 w-4" />
             素材池
-            <Badge variant="neutral" className="ml-1 px-1.5 py-0 text-[10px] tabular-nums">
-              {crawlTasks.length}
+            <Badge variant="neutral" className="ml-1 px-2 py-0.5 text-xs tabular-nums">
+              {poolTasks.length}
             </Badge>
           </TabsTrigger>
-          <TabsTrigger value="manual" className="px-4">
+          <TabsTrigger value="manual" className="h-[44px] px-5 text-[14px]">
             <Search className="h-4 w-4" />
             手动搜索/链接
-            <Badge variant="neutral" className="ml-1 px-1.5 py-0 text-[10px] tabular-nums">
+            <Badge variant="neutral" className="ml-1 px-2 py-0.5 text-xs tabular-nums">
               {candidates.length}
             </Badge>
           </TabsTrigger>
@@ -576,13 +594,13 @@ export function StyleTrainingPage({
               <div className="space-y-0.5">
                 <div className="flex flex-wrap items-center gap-2">
                   <FileVideo className="h-4 w-4 text-[#0a7c6b]" />
-                  <h2 className="text-base font-bold text-[#173342]">项目视频列表</h2>
+                  <h2 className="text-base font-bold text-[#173342]">训练参考视频（仅训练与推荐）</h2>
                   <Badge variant="default" className="text-[11px] tabular-nums">
                     将分析 {isTauri ? `${selectedStylePaths.length}/${Math.min(usableSeeds.length, MAX_STYLE_VIDEOS)}` : referenceVideos.length} 条用于风格训练
                   </Badge>
                 </div>
                 <p className="text-xs text-[#617981]">
-                  所有上传或抓取到项目的真实视频都统一保存在此处，默认同时参与风格分析（单次最多 {MAX_STYLE_VIDEOS} 条）与全量相似 YouTube 推荐（最多 50 条）
+                  你上传的参考视频只用于风格训练与相似推荐，不会进入剪辑工作台。默认仅推荐外语视频（自动排除中文频道/标题）。
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -627,9 +645,9 @@ export function StyleTrainingPage({
               usableSeeds.length === 0 ? (
                 <div className="flex flex-col items-center justify-center gap-2.5 rounded-2xl border border-dashed border-[#cde2d8] bg-[#f8fcfa] px-4 py-10 text-center">
                   <FileVideo className="h-8 w-8 text-[#8fb4a7]" />
-                  <div className="text-sm font-semibold text-[#173342]">当前项目暂无真实视频</div>
+                  <div className="text-sm font-semibold text-[#173342]">暂无训练参考视频</div>
                   <p className="max-w-md text-xs text-[#617981]">
-                    点击「导入本地视频」入库到当前项目素材池，或在「素材池」抓取 YouTube 视频，完成后可一键分析风格与发现相似内容。
+                    上传本地参考视频后仅用于风格分析与相似外语 YouTube 推荐，不会进入剪辑工作台；如需剪辑素材，请在「相似推荐 / 手动搜索」中选择 YouTube 视频加入素材池。
                   </p>
                 </div>
               ) : (
@@ -649,7 +667,7 @@ export function StyleTrainingPage({
                           type="button"
                           onClick={() => toggleStylePath(seed.filePath)}
                           aria-label={isChecked ? `取消勾选 ${seed.label}` : `勾选 ${seed.label}`}
-                          className="shrink-0 cursor-pointer text-[#0a7c6b]"
+                          className="inline-flex h-[36px] w-[36px] shrink-0 cursor-pointer items-center justify-center rounded-lg text-[#0a7c6b]"
                         >
                           {isChecked ? (
                             <CheckSquare className="h-4 w-4" />
@@ -704,7 +722,7 @@ export function StyleTrainingPage({
                           aria-label={`播放 ${seed.label}`}
                           title="预览播放"
                           onClick={() => handlePreviewSeed(seed)}
-                          className="shrink-0 cursor-pointer rounded-md p-1 text-[#617981] hover:bg-[#e5f5ef] hover:text-[#0a7c6b]"
+                          className="inline-flex h-[36px] w-[36px] shrink-0 cursor-pointer items-center justify-center rounded-lg text-[#617981] hover:bg-[#e5f5ef] hover:text-[#0a7c6b]"
                         >
                           <Play className="h-3.5 w-3.5 fill-current" />
                         </button>
@@ -715,7 +733,7 @@ export function StyleTrainingPage({
                             title="删除此项目视频"
                             onClick={() => handleDeleteFromSeed(seed)}
                             disabled={isTraining}
-                            className="shrink-0 cursor-pointer rounded-md p-1 text-[#99aeb4] hover:bg-[#feeeee] hover:text-[#b33838]"
+                            className="inline-flex h-[36px] w-[36px] shrink-0 cursor-pointer items-center justify-center rounded-lg text-[#99aeb4] hover:bg-[#feeeee] hover:text-[#b33838]"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
@@ -732,7 +750,7 @@ export function StyleTrainingPage({
                               )
                             }}
                             disabled={isTraining}
-                            className="shrink-0 cursor-pointer rounded-md p-1 text-[#99aeb4] hover:bg-[#feeeee] hover:text-[#b33838]"
+                            className="inline-flex h-[36px] w-[36px] shrink-0 cursor-pointer items-center justify-center rounded-lg text-[#99aeb4] hover:bg-[#feeeee] hover:text-[#b33838]"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
@@ -757,7 +775,7 @@ export function StyleTrainingPage({
                       type="checkbox"
                       checked={v.included}
                       onChange={(e) => onToggleVideo(v.id, e.target.checked)}
-                      className="h-4 w-4 accent-[#0a7c6b]"
+                      className="h-5 w-5 accent-[#0a7c6b]"
                     />
                   </label>
                 ))}
@@ -775,7 +793,7 @@ export function StyleTrainingPage({
                   <span>执行风格分析</span>
                 </div>
                 <p className="text-xs leading-relaxed text-[#5a7280]">
-                  调用本机 sidecar `pipeline.style` 提取镜头节奏、口播速度与音频活跃度特征；支持离线 FFmpeg 启发式回退。
+                  调用本机 sidecar `pipeline.style` 提取镜头节奏、口播速度与音频活跃度特征；分析完成后自动生效为当前项目唯一风格档案（旧版本自动归档），无需人工评分。
                 </p>
                 <div className="space-y-1.5 pt-1">
                   <label
@@ -819,10 +837,10 @@ export function StyleTrainingPage({
                     variant="secondary"
                     size="lg"
                     onClick={onViewLatestResult}
-                    disabled={!latestProfile}
+                    disabled={!activeStyleProfile}
                   >
                     <Check className="h-4 w-4" />
-                    {(latestProfile?.status ?? 'draft') === 'published' ? '查看已发布' : '评分与发布'}
+                    查看生效档案
                   </Button>
                 </div>
               </div>
@@ -870,36 +888,27 @@ export function StyleTrainingPage({
               )}
             </Card>
 
-            {/* Confidence & Versions */}
+            {/* Confidence & Active Profile */}
             <Card className="flex flex-col justify-between p-5 lg:col-span-3">
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
-                  <div className="text-base font-bold text-[#173342]">当前档案</div>
-                  {latestProfile && (
-                    <Badge
-                      variant={
-                        (latestProfile.status ?? 'draft') === 'published'
-                          ? 'default'
-                          : (latestProfile.status ?? 'draft') === 'archived'
-                            ? 'neutral'
-                            : 'warning'
-                      }
-                      className="text-[10px]"
-                    >
-                      {STYLE_STATUS_LABELS[latestProfile.status ?? 'draft']}
+                  <div className="text-base font-bold text-[#173342]">当前生效档案</div>
+                  {activeStyleProfile && (
+                    <Badge variant="default" className="text-[10px]">
+                      {STYLE_STATUS_LABELS.published}
                     </Badge>
                   )}
                 </div>
-                {latestProfile ? (
+                {activeStyleProfile ? (
                   <div className="flex items-center justify-around rounded-2xl bg-[#f6fcf9] px-3 py-4">
                     <ConfidenceRing value={confidencePct} size={92} />
                     <div className="space-y-1">
                       <div className="text-[11px] font-medium text-[#617981]">版本</div>
                       <div className="text-2xl font-bold tracking-tight text-[#173342]">
-                        v{latestProfile.version}
+                        v{activeStyleProfile.version}
                       </div>
                       <div className="text-[11px] text-[#5a7280]">
-                        {latestProfile.sourceVideos.length} 条样本
+                        {activeStyleProfile.sourceVideos.length} 条样本
                       </div>
                     </div>
                   </div>
@@ -910,53 +919,47 @@ export function StyleTrainingPage({
                 )}
               </div>
 
-              <div className="mt-4 space-y-2 border-t border-[#edf5f1] pt-3">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#173342]">
-                  <History className="h-3.5 w-3.5 text-[#0a7c6b]" />
-                  历史版本（{styleProfiles.length}）
+              {archivedStyleProfiles.length > 0 && (
+                <div className="mt-4 space-y-2 border-t border-[#edf5f1] pt-3">
+                  <button
+                    type="button"
+                    onClick={() => setShowStyleHistory((v) => !v)}
+                    className="flex min-h-[40px] w-full cursor-pointer items-center justify-between text-[13px] font-semibold text-[#46616e] hover:text-[#173342]"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <History className="h-3.5 w-3.5 text-[#0a7c6b]" />
+                      历史版本（{archivedStyleProfiles.length}）
+                    </span>
+                    {showStyleHistory ? (
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                  {showStyleHistory && (
+                    <div className="max-h-36 space-y-1.5 overflow-y-auto pr-1 pt-1">
+                      {archivedStyleProfiles.map((prof) => (
+                        <button
+                          key={prof.id}
+                          type="button"
+                          onClick={() => onSelectHistoryProfile(prof)}
+                          className="flex w-full cursor-pointer items-center justify-between rounded-xl border border-[#e3efe9] bg-[#f9fdfb] px-3 py-1.5 text-left text-xs transition-colors hover:border-[#b7dfd2]"
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-semibold text-[#173342]">v{prof.version}</span>
+                            <Badge variant="neutral" className="px-1.5 py-0 text-[9px]">
+                              历史
+                            </Badge>
+                          </div>
+                          <span className="font-mono text-[11px] font-semibold text-[#085e51] tabular-nums">
+                            {Math.round(prof.confidence * 100)}%
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
-                {styleProfiles.length === 0 ? (
-                  <div className="text-xs text-[#7a929e]">暂无历史版本</div>
-                ) : (
-                  <div className="max-h-36 space-y-1.5 overflow-y-auto pr-1">
-                    {styleProfiles.map((prof) => (
-                      <button
-                        key={prof.id}
-                        type="button"
-                        onClick={() => onSelectHistoryProfile(prof)}
-                        className={`flex w-full cursor-pointer items-center justify-between rounded-xl border px-3 py-1.5 text-left text-xs transition-colors ${
-                          latestProfile?.id === prof.id
-                            ? 'border-[#0a7c6b] bg-[#edf9f4]'
-                            : 'border-[#e3efe9] bg-[#f9fdfb] hover:border-[#b7dfd2]'
-                        }`}
-                      >
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-semibold text-[#173342]">v{prof.version}</span>
-                          <Badge
-                            variant={
-                              (prof.status ?? 'draft') === 'published'
-                                ? 'default'
-                                : (prof.status ?? 'draft') === 'archived'
-                                  ? 'neutral'
-                                  : 'warning'
-                            }
-                            className="px-1.5 py-0 text-[9px]"
-                          >
-                            {prof.status === 'published'
-                              ? '已发布'
-                              : prof.status === 'archived'
-                                ? '归档'
-                                : '草稿'}
-                          </Badge>
-                        </div>
-                        <span className="font-mono text-[11px] font-semibold text-[#085e51] tabular-nums">
-                          {Math.round(prof.confidence * 100)}%
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
+              )}
             </Card>
           </div>
         </TabsContent>
@@ -1025,16 +1028,17 @@ export function StyleTrainingPage({
           />
         </TabsContent>
 
-        {/* Tab 3: Asset Pool */}
+        {/* Tab 3: Asset Pool (YouTube source videos ONLY) */}
         <TabsContent value="pool" className="space-y-4">
           <CrawlTaskList
-            tasks={crawlTasks}
+            tasks={poolTasks}
             categories={categories}
             onStartCrawl={onStartPoolCrawl}
             onRetry={onRetryCrawl}
             onSendToWorkbench={onSendToWorkbench}
             onManualUpload={onManualUpload}
             onImportLocal={onImportLocal}
+            onGoUploadReference={() => setTab('videos')}
             onDiscard={onDiscardTask}
             onRestore={onRestoreTask}
             onDelete={onDeleteMaterial ? handleDeleteFromCrawlTask : undefined}

@@ -290,8 +290,11 @@ pub fn list_materials(
     state: State<'_, AppState>,
     project_id: Option<String>,
     status: Option<MaterialStatus>,
+    role: Option<crate::models::MaterialRole>,
 ) -> AppResult<Vec<Material>> {
-    state.repo.list_materials(project_id.as_deref(), status)
+    state
+        .repo
+        .list_materials_filtered(project_id.as_deref(), status, role)
 }
 
 #[tauri::command]
@@ -689,6 +692,7 @@ pub async fn trigger_workbench_analyze(
     material_id: String,
 ) -> AppResult<TaskRecord> {
     let mat = state.repo.get_material(&material_id)?;
+    crate::repo::Repository::ensure_source_role(&mat)?;
     if crate::executor::is_demo_material(&mat) {
         return Err(crate::error::AppError::validation(
             crate::executor::DEMO_MATERIAL_ERROR_MSG,
@@ -751,6 +755,7 @@ pub async fn generate_segment_voice(
         .ensure_roles_ready(&client, &["tts"], "配音合成")
         .await?;
     let seg = state.repo.get_workbench_segment(&segment_id)?;
+    state.repo.ensure_material_is_source(&seg.material_id)?;
     let style_profile = state
         .repo
         .get_latest_published_style_profile(&seg.project_id)
@@ -973,6 +978,9 @@ pub async fn regenerate_script(
     script_id: String,
     instruction: Option<String>,
 ) -> AppResult<ScriptLine> {
+    let line = state.repo.get_script(&script_id)?;
+    let seg = state.repo.get_workbench_segment(&line.segment_id)?;
+    state.repo.ensure_material_is_source(&seg.material_id)?;
     let client = state.executor.sidecar_client()?;
     let cloud_active = state.refresh_cloud_fallback_flag();
     if !cloud_active {
@@ -994,6 +1002,8 @@ pub async fn generate_script_candidates(
     instruction: Option<String>,
     draft: Option<String>,
 ) -> AppResult<crate::models::ScriptCandidatesResult> {
+    let seg = state.repo.get_workbench_segment(&segment_id)?;
+    state.repo.ensure_material_is_source(&seg.material_id)?;
     let client = state.executor.sidecar_client()?;
     let cloud_active = state.refresh_cloud_fallback_flag();
     if !cloud_active {
@@ -1359,6 +1369,7 @@ pub async fn start_export_task(
     cues: Option<serde_json::Value>,
     export_options: Option<ExportOptionsInput>,
 ) -> AppResult<ExportTaskStartResult> {
+    let _ = state.repo.ensure_material_is_source(&material_id)?;
     let client = state.executor.sidecar_client()?;
     let cloud_active = state.refresh_cloud_fallback_flag();
     let required_roles: Vec<&str> = if cloud_active {

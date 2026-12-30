@@ -42,6 +42,7 @@ import {
   type MaintenanceReport,
   type Material,
   type MaterialRelatedCounts,
+  type MaterialRole,
   type MaterialStatus,
   type MediaPeaksResult,
   type ModelActionResult,
@@ -186,10 +187,15 @@ export const tauriApi = {
     tauriInvoke('retry_batch_item', { batchItemId }),
 
   // Materials
-  listMaterials: (projectId?: string, status?: MaterialStatus): Promise<Material[]> =>
+  listMaterials: (
+    projectId?: string,
+    status?: MaterialStatus,
+    role?: MaterialRole
+  ): Promise<Material[]> =>
     tauriInvoke('list_materials', {
       ...(projectId ? { projectId } : {}),
       ...(status ? { status } : {}),
+      ...(role ? { role } : {}),
     }),
   addMaterialToPool: (input: AddMaterialInput, force?: boolean): Promise<Material> =>
     tauriInvoke('add_material_to_pool', force !== undefined ? { input, force } : { input }),

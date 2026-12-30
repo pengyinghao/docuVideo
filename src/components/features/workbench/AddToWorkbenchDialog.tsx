@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { Clock, FolderOpen, Plus, Upload } from 'lucide-react'
+import { Clock, FolderOpen, Plus } from 'lucide-react'
 import {
   Badge,
   Button,
@@ -22,7 +22,6 @@ interface AddToWorkbenchDialogProps {
   onOpenChange: (open: boolean) => void
   onConfirmAdd: (materialIds: string[]) => void | Promise<void>
   onOpenSingle: (materialId: string) => void | Promise<void>
-  onImportLocal?: () => void
   onGoPool?: () => void
 }
 
@@ -33,7 +32,6 @@ export function AddToWorkbenchDialog({
   onOpenChange,
   onConfirmAdd,
   onOpenSingle,
-  onImportLocal,
   onGoPool,
 }: AddToWorkbenchDialogProps) {
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(new Set())
@@ -78,7 +76,7 @@ export function AddToWorkbenchDialog({
             添加视频到工作台
           </DialogTitle>
           <DialogDescription className="pt-1">
-            从当前项目素材池选择已就绪的真实视频加入工作台，可同时保留多部视频独立编辑与后台分析。
+            仅列出从 YouTube 发现并抓取就绪的素材池视频；上传的训练参考视频仅用于风格训练与推荐，不能进入工作台。
           </DialogDescription>
         </DialogHeader>
 
@@ -86,35 +84,22 @@ export function AddToWorkbenchDialog({
           {candidates.length === 0 ? (
             <div className="rounded-xl border border-dashed border-[#cde4da] bg-[#f8fcfa] px-4 py-8 text-center">
               <p className="text-sm font-semibold text-[#173342]">
-                当前素材池没有可添加的「已就绪」真实视频
+                素材池暂无可剪辑的 YouTube 源视频
               </p>
               <p className="mt-1 text-xs text-[#617981]">
-                你可以直接导入新的本地视频，或前往素材池抓取 / 管理已有视频。
+                请前往「相似 YouTube 推荐」或「素材池」选择并抓取 YouTube 视频后再进入工作台。
               </p>
               <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                {onImportLocal && (
-                  <Button
-                    size="sm"
-                    onClick={() => {
-                      onOpenChange(false)
-                      onImportLocal()
-                    }}
-                  >
-                    <Upload className="h-3.5 w-3.5" />
-                    导入本地视频
-                  </Button>
-                )}
                 {onGoPool && (
                   <Button
                     size="sm"
-                    variant="outline"
                     onClick={() => {
                       onOpenChange(false)
                       onGoPool()
                     }}
                   >
                     <FolderOpen className="h-3.5 w-3.5" />
-                    去素材池
+                    去素材池 / 相似推荐
                   </Button>
                 )}
               </div>
@@ -178,7 +163,7 @@ export function AddToWorkbenchDialog({
                       <Button
                         size="sm"
                         variant="outline"
-                        className="h-7 shrink-0 px-2.5 text-[11px]"
+                        className="shrink-0"
                         disabled={submitting}
                         onClick={() => {
                           onOpenChange(false)

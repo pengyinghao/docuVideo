@@ -23,8 +23,8 @@ from .media.ffmpeg import Media
 from .models import change_model, delete_model, download_model, list_models, verify_model
 from .pipeline.cache import ByteCache, DiskCache
 from .pipeline.export import export_package
-from .pipeline.ingest import Ingest, search_exclusions
-from .pipeline.preview import PreviewResolver
+from .pipeline.ingest import Ingest, exclude_chinese_option, search_exclusions
+from .pipeline.preview import STREAM_ID, PreviewResolver, proxy_stream
 from .pipeline.providers import CloudProvider, LocalHTTPProvider, RoutedProvider
 from .pipeline.script import generate_script_candidates
 from .pipeline.similar import find_similar
@@ -85,7 +85,7 @@ def operations(media, cloud=None):
         progress("search", 5, "Searching YouTube metadata")
         return ingest.search(payload.get("query"), payload.get("limit", 10),
                              project_id=payload.get("projectId"), cancel_event=cancel,
-                             excluded=search_exclusions(payload))
+                             excluded=search_exclusions(payload), exclude_chinese=exclude_chinese_option(payload))
 
     def model_provider(local, payload):
         for key in ("useCloud", "allowCloudFallback"):
@@ -226,7 +226,6 @@ class SidecarServer(ThreadingHTTPServer):
         self.config = config
         self.media = media or Media(config)
         self.cloud = CloudProvider(config)
-        self.preview = PreviewResolver(Ingest(self.media))
         roots = [Path(root) for root in config.allowed_roots.split(":") if root]
         require((not config.allowed_roots or roots) and all(root.is_absolute() for root in roots),
                 "Allowed roots must be absolute")
@@ -234,6 +233,7 @@ class SidecarServer(ThreadingHTTPServer):
             root.resolve() for root in (roots or [Path.cwd(), config.work_dir])
         ))
         super().__init__(("127.0.0.1", config.port), Handler)
+        self.preview = PreviewResolver(Ingest(self.media), self.server_port)
         self.callback = RustCallback(config.callback_url, config.callback_token or config.token)
         self.tasks = TaskManager(
             operations(self.media, self.cloud), self.callback.task_event if config.callback_url else None,
@@ -277,6 +277,12 @@ class SidecarServer(ThreadingHTTPServer):
 class Handler(BaseHTTPRequestHandler):
     timeout = 10
 
+    def log_request(self, code="-", size="-"):
+        if "/preview/stream/" in self.requestline:
+            self.log_message("Preview stream %s %s", code, size)
+        else:
+            super().log_request(code, size)
+
     def _json(self, status, value):
         self._send(status, "application/json; charset=utf-8",
                    json.dumps(value, ensure_ascii=False, allow_nan=False).encode())
@@ -287,7 +293,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
     def _body(self):
         require(self.headers.get_content_type() == "application/json", "JSON body required")
@@ -341,8 +348,15 @@ class Handler(BaseHTTPRequestHandler):
     def _route(self):
         path = urlsplit(self.path)
         parts = path.path.strip("/").split("/")
-        require(self.headers.get("Host", "").split(":")[0] in ("127.0.0.1", "localhost")
-                and "Origin" not in self.headers, "Native loopback requests only", "UNAUTHORIZED")
+        require(self.headers.get("Host", "").split(":")[0] in ("127.0.0.1", "localhost"), "Native loopback requests only", "UNAUTHORIZED")
+        if self.command in ("GET", "HEAD") and parts[:2] == ["preview", "stream"]:
+            identifier = parts[2] if len(parts) == 3 else ""
+            stream = (self.server.preview.stream(identifier) if STREAM_ID.fullmatch(identifier)
+                      and path.path == f"/preview/stream/{identifier}" and not path.query else None)
+            require(stream is not None, "Preview stream unavailable", "NOT_FOUND")
+            proxy_stream(self, stream, self.headers.get("Range"))
+            return
+        require("Origin" not in self.headers, "Native loopback requests only", "UNAUTHORIZED")
         if self.command == "GET" and parts == ["health"]:
             self._json(200, {"status": "ok", "service": "docuvideo-engine", "version": __version__,
                              "ffmpegOk": self.server.media.available(),
@@ -405,7 +419,7 @@ class Handler(BaseHTTPRequestHandler):
         except (KeyError, TypeError, ValueError, OverflowError):
             self._json(400, SidecarError("BAD_REQUEST", "Invalid JSON request").as_dict())
 
-    do_GET = do_POST = _handle
+    do_GET = do_POST = do_HEAD = _handle
 
 
 def main():

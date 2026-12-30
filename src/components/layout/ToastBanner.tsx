@@ -39,7 +39,7 @@ export function ToastBanner({ toast }: { toast: ToastNotice | null }) {
         <Button
           size="sm"
           variant="secondary"
-          className="ml-1 h-7 shrink-0 px-2.5 text-xs"
+          className="ml-1 shrink-0"
           onClick={toast.onAction}
         >
           {toast.actionLabel}

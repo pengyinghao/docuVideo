@@ -14,13 +14,13 @@ use crate::model_manager::{
 };
 use crate::models::{
     AddMaterialInput, AppInfo, AppSettings, BudgetState, Category, CreateCategoryInput,
-    CreateEpisodeInput, CreateProjectInput, CreateTaskInput, DeviceInfo, EditSummary, EdlDocument,
-    Episode, ExportOptionsInput, ExportPlaceholderResult, ExportRecord, Material, MaterialStatus,
-    Project, PublishMetadataInput, QueueEpisodesInput, QueueState, RetryCrawlResult, ScriptLine,
-    SegmentSnapshotInput, SegmentStatus, SplitSegmentResult, StyleProfile, TaskKind, TaskRecord,
-    TaskStatus, UpdateCategoryInput, UpdateEpisodeInput, UpdateExportMetadataInput,
-    UpdateMaterialMetadataInput, UpdateMaterialStatusInput, VoicePreset, WorkbenchSummary,
-    YoutubeCandidate,
+    CreateEpisodeInput, CreateProjectInput, CreateTaskInput, CreationHistoryRecord, DeviceInfo,
+    EditSummary, EdlDocument, Episode, ExportOptionsInput, ExportPlaceholderResult, ExportRecord,
+    Material, MaterialStatus, Project, PublishMetadataInput, QueueEpisodesInput, QueueState,
+    RetryCrawlResult, ScriptLine, SegmentSnapshotInput, SegmentStatus, SimilarSearchResult,
+    SplitSegmentResult, StyleProfile, TaskKind, TaskRecord, TaskStatus, UpdateCategoryInput,
+    UpdateEpisodeInput, UpdateExportMetadataInput, UpdateMaterialMetadataInput,
+    UpdateMaterialStatusInput, VoicePreset, WorkbenchSummary, YoutubeCandidate,
 };
 use crate::secrets::SecretInfo;
 use crate::sidecar::{SidecarHealth, SidecarManager, SidecarStatusInfo, TRUSTED_SIDECAR_NAME};
@@ -28,6 +28,8 @@ use crate::state::AppState;
 
 /// Tauri event channel for style training progress updates.
 pub const EVENT_STYLE_PROGRESS: &str = "style://progress";
+/// Tauri event channel for interactive find-similar YouTube search progress updates.
+pub const EVENT_SIMILAR_SEARCH_PROGRESS: &str = "similar://progress";
 
 // ---------------------------------------------------------------------------
 // App & Device
@@ -296,8 +298,40 @@ pub fn list_materials(
 pub fn add_material_to_pool(
     state: State<'_, AppState>,
     input: AddMaterialInput,
+    force: Option<bool>,
 ) -> AppResult<Material> {
-    state.repo.add_material_to_pool(input)
+    state
+        .repo
+        .add_material_to_pool_with_options(input, force.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn list_creation_history(
+    state: State<'_, AppState>,
+    search: Option<String>,
+    status: Option<String>,
+    project_id: Option<String>,
+    limit: Option<u32>,
+) -> AppResult<Vec<CreationHistoryRecord>> {
+    state.repo.list_creation_history(
+        search.as_deref(),
+        status.as_deref(),
+        project_id.as_deref(),
+        limit,
+    )
+}
+
+#[tauri::command]
+pub fn remove_creation_history(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    state.repo.remove_creation_history(&id)
+}
+
+#[tauri::command]
+pub fn set_hide_created_videos(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> AppResult<AppSettings> {
+    state.repo.set_hide_created_videos(enabled)
 }
 
 #[tauri::command]
@@ -375,10 +409,11 @@ pub async fn search_youtube_candidates(
     query: String,
     limit: Option<u32>,
     project_id: Option<String>,
+    hide_created: Option<bool>,
 ) -> AppResult<Vec<YoutubeCandidate>> {
     state
         .executor
-        .search_youtube_candidates(&query, limit, project_id.as_deref())
+        .search_youtube_candidates_with_filter(&query, limit, project_id.as_deref(), hide_created)
         .await
 }
 
@@ -388,6 +423,60 @@ pub async fn parse_youtube_url(
     url: String,
 ) -> AppResult<YoutubeCandidate> {
     state.executor.parse_youtube_url(&url).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn search_similar_youtube(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    reference_paths: Option<Vec<String>>,
+    seed_paths: Option<Vec<String>>,
+    material_ids: Option<Vec<String>>,
+    reference_path: Option<String>,
+    material_id: Option<String>,
+    project_id: Option<String>,
+    include_project_seeds: Option<bool>,
+    limit: Option<u32>,
+    queries: Option<Vec<String>>,
+    use_model: Option<bool>,
+    allow_fallback: Option<bool>,
+    hide_created: Option<bool>,
+    search_id: Option<String>,
+) -> AppResult<SimilarSearchResult> {
+    let app_clone = app.clone();
+    state
+        .executor
+        .search_similar_youtube(
+            reference_paths.as_deref(),
+            seed_paths.as_deref(),
+            material_ids.as_deref(),
+            reference_path.as_deref(),
+            material_id.as_deref(),
+            project_id.as_deref(),
+            include_project_seeds,
+            limit,
+            queries.as_deref(),
+            use_model,
+            allow_fallback,
+            hide_created,
+            search_id.as_deref(),
+            move |evt| {
+                let _ = app_clone.emit(EVENT_SIMILAR_SEARCH_PROGRESS, &evt);
+            },
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn cancel_similar_youtube_search(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> AppResult<()> {
+    state
+        .executor
+        .cancel_similar_youtube_search(&task_id)
+        .await
 }
 
 // ---------------------------------------------------------------------------

@@ -221,12 +221,37 @@ export function App() {
         {store.activePage === 'assets' && (
           <AssetsCenterPage
             candidates={store.candidateVideos}
+            similarCandidates={store.similarCandidates}
+            similarResult={store.similarResult}
+            similarProgress={store.similarProgress}
+            isFindingSimilar={store.isFindingSimilar}
+            similarError={store.similarError}
+            similarErrorCode={store.similarErrorCode}
+            localSeedPaths={store.localSeedPaths}
+            styleProfiles={store.styleProfiles}
+            hideCreatedVideos={store.hideCreatedVideos}
+            creationHistory={store.creationHistory}
+            isLoadingHistory={store.isLoadingHistory}
+            onToggleHideCreated={store.toggleHideCreatedVideos}
+            onRefreshHistory={store.refreshCreationHistory}
+            onRemoveHistory={store.removeCreationHistoryItem}
+            onJumpToProject={(projectId) => {
+              store.selectProject(projectId)
+              store.setActivePage('categories')
+            }}
             crawlTasks={store.crawlTasks}
             categories={store.categories}
             isSearchingCandidates={store.isSearchingCandidates}
             isParsingUrl={store.isParsingUrl}
             candidateError={store.candidateError}
             isDemoMode={!store.isTauri}
+            onPickLocalSeeds={store.pickLocalSeedVideos}
+            onRemoveLocalSeed={store.removeLocalSeedVideo}
+            onFindSimilar={store.findSimilarYoutube}
+            onCancelSimilar={store.cancelSimilarYoutube}
+            onResetSimilar={store.resetSimilarResults}
+            onRefreshCandidateDedup={store.refreshCandidateDedup}
+            onGoSettings={() => store.setActivePage('settings')}
             onRetrySearch={store.retryLastSearch}
             onSearchKeyword={store.searchCandidates}
             onParseUrl={store.parseCandidateUrl}

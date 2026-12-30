@@ -71,10 +71,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0012_style_profile_lifecycle",
         sql: include_str!("migrations/0012_style_profile_lifecycle.sql"),
     },
+    Migration {
+        version: 13,
+        name: "0013_creation_history",
+        sql: include_str!("migrations/0013_creation_history.sql"),
+    },
 ];
 
 /// Latest schema version defined by embedded migrations.
-pub const LATEST_SCHEMA_VERSION: i64 = 12;
+pub const LATEST_SCHEMA_VERSION: i64 = 13;
 
 /// Runs all unapplied migrations inside transactions and returns the latest schema version.
 pub fn run_migrations(conn: &mut Connection) -> AppResult<i64> {
@@ -102,6 +107,11 @@ pub fn run_migrations(conn: &mut Connection) -> AppResult<i64> {
                 migration.version, migration.name
             ))
         })?;
+        if migration.version == 13 {
+            crate::creation_history::backfill_creation_history(&tx).map_err(|e| {
+                AppError::migration(format!("Migration v13 backfill failed: {e}"))
+            })?;
+        }
         tx.execute(
             "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
             rusqlite::params![migration.version, migration.name, now_iso8601()],

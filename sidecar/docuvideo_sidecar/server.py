@@ -17,11 +17,12 @@ from .lifecycle import clean_task_scratch, service_lifetime
 from .media.edl import from_request, output_to_source, source_to_output
 from .media.ffmpeg import Media
 from .models import change_model, delete_model, download_model, list_models, verify_model
-from .pipeline.cache import DiskCache
+from .pipeline.cache import ByteCache, DiskCache
 from .pipeline.export import export_package
-from .pipeline.ingest import Ingest
+from .pipeline.ingest import Ingest, search_exclusions
 from .pipeline.providers import CloudProvider, LocalHTTPProvider, RoutedProvider
 from .pipeline.script import generate_script_candidates
+from .pipeline.similar import find_similar
 from .pipeline.segment import DEFAULT_MAX_MODEL_SEGMENTS, segment_video
 from .pipeline.style import analyze_style
 from .pipeline.subtitle import FasterWhisperProvider, align_segment, srt
@@ -45,6 +46,10 @@ def operations(media, cloud=None):
     alignment_cache = DiskCache(config, "alignment")
     asr = FasterWhisperProvider(config.whisper_path, config.asr_model, config.asr_python,
                                 cache=asr_cache, models_dir=config.models_dir)
+    discovery_asr = FasterWhisperProvider(config.whisper_path, config.asr_model, config.asr_python,
+                                          cache=ByteCache(0), models_dir=config.models_dir)
+    discovery_vlm = LocalHTTPProvider(config.inference_url, config.vlm_model, timeout=80,
+                                      work_dir=config.work_dir)
     subtitle_asr = FasterWhisperProvider(config.whisper_path, config.asr_model, config.asr_python,
                                         reset_context=True, cache=asr_cache, models_dir=config.models_dir)
 
@@ -73,7 +78,8 @@ def operations(media, cloud=None):
     def search(payload, progress, cancel):
         progress("search", 5, "Searching YouTube metadata")
         return ingest.search(payload.get("query"), payload.get("limit", 10),
-                             project_id=payload.get("projectId"), cancel_event=cancel)
+                             project_id=payload.get("projectId"), cancel_event=cancel,
+                             excluded=search_exclusions(payload))
 
     def model_provider(local, payload):
         for key in ("useCloud", "allowCloudFallback"):
@@ -187,6 +193,9 @@ def operations(media, cloud=None):
         "edl.preview": preview,
         "ingest.parse": parse,
         "ingest.search": search,
+        "ingest.findSimilar": using_models(lambda p, progress, c: find_similar(
+            media, ingest, p, discovery_vlm, discovery_asr, progress, c,
+        )),
         "ingest.download": download,
         "ingest.importLocal": lambda p, _, c: ingest.import_local(
             p["path"], p["dest"], rights=p["rights"],

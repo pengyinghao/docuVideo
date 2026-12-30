@@ -49,7 +49,7 @@ class Media:
             return False
         return True
 
-    def probe(self, path, cancel_event=None):
+    def probe(self, path, cancel_event=None, *, timeout=3600):
         path = local_file(path)
         check_cancel(cancel_event)
         revision = (self.config.ffprobe, file_revision(path))
@@ -58,7 +58,7 @@ class Media:
             raw = self.run([
                 self.config.ffprobe, "-v", "error", "-protocol_whitelist", "file",
                 "-show_streams", "-show_format", "-of", "json", str(path),
-            ], cancel_event=cancel_event)
+            ], cancel_event=cancel_event, timeout=timeout)
             if revision[1] == file_revision(path):
                 self._probe_cache.put(revision, raw, cancel_event)
         info = json.loads(raw)
@@ -162,12 +162,12 @@ class Media:
             result.append(round(max(map(abs, samples[left:right]), default=0) / 32768, 5))
         return result
 
-    def jpeg_at(self, path, timestamp, cancel_event=None, *, max_edge=320):
+    def jpeg_at(self, path, timestamp, cancel_event=None, *, max_edge=320, timeout=3600):
         timestamp = seconds_to_us(timestamp) / 1e6
         frame = self.ffmpeg([
             "-ss", str(timestamp), *self.local_input(path), "-map", "0:V:0", "-frames:v", "1",
             "-vf", JPEG_SCALE.format(edge=max_edge), "-c:v", "mjpeg", "-q:v", JPEG_QUALITY, "-f", "image2pipe", "pipe:1",
-        ], cancel_event=cancel_event)
+        ], cancel_event=cancel_event, timeout=timeout)
         require(frame.startswith(b"\xff\xd8"), "No visual evidence frame at requested time",
                 "INVALID_MEDIA")
         return frame

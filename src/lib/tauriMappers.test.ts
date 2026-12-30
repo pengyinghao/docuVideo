@@ -1,14 +1,21 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  collectProjectSimilarSeeds,
+  describeSimilarMethod,
   evaluateStylePublishEligibilityClient,
+  extractCreatedHistoryFromError,
   formatAppError,
   formatBytes,
   formatExportResolutionLabel,
+  formatHistoryStatusLabel,
+  formatShortHistoryDate,
+  formatSimilarityPercent,
   formatSpeedLabel,
   formatYtQualityLabel,
   getBatchItemAvailableActions,
   isModelMissingError,
+  isSimilarSearchCancelledError,
   mapApprovalStateLabel,
   mapBatchItemStatusLabel,
   mapBatchStageLabel,
@@ -31,6 +38,7 @@ import {
   EXPORT_QUALITY_PRESET_MAP,
   parseClockDurationSec,
   parseExportResolutionValue,
+  parseExtraSimilarQueries,
   parseSpeedString,
   parseYtQualityValue,
   reasonTypeToFrontend,
@@ -1004,5 +1012,212 @@ describe('tauriMappers entity conversions', () => {
     )
     assert.equal(shortDur.canPublish, false)
     assert.ok(shortDur.blockers.some((b) => b.includes('30–90s')))
+  })
+
+  it('maps similar YouTube candidates using 0-100 similarity scores without rescaling 1 to 100', () => {
+    const mapped = mapYoutubeCandidateToItem(
+      {
+        id: 'sim12345',
+        title: 'Heavy Gearbox Rebuild',
+        durationSec: 605,
+        thumbnail: 'https://i.ytimg.com/vi/sim12345/hqdefault.jpg',
+        uploader: 'MechLab',
+        webpageUrl: 'https://www.youtube.com/watch?v=sim12345',
+        rightsStatus: 'unknown',
+        similarity: 84,
+        similarityReason: '画面均为重卡齿轮箱拆解',
+        matchedQueries: ['truck gearbox', 'diesel repair'],
+        seedIndex: 1,
+        method: 'vlm',
+        confidence: 'medium',
+      },
+      new Set()
+    )
+    assert.equal(mapped.similarity, 84)
+    assert.equal(formatSimilarityPercent(mapped.similarity), 84)
+    // CRITICAL: integer 1 from sidecar stays 1%, NEVER multiplied to 100%
+    assert.equal(formatSimilarityPercent(1), 1)
+    assert.equal(formatSimilarityPercent(0), 0)
+    assert.equal(formatSimilarityPercent(50), 50)
+    assert.equal(formatSimilarityPercent(142), 100)
+    assert.equal(formatSimilarityPercent(undefined), null)
+    assert.equal(mapped.seedIndex, 1)
+    assert.equal(mapped.method, 'vlm')
+    assert.equal(mapped.confidence, 'medium')
+    assert.equal(mapped.similarityReason, '画面均为重卡齿轮箱拆解')
+    assert.deepEqual(mapped.matchedQueries, ['truck gearbox', 'diesel repair'])
+    assert.equal(mapped.rightsStatus, 'unknown')
+
+    const lowScoreMapped = mapYoutubeCandidateToItem({
+      id: 'low12345',
+      title: 'Very Low Score',
+      durationSec: 120,
+      thumbnail: null,
+      uploader: 'Test',
+      webpageUrl: 'https://www.youtube.com/watch?v=low12345',
+      rightsStatus: 'unknown',
+      similarity: 1,
+      method: 'heuristic',
+      confidence: 'low',
+    })
+    assert.equal(lowScoreMapped.similarity, 1)
+    assert.equal(formatSimilarityPercent(lowScoreMapped.similarity), 1)
+    assert.equal(lowScoreMapped.method, 'heuristic')
+    assert.equal(lowScoreMapped.confidence, 'low')
+
+    const vlmMethod = describeSimilarMethod('vlm+search')
+    assert.equal(vlmMethod.isHeuristic, false)
+    assert.equal(vlmMethod.tone, 'default')
+
+    const heuristicMethod = describeSimilarMethod('heuristic-fallback')
+    assert.equal(heuristicMethod.isHeuristic, true)
+    assert.equal(heuristicMethod.tone, 'warning')
+
+    assert.deepEqual(parseExtraSimilarQueries('重卡, diesel repair\n重卡；overhaul'), [
+      '重卡',
+      'diesel repair',
+      'overhaul',
+    ])
+
+    assert.equal(
+      isSimilarSearchCancelledError({
+        code: 'INGEST_FAILED',
+        message: '相似视频检索已取消',
+        details: { cancelled: true },
+      }),
+      true
+    )
+    assert.equal(
+      isSimilarSearchCancelledError({
+        code: 'INGEST_RATE_LIMITED',
+        message: '429',
+      }),
+      false
+    )
+  })
+
+  it('collects deduplicated project seeds from ready/used materials, style profiles, and local paths', () => {
+    const seeds = collectProjectSimilarSeeds(
+      [
+        {
+          id: 'mat-ready',
+          title: 'Ready Material',
+          subtitle: '',
+          status: 'ready',
+          progress: 100,
+          stepIndex: 3,
+          thumbnail: '/thumb.jpg',
+          duration: '05:00',
+          filePath: '/app/data/mat1.mp4',
+        },
+        {
+          id: 'mat-queued',
+          title: 'Queued Not Ready',
+          subtitle: '',
+          status: 'queued',
+          progress: 0,
+          stepIndex: 0,
+          thumbnail: '',
+          filePath: '/app/data/mat_queued.mp4',
+        },
+        {
+          id: 'mat-no-file',
+          title: 'Ready Without File',
+          subtitle: '',
+          status: 'ready',
+          progress: 100,
+          stepIndex: 3,
+          thumbnail: '',
+        },
+        {
+          id: 'mat-used',
+          title: 'Used Material',
+          subtitle: '',
+          status: 'used',
+          progress: 100,
+          stepIndex: 3,
+          thumbnail: '',
+          filePath: '/app/data/mat2.mkv',
+        },
+      ],
+      [
+        {
+          id: 'style-1',
+          projectId: 'proj-1',
+          version: 2,
+          scores: {},
+          features: {},
+          confidence: 0.7,
+          engine: 'ffmpeg-heuristic',
+          notes: [],
+          fallbackCodes: [],
+          sourceVideos: ['/app/data/mat1.mp4', '/app/refs/style_a.mov'],
+          createdAt: '',
+        },
+      ],
+      ['/Users/demo/new_seed.mp4', '/app/refs/style_a.mov']
+    )
+
+    assert.equal(seeds.length, 4)
+    assert.deepEqual(
+      seeds.map((s) => `${s.source}:${s.filePath}`),
+      [
+        'material:/app/data/mat1.mp4',
+        'material:/app/data/mat2.mkv',
+        'style_reference:/app/refs/style_a.mov',
+        'local:/Users/demo/new_seed.mp4',
+      ]
+    )
+    assert.equal(seeds[0].materialId, 'mat-ready')
+    assert.equal(seeds[2].statusLabel, '风格参考 v2')
+  })
+
+  it('extracts creation history from DUPLICATE_ASSET errors and enforces 8-query cap', () => {
+    const parsed = parseExtraSimilarQueries('q1, q2, q3, q4, q5, q6, q7, q8, q9, q10')
+    assert.equal(parsed.length, 8)
+    assert.deepEqual(parsed, ['q1', 'q2', 'q3', 'q4', 'q5', 'q6', 'q7', 'q8'])
+
+    assert.equal(formatHistoryStatusLabel('exported'), '已导出成片')
+    assert.equal(formatHistoryStatusLabel('discarded'), '已废弃来源')
+    assert.equal(formatHistoryStatusLabel('used'), '已编辑使用')
+    assert.equal(formatShortHistoryDate('2026-12-30T10:15:00Z'), '2026-12-30')
+
+    const match = extractCreatedHistoryFromError({
+      code: 'DUPLICATE_ASSET',
+      message: '该视频已做过',
+      details: {
+        reason: 'creation_history',
+        history: {
+          historyId: 'hist-123',
+          sourceKind: 'youtube',
+          videoId: 'simHist0001',
+          canonicalUrl: 'https://www.youtube.com/watch?v=simHist0001',
+          title: 'Truck Rebuild',
+          status: 'exported',
+          lastProjectId: 'proj-batie',
+          lastProjectName: '巴铁维修号',
+          lastUsedAt: '2026-12-30T10:15:00Z',
+          exportCount: 2,
+          lastExportPath: '/exports/pkg-1',
+        },
+      },
+    })
+    assert.ok(match)
+    assert.equal(match?.videoId, 'simHist0001')
+    assert.equal(match?.exportCount, 2)
+    assert.equal(match?.lastProjectName, '巴铁维修号')
+
+    assert.equal(
+      extractCreatedHistoryFromError({ code: 'NOT_FOUND', message: 'missing' }),
+      null
+    )
+    assert.equal(
+      extractCreatedHistoryFromError({
+        code: 'DUPLICATE_ASSET',
+        message: 'fingerprint dup',
+        details: { reason: 'fingerprint' },
+      }),
+      null
+    )
   })
 })

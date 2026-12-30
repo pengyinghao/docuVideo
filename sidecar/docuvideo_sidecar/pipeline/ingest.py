@@ -61,6 +61,15 @@ def canonical_url(url):
     return f"https://www.youtube.com/watch?v={video_id}"
 
 
+def search_exclusions(payload):
+    ids, urls = payload.get("excludeIds", []), payload.get("excludeUrls", [])
+    require(isinstance(ids, list) and all(isinstance(item, str)
+            and re.fullmatch(r"[A-Za-z0-9_-]{11}", item) for item in ids),
+            "excludeIds must be an array of YouTube video IDs")
+    require(isinstance(urls, list), "excludeUrls must be an array of YouTube URLs")
+    return frozenset(ids) | frozenset(canonical_url(url).rsplit("=", 1)[1] for url in urls)
+
+
 def fingerprint(path, cancel_event=None):
     check_cancel(cancel_event)
     path = Path(path)
@@ -199,18 +208,20 @@ class Ingest:
             require(total <= self.file_limit, "Video exceeds the acquisition size limit", "INGEST_SIZE_LIMIT")
 
 
-    def search(self, query, limit=10, *, project_id=None, cancel_event=None):
+    def search(self, query, limit=10, *, project_id=None, cancel_event=None,
+               excluded=frozenset(), timeout=30):
         require(isinstance(query, str) and 0 < len(query.strip()) <= 200
                 and all(char.isprintable() for char in query.strip()), "Invalid search query")
         require(type(limit) is int and 1 <= limit <= 20, "limit must be an integer from 1 to 20")
         if project_id is not None:
             validate_id(project_id, "projectId")
         try:
-            raw = self._run(f"ytsearch{limit}:{query.strip()}", [
+            recall_limit = limit + min(20, len(excluded))
+            raw = self._run(f"ytsearch{recall_limit}:{query.strip()}", [
                 "--yes-playlist", "--simulate", "--flat-playlist",
                 "--print", "%(.{id,title,duration,thumbnail,channel,uploader})j",
-            ], cancel_event, timeout=30)
-            candidates, seen = [], set()
+            ], cancel_event, timeout=timeout)
+            candidates, seen, filtered = [], set(), []
             for line in raw.splitlines():
                 entry = json.loads(line)
                 if not isinstance(entry, dict):
@@ -221,6 +232,11 @@ class Ingest:
                 if identifier in seen:
                     continue
                 seen.add(identifier)
+                if identifier in excluded:
+                    filtered.append(identifier)
+                    continue
+                if len(candidates) == limit:
+                    continue
                 title = entry.get("title")
                 uploader = entry.get("uploader") or entry.get("channel")
                 duration = entry.get("duration")
@@ -235,7 +251,7 @@ class Ingest:
                     "webpageUrl": f"https://www.youtube.com/watch?v={identifier}",
                     "rightsStatus": "unknown",
                 })
-                if len(candidates) == limit:
+                if len(candidates) == limit and not excluded:
                     break
         except ValueError as exc:
             raise classify("") from exc
@@ -243,7 +259,10 @@ class Ingest:
             if exc.code == "INGEST_LOGIN_REQUIRED":
                 raise classify("unavailable") from exc
             raise
-        return {"candidates": candidates}
+        result = {"candidates": candidates}
+        if excluded:
+            result.update(excludedCount=len(filtered), excludedIds=filtered)
+        return result
 
     def download(self, url, dest, progress_cb=None, cancel_event=None, *, rights,
                  known_fingerprints=(), known_source_ids=(), resume_identity=None,

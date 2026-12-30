@@ -4,25 +4,41 @@ import {
   Clock,
   Eye,
   Flame,
+  Info,
   Loader2,
   Plus,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
+  Tag,
   Tv,
 } from 'lucide-react'
-import { Badge, Button, Card } from '@/components/ui'
+import { Badge, Button, Card, Progress } from '@/components/ui'
 import { MediaThumb } from '@/components/shared/MediaThumb'
+import {
+  describeSimilarMethod,
+  formatDurationMmSs,
+  formatHistoryStatusLabel,
+  formatShortHistoryDate,
+  formatSimilarityPercent,
+} from '@/lib/tauriMappers'
+import type { SimilarSearchResult } from '@/lib/tauriBindings'
 import type { CandidateVideoItem } from '@/types/app'
 
 interface CandidateVideoCardProps {
   candidates: CandidateVideoItem[]
   loading?: boolean
   errorMessage?: string | null
+  mode?: 'similar' | 'manual'
+  similarResult?: SimilarSearchResult | null
   onRetry?: () => void
   onRefresh: () => void
   onAddToPool: (candidateId: string) => void
   onSwitchToPool: () => void
+  onResetSimilar?: () => void
+  onShowCreatedCandidates?: () => void
 }
 
 function rightsBadge(status: CandidateVideoItem['rightsStatus']) {
@@ -50,26 +66,99 @@ function rightsBadge(status: CandidateVideoItem['rightsStatus']) {
   )
 }
 
+function similarityTone(pct: number, isHeuristic: boolean) {
+  if (isHeuristic) {
+    return {
+      badge: 'warning' as const,
+      indicator: 'bg-[#d98a22]',
+      track: 'bg-[#f8ebd5]',
+    }
+  }
+  if (pct >= 75) {
+    return {
+      badge: 'default' as const,
+      indicator: 'bg-[#0e9f8a]',
+      track: 'bg-[#dceee6]',
+    }
+  }
+  if (pct >= 45) {
+    return {
+      badge: 'neutral' as const,
+      indicator: 'bg-[#3b82a6]',
+      track: 'bg-[#e3eef4]',
+    }
+  }
+  return {
+    badge: 'warning' as const,
+    indicator: 'bg-[#d98a22]',
+    track: 'bg-[#f8ebd5]',
+  }
+}
+
 export function CandidateVideoCard({
   candidates,
   loading = false,
   errorMessage = null,
+  mode = 'manual',
+  similarResult = null,
   onRetry,
   onRefresh,
   onAddToPool,
   onSwitchToPool,
+  onResetSimilar,
+  onShowCreatedCandidates,
 }: CandidateVideoCardProps) {
+  const isSimilarMode = mode === 'similar'
+  const methodMeta = similarResult ? describeSimilarMethod(similarResult.method) : null
+  const usedFallbackBanner = Boolean(similarResult?.usedFallback || methodMeta?.isHeuristic)
+  const seedReferences =
+    similarResult && similarResult.references && similarResult.references.length > 0
+      ? similarResult.references
+      : similarResult?.reference
+        ? [similarResult.reference]
+        : []
+
   return (
     <Card className="p-5">
-      <div className="mb-3.5 flex items-center justify-between">
-        <div className="flex items-center gap-2 text-base font-bold text-[#173342]">
-          <Flame className="h-4 w-4 fill-[#ea6a35] text-[#ea6a35]" />
-          <span>候选长视频区</span>
+      <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2 text-base font-bold text-[#173342]">
+          {isSimilarMode ? (
+            <Sparkles className="h-4 w-4 text-[#0e9f8a]" />
+          ) : (
+            <Flame className="h-4 w-4 fill-[#ea6a35] text-[#ea6a35]" />
+          )}
+          <span>{isSimilarMode ? '相似视频推荐结果' : '候选长视频区'}</span>
           <Badge variant="neutral" className="tabular-nums">
             {candidates.length} 条
           </Badge>
+          {methodMeta && (
+            <Badge variant={methodMeta.tone} className="text-[11px]">
+              {methodMeta.label}
+            </Badge>
+          )}
         </div>
         <div className="flex items-center gap-3 text-xs text-[#617981]">
+          {isSimilarMode && onRetry && similarResult && (
+            <button
+              type="button"
+              onClick={onRetry}
+              disabled={loading}
+              className="inline-flex cursor-pointer items-center gap-1 font-medium text-[#46616e] hover:text-[#0e9f8a] disabled:opacity-50"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              再次推荐
+            </button>
+          )}
+          {isSimilarMode && onResetSimilar && similarResult && (
+            <button
+              type="button"
+              onClick={onResetSimilar}
+              disabled={loading}
+              className="inline-flex cursor-pointer items-center gap-1 font-medium text-[#46616e] hover:text-[#0e9f8a] disabled:opacity-50"
+            >
+              重新选择
+            </button>
+          )}
           <button
             type="button"
             onClick={onRefresh}
@@ -77,10 +166,133 @@ export function CandidateVideoCard({
             className="inline-flex cursor-pointer items-center gap-1 font-medium text-[#46616e] hover:text-[#0e9f8a] disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            刷新候选
+            刷新去重状态
           </button>
         </div>
       </div>
+
+      {/* Similar Search Context Summary: seeds, frames, generated queries, method notes */}
+      {isSimilarMode && similarResult && (
+        <div className="mb-4 space-y-3 rounded-2xl border border-[#e0efe8] bg-[#f7fcfa] p-3.5">
+          {usedFallbackBanner && methodMeta && (
+            <div className="flex items-start gap-2 rounded-xl border border-[#f2d69f] bg-[#fffaf0] px-3 py-2 text-xs text-[#7c4d03]">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#c97e0a]" />
+              <span>
+                {methodMeta.isHeuristic
+                  ? methodMeta.hint
+                  : '本次推荐部分结果使用了降级/启发式评分（confidence=low），请结合候选画面与标题复核。'}
+              </span>
+            </div>
+          )}
+
+          {seedReferences.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-semibold text-[#46616e]">
+                本次参考种子（{seedReferences.length} 条）
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {seedReferences.map((refItem, idx) => {
+                  const thumb = refItem.thumbnail || refItem.framePaths?.[0] || ''
+                  return (
+                    <div
+                      key={`${refItem.path ?? refItem.title ?? 'ref'}-${idx}`}
+                      className="flex max-w-[320px] items-center gap-2 rounded-xl border border-[#dcece5] bg-white px-2.5 py-1.5 text-xs"
+                    >
+                      <MediaThumb
+                        src={thumb}
+                        alt={refItem.title ?? `种子 ${idx + 1}`}
+                        className="h-9 w-14 rounded-md object-cover"
+                        placeholderClassName="from-[#1b333f] to-[#12242d] text-white/45"
+                        iconClassName="h-3.5 w-3.5"
+                      />
+                      <div className="min-w-0">
+                        <div className="truncate font-semibold text-[#173342]">
+                          {refItem.title || `种子视频 #${idx + 1}`}
+                        </div>
+                        <div className="flex items-center gap-2 text-[10px] text-[#617981] tabular-nums">
+                          {typeof refItem.durationSec === 'number' && refItem.durationSec > 0 && (
+                            <span>{formatDurationMmSs(refItem.durationSec)}</span>
+                          )}
+                          {refItem.summary && (
+                            <span className="truncate" title={refItem.summary}>
+                              {refItem.summary}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+
+          {similarResult.reference.framePaths &&
+            similarResult.reference.framePaths.length > 1 && (
+              <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
+                {similarResult.reference.framePaths.slice(0, 4).map((fp, i) => (
+                  <MediaThumb
+                    key={`${fp}-${i}`}
+                    src={fp}
+                    alt={`参考关键帧 ${i + 1}`}
+                    className="h-14 w-24 shrink-0 rounded-lg border border-[#d6ebe2] object-cover"
+                    placeholderClassName="from-[#1b333f] to-[#12242d] text-white/45"
+                    iconClassName="h-4 w-4"
+                  />
+                ))}
+              </div>
+            )}
+
+          {similarResult.queries.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="inline-flex items-center gap-1 font-semibold text-[#46616e]">
+                <Tag className="h-3 w-3 text-[#0e9f8a]" />
+                生成检索词：
+              </span>
+              {similarResult.queries.map((q) => (
+                <span
+                  key={q}
+                  className="rounded-full border border-[#cce6dc] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#0b6b5c]"
+                >
+                  {q}
+                </span>
+              ))}
+            </div>
+          )}
+
+          {similarResult.notes.length > 0 && (
+            <div className="flex items-start gap-1.5 text-[11px] text-[#5a7280]">
+              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#0e9f8a]" />
+              <div className="space-y-0.5">
+                {similarResult.notes.map((note, idx) => (
+                  <div key={`${idx}-${note.slice(0, 12)}`}>{note}</div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {typeof similarResult.filteredCreatedCount === 'number' &&
+            similarResult.filteredCreatedCount > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#cce6dc] bg-white px-3 py-1.5 text-[11px] text-[#35515e]">
+                <span className="inline-flex items-center gap-1.5 tabular-nums">
+                  <CheckCircle2 className="h-3.5 w-3.5 text-[#0e9f8a]" />
+                  <span>
+                    已自动过滤 <strong>{similarResult.filteredCreatedCount}</strong> 条已做过的视频
+                  </span>
+                </span>
+                {onShowCreatedCandidates && (
+                  <button
+                    type="button"
+                    onClick={onShowCreatedCandidates}
+                    className="cursor-pointer font-medium text-[#0e9f8a] hover:underline"
+                  >
+                    显示已做过并重新推荐
+                  </button>
+                )}
+              </div>
+            )}
+        </div>
+      )}
 
       {errorMessage && (
         <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#f2c6c6] bg-[#fff5f5] px-3.5 py-2.5 text-xs text-[#b33838]">
@@ -99,92 +311,194 @@ export function CandidateVideoCard({
       {loading && candidates.length === 0 ? (
         <div className="flex flex-col items-center justify-center gap-2 py-12 text-sm text-[#5a7280]">
           <Loader2 className="h-6 w-6 animate-spin text-[#0e9f8a]" />
-          <span>正在通过本地 sidecar / yt-dlp 检索候选视频...</span>
+          <span>
+            {isSimilarMode
+              ? '正在理解项目种子视频并从 YouTube 检索相似候选…'
+              : '正在通过本地 sidecar / yt-dlp 检索候选视频...'}
+          </span>
         </div>
       ) : candidates.length === 0 ? (
         <div className="flex flex-col items-center justify-center gap-1.5 rounded-2xl border border-dashed border-[#cde2d8] bg-[#f8fcfa] py-12 text-center">
-          <div className="text-sm font-semibold text-[#173342]">暂无候选视频</div>
-          <p className="text-xs text-[#617981]">
-            输入关键词搜索 YouTube 或粘贴视频 URL 解析，发现结果将显示在此处。
+          <div className="text-sm font-semibold text-[#173342]">
+            {isSimilarMode
+              ? similarResult
+                ? '未找到匹配的相似 YouTube 视频'
+                : '尚未生成相似推荐'
+              : '暂无候选视频'}
+          </div>
+          <p className="max-w-md text-xs text-[#617981]">
+            {isSimilarMode
+              ? similarResult
+                ? '可尝试调整选中的种子视频、在高级设置中补充附加关键词，或增加返回数量后重试。'
+                : '在上方勾选 1–5 条项目视频（或上传本地参考视频），点击「从项目视频发现相似」即可自动推荐。'
+              : '输入关键词搜索 YouTube 或粘贴视频 URL 解析，发现结果将显示在此处。'}
           </p>
         </div>
       ) : (
         <div className="space-y-3">
-          {candidates.map((item) => (
-            <div
-              key={item.id}
-              className="flex flex-col gap-4 rounded-2xl border border-[#e5f1eb] bg-[#fbfefd] p-3.5 md:flex-row md:items-center"
-            >
-              <div className="relative aspect-video w-full shrink-0 overflow-hidden rounded-xl bg-[#162730] md:w-[228px]">
-                <MediaThumb
-                  src={item.thumbnail}
-                  alt={item.title}
-                  className="h-full w-full object-cover"
-                  placeholderClassName="from-[#172f3b] to-[#10222c] text-white/45"
-                  iconClassName="h-7 w-7"
-                />
-                <span className="absolute bottom-2 right-2 rounded-md bg-black/75 px-2 py-0.5 text-[11px] font-semibold text-white tabular-nums">
-                  {item.duration}
-                </span>
-                {item.isDemo && (
-                  <span className="absolute left-2 top-2 rounded-md bg-[#b45309]/85 px-1.5 py-0.5 text-[10px] font-medium text-white">
-                    演示
-                  </span>
-                )}
-              </div>
+          {candidates.map((item) => {
+            const simPct = formatSimilarityPercent(item.similarity)
+            const candIsHeuristic =
+              item.method === 'heuristic' ||
+              item.confidence === 'low' ||
+              Boolean(methodMeta?.isHeuristic)
+            const tone =
+              simPct !== null ? similarityTone(simPct, candIsHeuristic) : null
+            const matchedSeed =
+              typeof item.seedIndex === 'number' && seedReferences[item.seedIndex]
+                ? seedReferences[item.seedIndex]
+                : null
 
-              <div className="min-w-0 flex-1 space-y-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="text-base font-bold leading-snug text-[#173342]">{item.title}</h3>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-3 text-xs text-[#5a7280] tabular-nums">
-                  <span className="font-medium text-[#35515e]">{item.channel}</span>
-                  <span className="inline-flex items-center gap-1">
-                    <Clock className="h-3.5 w-3.5 text-[#7a929e]" />
+            return (
+              <div
+                key={item.id}
+                className="flex flex-col gap-4 rounded-2xl border border-[#e5f1eb] bg-[#fbfefd] p-3.5 md:flex-row md:items-center"
+              >
+                <div className="relative aspect-video w-full shrink-0 overflow-hidden rounded-xl bg-[#162730] md:w-[228px]">
+                  <MediaThumb
+                    src={item.thumbnail}
+                    alt={item.title}
+                    className="h-full w-full object-cover"
+                    placeholderClassName="from-[#172f3b] to-[#10222c] text-white/45"
+                    iconClassName="h-7 w-7"
+                  />
+                  <span className="absolute bottom-2 right-2 rounded-md bg-black/75 px-2 py-0.5 text-[11px] font-semibold text-white tabular-nums">
                     {item.duration}
                   </span>
-                  <span className="inline-flex items-center gap-1">
-                    <Eye className="h-3.5 w-3.5 text-[#7a929e]" />
-                    {item.viewsLabel}
-                  </span>
-                  <span className="inline-flex items-center gap-1">
-                    <Tv className="h-3.5 w-3.5 text-[#7a929e]" />
-                    {item.resolution}
-                  </span>
-                  {rightsBadge(item.rightsStatus)}
+                  {item.isDemo && (
+                    <span className="absolute left-2 top-2 rounded-md bg-[#b45309]/85 px-1.5 py-0.5 text-[10px] font-medium text-white">
+                      演示
+                    </span>
+                  )}
                 </div>
 
-                <p className="break-all text-xs leading-relaxed text-[#617981]">{item.summary}</p>
-
-                {item.dedupHint && (
-                  <div className="inline-flex items-center gap-1.5 rounded-lg bg-[#eef8f4] px-2.5 py-1 text-[11px] text-[#0b6b5c]">
-                    <CheckCircle2 className="h-3 w-3 shrink-0 text-[#0e9f8a]" />
-                    <span>去重提示：{item.dedupHint}</span>
+                <div className="min-w-0 flex-1 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-base font-bold leading-snug text-[#173342]">
+                      {item.title}
+                    </h3>
+                    {simPct !== null && tone && (
+                      <div className="flex items-center gap-2">
+                        <Badge variant={tone.badge} className="tabular-nums">
+                          {candIsHeuristic ? '启发式估算' : '相似度'} {simPct}%
+                        </Badge>
+                        {item.confidence === 'low' && (
+                          <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                            低置信
+                          </Badge>
+                        )}
+                        <div className="hidden w-16 sm:block">
+                          <Progress
+                            value={simPct}
+                            aria-label={`相似度 ${simPct}%`}
+                            trackClassName={`h-1.5 ${tone.track}`}
+                            indicatorClassName={tone.indicator}
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
 
-              <div className="flex shrink-0 flex-col gap-2 md:items-end">
-                {item.addedToPool ? (
-                  <>
-                    <Badge variant="default" className="gap-1 px-3 py-1">
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      已加入素材池
-                    </Badge>
-                    <Button variant="outline" size="sm" onClick={onSwitchToPool}>
-                      前往素材池查看
+                  <div className="flex flex-wrap items-center gap-3 text-xs text-[#5a7280] tabular-nums">
+                    <span className="font-medium text-[#35515e]">{item.channel}</span>
+                    <span className="inline-flex items-center gap-1">
+                      <Clock className="h-3.5 w-3.5 text-[#7a929e]" />
+                      {item.duration}
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <Eye className="h-3.5 w-3.5 text-[#7a929e]" />
+                      {item.viewsLabel}
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <Tv className="h-3.5 w-3.5 text-[#7a929e]" />
+                      {item.resolution}
+                    </span>
+                    {rightsBadge(item.rightsStatus)}
+                  </div>
+
+                  {item.similarityReason && (
+                    <p className="text-xs font-medium leading-relaxed text-[#2c5360]">
+                      相似理由：{item.similarityReason}
+                      {matchedSeed && (
+                        <span className="ml-2 text-[11px] font-normal text-[#617981]">
+                          （最接近种子 #{(item.seedIndex ?? 0) + 1}：{matchedSeed.title || '参考视频'}）
+                        </span>
+                      )}
+                    </p>
+                  )}
+
+                  {item.matchedQueries && item.matchedQueries.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#5a7280]">
+                      <span>命中词：</span>
+                      {item.matchedQueries.map((mq) => (
+                        <span
+                          key={mq}
+                          className="rounded-md bg-[#ecf7f3] px-2 py-0.5 text-[10px] font-medium text-[#0b6b5c]"
+                        >
+                          {mq}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  <p className="break-all text-xs leading-relaxed text-[#617981]">
+                    {item.summary}
+                  </p>
+
+                  {item.createdHistory && (
+                    <div className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-[#f2d69f] bg-[#fffaf0] px-2.5 py-1 text-[11px] text-[#7c4d03] tabular-nums">
+                      <AlertTriangle className="h-3 w-3 shrink-0 text-[#c97e0a]" />
+                      <span className="font-semibold">
+                        已做过 · {formatHistoryStatusLabel(item.createdHistory.status)}
+                      </span>
+                      <span>
+                        项目：{item.createdHistory.lastProjectName || item.createdHistory.lastProjectId || '未知'}
+                      </span>
+                      <span>时间：{formatShortHistoryDate(item.createdHistory.lastUsedAt)}</span>
+                      {item.createdHistory.exportCount > 0 && (
+                        <span>导出 {item.createdHistory.exportCount} 次</span>
+                      )}
+                    </div>
+                  )}
+
+                  {item.dedupHint && (
+                    <div className="inline-flex items-center gap-1.5 rounded-lg bg-[#eef8f4] px-2.5 py-1 text-[11px] text-[#0b6b5c]">
+                      <CheckCircle2 className="h-3 w-3 shrink-0 text-[#0e9f8a]" />
+                      <span>去重提示：{item.dedupHint}</span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex shrink-0 flex-col gap-2 md:items-end">
+                  {item.addedToPool ? (
+                    <>
+                      <Badge variant="default" className="gap-1 px-3 py-1">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        已加入素材池
+                      </Badge>
+                      <Button variant="outline" size="sm" onClick={onSwitchToPool}>
+                        前往素材池查看
+                      </Button>
+                    </>
+                  ) : item.createdHistory ? (
+                    <Button
+                      variant="outline"
+                      onClick={() => onAddToPool(item.id)}
+                      className="min-w-[136px] border-[#e2c288] text-[#7c4d03] hover:bg-[#fff6e5]"
+                    >
+                      <Plus className="h-4 w-4" />
+                      再次加入（已做过）
                     </Button>
-                  </>
-                ) : (
-                  <Button onClick={() => onAddToPool(item.id)} className="min-w-[136px]">
-                    <Plus className="h-4 w-4" />
-                    加入素材池
-                  </Button>
-                )}
+                  ) : (
+                    <Button onClick={() => onAddToPool(item.id)} className="min-w-[136px]">
+                      <Plus className="h-4 w-4" />
+                      加入素材池
+                    </Button>
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            )
+          })}
         </div>
       )}
     </Card>

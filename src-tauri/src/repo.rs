@@ -8,15 +8,15 @@ use crate::error::{AppError, AppResult};
 use crate::models::{
     evaluate_style_publish_eligibility, AddMaterialInput, AppSettings, BatchEpisodeCheck,
     BatchItem, BatchItemStatus, BatchStage, BatchSummary, BudgetState, Category,
-    CreateCategoryInput, CreateEpisodeInput, CreateProjectInput, CreateTaskInput, EditSummary,
-    Episode, EpisodeStatus, ExportPlaceholderResult, ExportRecord, ExportResultCallback, Material,
-    MaterialResultCallback, MaterialStatus, Project, PublishMetadataInput, PublishStatus,
-    QueueEpisodesInput, QueueState, ReasonType, RetryCrawlResult, RightsStatus, ScriptLine,
-    SegmentStatus, SegmentSnapshotInput, SplitSegmentResult, StartupRecoveryReport,
-    StyleManualScores, StyleProfile, StyleProfileStatus, TaskBudgetState, TaskKind, TaskRecord,
-    TaskStatus, UpdateCategoryInput, UpdateEpisodeInput, UpdateExportMetadataInput,
-    UpdateMaterialMetadataInput, UpdateMaterialStatusInput, VoicePreset, WorkbenchSegment,
-    WorkbenchSummary,
+    CreateCategoryInput, CreateEpisodeInput, CreateProjectInput, CreateTaskInput,
+    CreationHistoryMatch, CreationHistoryRecord, EditSummary, Episode, EpisodeStatus,
+    ExportPlaceholderResult, ExportRecord, ExportResultCallback, Material, MaterialResultCallback,
+    MaterialStatus, Project, PublishMetadataInput, PublishStatus, QueueEpisodesInput, QueueState,
+    ReasonType, RetryCrawlResult, RightsStatus, ScriptLine, SegmentStatus, SegmentSnapshotInput,
+    SplitSegmentResult, StartupRecoveryReport, StyleManualScores, StyleProfile,
+    StyleProfileStatus, TaskBudgetState, TaskKind, TaskRecord, TaskStatus, UpdateCategoryInput,
+    UpdateEpisodeInput, UpdateExportMetadataInput, UpdateMaterialMetadataInput,
+    UpdateMaterialStatusInput, VoicePreset, WorkbenchSegment, WorkbenchSummary,
 };
 use crate::state_machine::{
     count_script_chars, detect_de_ai_flags, validate_export_result_status,
@@ -1881,6 +1881,17 @@ impl Repository {
     }
 
     pub fn add_material_to_pool(&self, input: AddMaterialInput) -> AppResult<Material> {
+        self.add_material_to_pool_with_options(input, false)
+    }
+
+    /// Adds a material to the pool after checking cross-project `creation_history`.
+    /// When `force` is `false` and the source already exists in `creation_history`,
+    /// returns `DUPLICATE_ASSET` with `details.reason = "creation_history"` and `details.history`.
+    pub fn add_material_to_pool_with_options(
+        &self,
+        input: AddMaterialInput,
+        force: bool,
+    ) -> AppResult<Material> {
         let title = input.title.trim();
         if title.is_empty() {
             return Err(AppError::validation("Material title cannot be empty"));
@@ -1897,6 +1908,33 @@ impl Repository {
             let ep = self.get_episode(eid)?;
             if ep.project_id != input.project_id {
                 return Err(AppError::validation("所选集数不属于当前项目"));
+            }
+        }
+
+        if !force {
+            if let Some(hit) = self.find_creation_history_for_source(
+                &input.source_url,
+                input.file_path.as_deref(),
+                None,
+            )? {
+                let proj_label = hit
+                    .last_project_name
+                    .as_deref()
+                    .or(hit.last_project_id.as_deref())
+                    .unwrap_or("未知项目");
+                let export_part = hit
+                    .last_export_path
+                    .as_deref()
+                    .map(|p| format!("，最近导出：{p}"))
+                    .unwrap_or_default();
+                let msg = format!(
+                    "该视频已做过（项目：{proj_label}，最近使用：{}，状态：{}，地址：{}{}）",
+                    hit.last_used_at, hit.status, hit.canonical_url, export_part
+                );
+                return Err(AppError::duplicate_asset(msg).with_details(serde_json::json!({
+                    "reason": "creation_history",
+                    "history": hit,
+                })));
             }
         }
 
@@ -2060,6 +2098,36 @@ impl Repository {
                 input.material_id
             ],
         )?;
+        if matches!(input.status, MaterialStatus::Used | MaterialStatus::Discarded) {
+            let _ = crate::creation_history::upsert_history_conn(
+                &conn,
+                crate::creation_history::UpsertHistoryArgs {
+                    source_url: &existing.source_url,
+                    file_path: existing.file_path.as_deref(),
+                    title: &existing.title,
+                    duration_sec: existing.duration_sec,
+                    thumbnail: &existing.thumbnail,
+                    raw_fingerprint: existing.raw_fingerprint.as_deref(),
+                    published_fingerprint: existing
+                        .published_fingerprint
+                        .as_deref()
+                        .or(existing.fingerprint.as_deref()),
+                    project_id: Some(&existing.project_id),
+                    episode_id: existing.episode_id.as_deref(),
+                    material_id: Some(&existing.id),
+                    used_at: &now,
+                    status: if input.status == MaterialStatus::Discarded {
+                        "discarded"
+                    } else {
+                        "used"
+                    },
+                    export_id: None,
+                    export_path: None,
+                    increment_export: false,
+                    notes: None,
+                },
+            );
+        }
         drop(conn);
 
         self.get_material(&input.material_id)
@@ -4848,6 +4916,39 @@ impl Repository {
             "UPDATE exports SET status = ?1, package_path = ?2, metadata_json = ?3, task_id = COALESCE(task_id, ?4) WHERE id = ?5",
             params![status, package_path, meta_json, cb.task_id, export_id],
         )?;
+        if status == "completed" {
+            let is_placeholder = merged_meta
+                .get("isPlaceholder")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !is_placeholder {
+                let now = now_iso8601();
+                let _ = crate::creation_history::upsert_history_conn(
+                    &conn,
+                    crate::creation_history::UpsertHistoryArgs {
+                        source_url: &mat.source_url,
+                        file_path: mat.file_path.as_deref(),
+                        title: &mat.title,
+                        duration_sec: mat.duration_sec,
+                        thumbnail: &mat.thumbnail,
+                        raw_fingerprint: mat.raw_fingerprint.as_deref(),
+                        published_fingerprint: mat
+                            .published_fingerprint
+                            .as_deref()
+                            .or(mat.fingerprint.as_deref()),
+                        project_id: Some(&existing.project_id),
+                        episode_id: mat.episode_id.as_deref(),
+                        material_id: Some(&mat.id),
+                        used_at: &now,
+                        status: "exported",
+                        export_id: Some(export_id),
+                        export_path: Some(&package_path),
+                        increment_export: true,
+                        notes: None,
+                    },
+                );
+            }
+        }
         drop(conn);
 
         self.get_export(export_id)
@@ -5414,6 +5515,230 @@ impl Repository {
             .query_row(&sql, params![project_id], map_style_profile)
             .optional()?;
         Ok(row)
+    }
+
+    // -----------------------------------------------------------------------
+    // Cross-project Creation History (migration v13)
+    // -----------------------------------------------------------------------
+
+    pub fn set_hide_created_videos(&self, enabled: bool) -> AppResult<AppSettings> {
+        let mut settings = self.get_settings()?;
+        settings.hide_created_videos = enabled;
+        self.update_settings(settings)
+    }
+
+    pub fn list_creation_history(
+        &self,
+        search: Option<&str>,
+        status: Option<&str>,
+        project_id: Option<&str>,
+        limit: Option<u32>,
+    ) -> AppResult<Vec<CreationHistoryRecord>> {
+        let conn = self.db.lock()?;
+        let effective_limit = limit.unwrap_or(200).clamp(1, 500) as i64;
+        let search_like = search
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{s}%"));
+        let status_filter = status
+            .map(str::trim)
+            .filter(|s| matches!(*s, "used" | "exported" | "discarded"));
+        let proj_filter = project_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let mut stmt = conn.prepare(
+            "SELECT h.id, h.source_kind, h.video_id, h.canonical_url, h.title, h.duration_sec,
+                    h.thumbnail, h.raw_fingerprint, h.published_fingerprint,
+                    h.first_project_id, fp.name,
+                    h.last_project_id, lp.name,
+                    h.last_episode_id, h.last_material_id,
+                    h.first_used_at, h.last_used_at, h.export_count,
+                    h.last_export_id, h.last_export_path, h.status, h.notes,
+                    h.created_at, h.updated_at
+             FROM creation_history h
+             LEFT JOIN projects fp ON fp.id = h.first_project_id
+             LEFT JOIN projects lp ON lp.id = h.last_project_id
+             WHERE (?1 IS NULL OR h.status = ?1)
+               AND (?2 IS NULL OR h.last_project_id = ?2 OR h.first_project_id = ?2)
+               AND (?3 IS NULL OR h.title LIKE ?3 OR h.canonical_url LIKE ?3 OR COALESCE(h.video_id, '') LIKE ?3 OR COALESCE(h.last_export_path, '') LIKE ?3)
+             ORDER BY h.last_used_at DESC, h.updated_at DESC
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![status_filter, proj_filter, search_like, effective_limit],
+            |row| {
+                Ok(CreationHistoryRecord {
+                    id: row.get(0)?,
+                    source_kind: row.get(1)?,
+                    video_id: row.get(2)?,
+                    canonical_url: row.get(3)?,
+                    title: row.get(4)?,
+                    duration_sec: row.get(5)?,
+                    thumbnail: row.get(6)?,
+                    raw_fingerprint: row.get(7)?,
+                    published_fingerprint: row.get(8)?,
+                    first_project_id: row.get(9)?,
+                    first_project_name: row.get(10)?,
+                    last_project_id: row.get(11)?,
+                    last_project_name: row.get(12)?,
+                    last_episode_id: row.get(13)?,
+                    last_material_id: row.get(14)?,
+                    first_used_at: row.get(15)?,
+                    last_used_at: row.get(16)?,
+                    export_count: row.get(17)?,
+                    last_export_id: row.get(18)?,
+                    last_export_path: row.get(19)?,
+                    status: row.get(20)?,
+                    notes: row.get(21)?,
+                    created_at: row.get(22)?,
+                    updated_at: row.get(23)?,
+                })
+            },
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn remove_creation_history(&self, id: &str) -> AppResult<()> {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::validation("历史记录 ID 不能为空"));
+        }
+        let conn = self.db.lock()?;
+        let affected = conn.execute("DELETE FROM creation_history WHERE id = ?1", params![trimmed])?;
+        if affected == 0 {
+            return Err(AppError::not_found("creation_history", trimmed));
+        }
+        Ok(())
+    }
+
+    pub fn find_creation_history_for_source(
+        &self,
+        source_url: &str,
+        file_path: Option<&str>,
+        published_fingerprint: Option<&str>,
+    ) -> AppResult<Option<CreationHistoryMatch>> {
+        let ident = crate::creation_history::normalize_source_identity(source_url, file_path);
+        let conn = self.db.lock()?;
+
+        let map_row = |row: &Row<'_>| -> rusqlite::Result<CreationHistoryMatch> {
+            Ok(CreationHistoryMatch {
+                history_id: row.get(0)?,
+                source_kind: row.get(1)?,
+                video_id: row.get(2)?,
+                canonical_url: row.get(3)?,
+                title: row.get(4)?,
+                status: row.get(5)?,
+                last_project_id: row.get(6)?,
+                last_project_name: row.get(7)?,
+                last_used_at: row.get(8)?,
+                export_count: row.get(9)?,
+                last_export_path: row.get(10)?,
+            })
+        };
+
+        if let Some(ref vid) = ident.video_id {
+            if let Some(hit) = conn
+                .query_row(
+                    "SELECT h.id, h.source_kind, h.video_id, h.canonical_url, h.title, h.status,
+                            h.last_project_id, p.name, h.last_used_at, h.export_count, h.last_export_path
+                     FROM creation_history h
+                     LEFT JOIN projects p ON p.id = h.last_project_id
+                     WHERE h.source_kind = ?1 AND h.video_id = ?2
+                     LIMIT 1",
+                    params![ident.source_kind, vid],
+                    map_row,
+                )
+                .optional()?
+            {
+                return Ok(Some(hit));
+            }
+        }
+
+        if !ident.canonical_url.trim().is_empty() {
+            if let Some(hit) = conn
+                .query_row(
+                    "SELECT h.id, h.source_kind, h.video_id, h.canonical_url, h.title, h.status,
+                            h.last_project_id, p.name, h.last_used_at, h.export_count, h.last_export_path
+                     FROM creation_history h
+                     LEFT JOIN projects p ON p.id = h.last_project_id
+                     WHERE h.canonical_url = ?1
+                     LIMIT 1",
+                    params![ident.canonical_url],
+                    map_row,
+                )
+                .optional()?
+            {
+                return Ok(Some(hit));
+            }
+        }
+
+        if let Some(fp) = published_fingerprint.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(hit) = conn
+                .query_row(
+                    "SELECT h.id, h.source_kind, h.video_id, h.canonical_url, h.title, h.status,
+                            h.last_project_id, p.name, h.last_used_at, h.export_count, h.last_export_path
+                     FROM creation_history h
+                     LEFT JOIN projects p ON p.id = h.last_project_id
+                     WHERE h.published_fingerprint = ?1
+                     LIMIT 1",
+                    params![fp],
+                    map_row,
+                )
+                .optional()?
+            {
+                return Ok(Some(hit));
+            }
+        }
+
+        Ok(None)
+    }
+
+    pub fn find_creation_history_for_candidate(
+        &self,
+        candidate_id: &str,
+        webpage_url: &str,
+    ) -> AppResult<Option<CreationHistoryMatch>> {
+        if let Some(hit) = self.find_creation_history_for_source(webpage_url, None, None)? {
+            return Ok(Some(hit));
+        }
+        if crate::creation_history::is_valid_youtube_id(candidate_id) {
+            let synth_url = format!("https://www.youtube.com/watch?v={candidate_id}");
+            return self.find_creation_history_for_source(&synth_url, None, None);
+        }
+        Ok(None)
+    }
+
+    /// Returns global excluded YouTube 11-char video IDs and HTTPS canonical URLs for passing
+    /// as `excludeIds` / `excludeUrls` to sidecar `ingest.search` and `ingest.findSimilar`.
+    pub fn list_excluded_youtube_ids_and_urls(&self) -> AppResult<(Vec<String>, Vec<String>)> {
+        let conn = self.db.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT video_id, canonical_url FROM creation_history
+             ORDER BY last_used_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let vid: Option<String> = row.get(0)?;
+            let url: String = row.get(1)?;
+            Ok((vid, url))
+        })?;
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut ids = Vec::new();
+        let mut seen_urls = std::collections::HashSet::new();
+        let mut urls = Vec::new();
+        for r in rows {
+            let (vid, url) = r?;
+            if let Some(v) = vid.map(|s| s.trim().to_string()) {
+                if crate::creation_history::is_valid_youtube_id(&v) && seen_ids.insert(v.clone()) {
+                    ids.push(v);
+                }
+            } else if url.starts_with("https://") && seen_urls.insert(url.clone()) {
+                urls.push(url);
+            }
+        }
+        Ok((ids, urls))
     }
 }
 

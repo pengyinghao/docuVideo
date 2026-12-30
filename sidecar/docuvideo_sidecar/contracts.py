@@ -52,7 +52,7 @@ def bind_request(payload, roots):
                 f"{label} lies outside configured roots", "PATH_FORBIDDEN")
         obj[field] = str(path)
 
-    for field in ("path", "sourcePath", "dest", "outPath", "outputDir", "audioPath"):
+    for field in ("path", "sourcePath", "dest", "outPath", "outputDir", "audioPath", "referencePath"):
         if field in bound:
             bind_path(bound, field)
     if isinstance(bound.get("render"), dict):
@@ -67,4 +67,13 @@ def bind_request(payload, roots):
         bound["videoPaths"] = list(paths)
         for index in range(len(paths)):
             bind_path(bound["videoPaths"], index, f"videoPaths[{index}]")
+    if "referencePaths" in bound:
+        paths = bound["referencePaths"]
+        require(isinstance(paths, list) and 1 <= len(paths) <= 5,
+                "referencePaths must contain 1–5 paths")
+        bound["referencePaths"] = list(paths)
+        for index in range(len(paths)):
+            bind_path(bound["referencePaths"], index, f"referencePaths[{index}]")
+        require("referencePath" not in bound or bound["referencePath"] == bound["referencePaths"][0],
+                "referencePath must match the first referencePaths entry")
     return bound

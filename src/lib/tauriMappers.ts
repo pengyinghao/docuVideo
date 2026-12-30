@@ -4,6 +4,7 @@ import type {
   BatchItemStatus,
   BatchStage,
   Category,
+  CreationHistoryMatch,
   Episode,
   Material,
   MaterialStatus,
@@ -37,6 +38,7 @@ import type {
   EpisodeItem,
   LocalModelItem,
   ProjectAccount,
+  SimilarSeedItem,
   VoicePresetItem,
   WorkbenchChapter,
   WorkbenchScriptLine,
@@ -324,6 +326,7 @@ export function mapMaterialFromRust(m: Material): CrawlTaskItem {
     categoryId: m.categoryId ?? undefined,
     episodeId: m.episodeId ?? undefined,
     sourceUrl: m.sourceUrl || undefined,
+    filePath: m.filePath || undefined,
     videoOnly,
   }
 }
@@ -809,6 +812,23 @@ export function mapYoutubeCandidateToItem(
         ? 'restricted'
         : 'unknown'
 
+  // Sidecar `ingest.findSimilar` emits similarity scores directly in [0, 100] (heuristic <= 50).
+  // Never multiply <= 1 values by 100 so `1` stays `1%`, not `100%`.
+  const similarity =
+    typeof cand.similarity === 'number' && Number.isFinite(cand.similarity)
+      ? Math.max(0, Math.min(100, Math.round(cand.similarity)))
+      : undefined
+  const similarityReason = cand.similarityReason?.trim() || undefined
+  const matchedQueries = Array.isArray(cand.matchedQueries)
+    ? cand.matchedQueries.map((q) => q.trim()).filter(Boolean)
+    : undefined
+  const seedIndex =
+    typeof cand.seedIndex === 'number' && Number.isInteger(cand.seedIndex) && cand.seedIndex >= 0
+      ? cand.seedIndex
+      : undefined
+  const method = cand.method?.trim() || undefined
+  const confidence = cand.confidence?.trim() || undefined
+
   return {
     id: `yt-${cand.id}`,
     title: cand.title?.trim() || `YouTube 视频 (${cand.id})`,
@@ -829,7 +849,191 @@ export function mapYoutubeCandidateToItem(
     thumbnail: cand.thumbnail || '',
     addedToPool: isDuplicate,
     isDemo: false,
+    ...(similarity !== undefined ? { similarity } : {}),
+    ...(similarityReason ? { similarityReason } : {}),
+    ...(matchedQueries && matchedQueries.length > 0 ? { matchedQueries } : {}),
+    ...(seedIndex !== undefined ? { seedIndex } : {}),
+    ...(method ? { method } : {}),
+    ...(confidence ? { confidence } : {}),
+    ...(cand.createdHistory ? { createdHistory: cand.createdHistory } : {}),
   }
+}
+
+export function extractCreatedHistoryFromError(err: unknown): CreationHistoryMatch | null {
+  if (!isAppError(err) || err.code !== 'DUPLICATE_ASSET') return null
+  const details = err.details
+  if (!details || details.reason !== 'creation_history') return null
+  const hist = details.history
+  if (!hist || typeof hist !== 'object') return null
+  const rec = hist as Partial<CreationHistoryMatch>
+  if (!rec.historyId || !rec.canonicalUrl) return null
+  return {
+    historyId: String(rec.historyId),
+    sourceKind: String(rec.sourceKind ?? 'other'),
+    videoId: rec.videoId ?? null,
+    canonicalUrl: String(rec.canonicalUrl),
+    title: String(rec.title ?? rec.canonicalUrl),
+    status: String(rec.status ?? 'used'),
+    lastProjectId: rec.lastProjectId ?? null,
+    lastProjectName: rec.lastProjectName ?? null,
+    lastUsedAt: String(rec.lastUsedAt ?? ''),
+    exportCount: typeof rec.exportCount === 'number' ? rec.exportCount : 0,
+    lastExportPath: rec.lastExportPath ?? null,
+  }
+}
+
+export function formatHistoryStatusLabel(status?: string | null): string {
+  switch (status) {
+    case 'exported':
+      return '已导出成片'
+    case 'discarded':
+      return '已废弃来源'
+    default:
+      return '已编辑使用'
+  }
+}
+
+export function formatShortHistoryDate(iso?: string | null): string {
+  if (!iso) return '未知时间'
+  const match = iso.match(/^(\d{4}-\d{2}-\d{2})/)
+  return match ? match[1] : iso.slice(0, 10)
+}
+
+export function formatSimilarityPercent(similarity?: number | null): number | null {
+  if (typeof similarity !== 'number' || !Number.isFinite(similarity)) return null
+  return Math.round(Math.max(0, Math.min(100, similarity)))
+}
+
+export function describeSimilarMethod(method?: string | null): {
+  label: string
+  tone: 'default' | 'warning' | 'neutral'
+  isHeuristic: boolean
+  hint: string
+} {
+  const norm = (method ?? '').trim().toLowerCase()
+  if (
+    norm.includes('heuristic') ||
+    norm.includes('fallback') ||
+    norm.includes('offline') ||
+    norm.includes('filename')
+  ) {
+    return {
+      label: '启发式降级估算',
+      tone: 'warning',
+      isHeuristic: true,
+      hint: '当前未完成完整视觉模型推理，相似度仅基于基础特征/关键词估算，仅供参考。',
+    }
+  }
+  if (
+    norm.includes('vlm') ||
+    norm.includes('model') ||
+    norm.includes('clip') ||
+    norm.includes('vision') ||
+    norm.includes('llm')
+  ) {
+    return {
+      label: '视觉模型推理推荐',
+      tone: 'default',
+      isHeuristic: false,
+      hint: '已结合项目种子视频画面理解生成检索词，并按相关度排序推荐。',
+    }
+  }
+  return {
+    label: method?.trim() ? `策略：${method.trim()}` : '未知匹配策略',
+    tone: 'neutral',
+    isHeuristic: false,
+    hint: '匹配策略由本地引擎返回，请人工复核候选内容与版权状态。',
+  }
+}
+
+export function parseExtraSimilarQueries(raw: string): string[] {
+  const parts = raw
+    .split(/[\n,，;；]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const part of parts) {
+    if (!seen.has(part)) {
+      seen.add(part)
+      out.push(part)
+    }
+    if (out.length >= 8) break
+  }
+  return out
+}
+
+export function isSimilarSearchCancelledError(err: unknown): boolean {
+  if (isAppError(err) && err.details && err.details.cancelled === true) {
+    return true
+  }
+  if (err instanceof Error && err.message.includes('已取消')) return true
+  if (typeof err === 'string' && err.includes('已取消')) return true
+  return false
+}
+
+export function collectProjectSimilarSeeds(
+  crawlTasks: CrawlTaskItem[],
+  styleProfiles: StyleProfile[],
+  localPaths: string[] = []
+): SimilarSeedItem[] {
+  const seeds: SimilarSeedItem[] = []
+  const seenPaths = new Set<string>()
+
+  const pushUnique = (item: SimilarSeedItem) => {
+    const normalized = item.filePath.trim()
+    if (!normalized || seenPaths.has(normalized)) return
+    seenPaths.add(normalized)
+    seeds.push({ ...item, filePath: normalized })
+  }
+
+  // 1) Project materials with local video filePath (prefer ready/used)
+  for (const task of crawlTasks) {
+    if (!task.filePath?.trim()) continue
+    if (task.status !== 'ready' && task.status !== 'used') continue
+    pushUnique({
+      key: `mat:${task.id}`,
+      source: 'material',
+      label: task.title,
+      materialId: task.id,
+      filePath: task.filePath,
+      duration: task.duration,
+      thumbnail: task.thumbnail || undefined,
+      statusLabel: task.status === 'used' ? '已用于工作台' : '已就绪素材',
+    })
+  }
+
+  // 2) Recent style training reference videos
+  for (const profile of styleProfiles) {
+    for (const srcPath of profile.sourceVideos ?? []) {
+      const trimmed = srcPath.trim()
+      if (!trimmed) continue
+      const fileName = trimmed.split(/[\\/]/).pop() || trimmed
+      pushUnique({
+        key: `style:${trimmed}`,
+        source: 'style_reference',
+        label: fileName,
+        filePath: trimmed,
+        statusLabel: `风格参考 v${profile.version}`,
+      })
+    }
+  }
+
+  // 3) Newly selected local videos uploaded as seeds
+  for (const p of localPaths) {
+    const trimmed = p.trim()
+    if (!trimmed) continue
+    const fileName = trimmed.split(/[\\/]/).pop() || trimmed
+    pushUnique({
+      key: `local:${trimmed}`,
+      source: 'local',
+      label: fileName,
+      filePath: trimmed,
+      statusLabel: '本地新选种子',
+    })
+  }
+
+  return seeds
 }
 
 export interface StyleRadarDatum {

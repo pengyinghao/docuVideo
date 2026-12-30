@@ -612,6 +612,47 @@ export interface SidecarHealth {
   message: string
 }
 
+export interface CreationHistoryMatch {
+  historyId: string
+  sourceKind: 'youtube' | 'local' | 'other' | string
+  videoId?: string | null
+  canonicalUrl: string
+  title: string
+  status: 'used' | 'exported' | 'discarded' | string
+  lastProjectId?: string | null
+  lastProjectName?: string | null
+  lastUsedAt: string
+  exportCount: number
+  lastExportPath?: string | null
+}
+
+export interface CreationHistoryRecord {
+  id: string
+  sourceKind: 'youtube' | 'local' | 'other' | string
+  videoId?: string | null
+  canonicalUrl: string
+  title: string
+  durationSec: number
+  thumbnail: string
+  rawFingerprint?: string | null
+  publishedFingerprint?: string | null
+  firstProjectId?: string | null
+  firstProjectName?: string | null
+  lastProjectId?: string | null
+  lastProjectName?: string | null
+  lastEpisodeId?: string | null
+  lastMaterialId?: string | null
+  firstUsedAt: string
+  lastUsedAt: string
+  exportCount: number
+  lastExportId?: string | null
+  lastExportPath?: string | null
+  status: 'used' | 'exported' | 'discarded' | string
+  notes: string
+  createdAt: string
+  updatedAt: string
+}
+
 export interface YoutubeCandidate {
   id: string
   title: string | null
@@ -623,6 +664,48 @@ export interface YoutubeCandidate {
   license?: string | null
   width?: number | null
   height?: number | null
+  similarity?: number | null
+  similarityReason?: string | null
+  matchedQueries?: string[]
+  seedIndex?: number | null
+  method?: string | null
+  confidence?: string | null
+  createdHistory?: CreationHistoryMatch | null
+}
+
+export interface SimilarSearchReference {
+  path?: string | null
+  title?: string | null
+  durationSec?: number | null
+  width?: number | null
+  height?: number | null
+  thumbnail?: string | null
+  framePaths?: string[]
+  summary?: string | null
+  metadata?: Record<string, unknown>
+}
+
+export interface SimilarSearchResult {
+  taskId: string
+  reference: SimilarSearchReference
+  references?: SimilarSearchReference[]
+  queries: string[]
+  candidates: YoutubeCandidate[]
+  method: string
+  usedFallback?: boolean
+  filteredCreatedCount?: number
+  excludedIds?: string[]
+  hideCreatedApplied?: boolean
+  timingsMs?: Record<string, number> | null
+  notes: string[]
+}
+
+export interface SimilarSearchProgressEvent {
+  taskId: string
+  stage: string
+  progress: number
+  status: string
+  message: string
 }
 
 export interface ExportOptionsInput {
@@ -681,6 +764,7 @@ export interface CallbackEndpointInfo {
 export const EVENT_TASK_PROGRESS = 'task://progress'
 export const EVENT_SIDECAR_LOG = 'sidecar://log'
 export const EVENT_STYLE_PROGRESS = 'style://progress'
+export const EVENT_SIMILAR_SEARCH_PROGRESS = 'similar://progress'
 
 export interface TaskProgressEvent {
   taskId: string
@@ -720,15 +804,40 @@ export interface TauriCommands {
   delete_episode: { args: { episodeId: string }; result: void }
   queue_episodes: { args: { input: QueueEpisodesInput }; result: TaskRecord[] }
   list_materials: { args: { projectId?: string; status?: MaterialStatus }; result: Material[] }
-  add_material_to_pool: { args: { input: AddMaterialInput }; result: Material }
+  add_material_to_pool: { args: { input: AddMaterialInput; force?: boolean }; result: Material }
+  list_creation_history: {
+    args: { search?: string; status?: string; projectId?: string; limit?: number }
+    result: CreationHistoryRecord[]
+  }
+  remove_creation_history: { args: { id: string }; result: void }
+  set_hide_created_videos: { args: { enabled: boolean }; result: RustAppSettings }
   update_material_status: { args: { input: UpdateMaterialStatusInput }; result: Material }
   update_material_metadata: { args: { input: UpdateMaterialMetadataInput }; result: Material }
   retry_crawl: { args: { materialId: string }; result: RetryCrawlResult }
   search_youtube_candidates: {
-    args: { query: string; limit?: number; projectId?: string }
+    args: { query: string; limit?: number; projectId?: string; hideCreated?: boolean }
     result: YoutubeCandidate[]
   }
   parse_youtube_url: { args: { url: string }; result: YoutubeCandidate }
+  search_similar_youtube: {
+    args: {
+      referencePaths?: string[]
+      seedPaths?: string[]
+      materialIds?: string[]
+      referencePath?: string
+      materialId?: string
+      projectId?: string
+      includeProjectSeeds?: boolean
+      limit?: number
+      queries?: string[]
+      useModel?: boolean
+      allowFallback?: boolean
+      hideCreated?: boolean
+      searchId?: string
+    }
+    result: SimilarSearchResult
+  }
+  cancel_similar_youtube_search: { args: { taskId: string }; result: void }
   pick_files: {
     args: { kind: 'video' | 'audio' | 'image'; multiple?: boolean }
     result: string[]

@@ -15,7 +15,8 @@ use crate::file_picker::{
 use crate::models::{
     CreateTaskInput, ExportOptionsInput, ExportRecord, ExportResultCallback,
     MaterialResultCallback, MaterialStatus, PublishMetadataInput, RightsStatus, ScriptLine,
-    SegmentStatus, StyleProfile, StyleProgressEvent, TaskCompleteCallback, TaskFailCallback, TaskKind,
+    SegmentStatus, SimilarSearchProgressEvent, SimilarSearchReference, SimilarSearchResult,
+    StyleProfile, StyleProgressEvent, TaskCompleteCallback, TaskFailCallback, TaskKind,
     TaskProgressCallback, TaskRecord, TaskStatus, UpdateMaterialStatusInput, VoicePreset,
     YoutubeCandidate,
 };
@@ -1482,11 +1483,23 @@ impl TaskExecutor {
 
     /// IN-03: Searches YouTube candidates interactively via sidecar `ingest.search` without
     /// occupying the single-slot batch queue. Never downloads video files.
+    /// Automatically filters or annotates candidates present in `creation_history`.
     pub async fn search_youtube_candidates(
         &self,
         query: &str,
         limit: Option<u32>,
         project_id: Option<&str>,
+    ) -> AppResult<Vec<YoutubeCandidate>> {
+        self.search_youtube_candidates_with_filter(query, limit, project_id, None)
+            .await
+    }
+
+    pub async fn search_youtube_candidates_with_filter(
+        &self,
+        query: &str,
+        limit: Option<u32>,
+        project_id: Option<&str>,
+        hide_created_override: Option<bool>,
     ) -> AppResult<Vec<YoutubeCandidate>> {
         let trimmed = query.trim();
         if trimmed.is_empty() || trimmed.chars().count() > 200 {
@@ -1503,12 +1516,36 @@ impl TaskExecutor {
             ));
         }
 
+        let hide_created = hide_created_override.unwrap_or_else(|| {
+            self.repo
+                .get_settings()
+                .map(|s| s.hide_created_videos)
+                .unwrap_or(true)
+        });
+        let request_limit = if hide_created {
+            (effective_limit + 10).min(20)
+        } else {
+            effective_limit
+        };
+
         let client = self.sidecar_client()?;
         let task_id = format!("search-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let mut payload = serde_json::json!({
             "query": trimmed,
-            "limit": effective_limit,
+            "limit": request_limit,
         });
+        if hide_created {
+            if let Ok((exclude_ids, exclude_urls)) = self.repo.list_excluded_youtube_ids_and_urls() {
+                if let Some(obj) = payload.as_object_mut() {
+                    if !exclude_ids.is_empty() {
+                        obj.insert("excludeIds".to_string(), serde_json::json!(exclude_ids));
+                    }
+                    if !exclude_urls.is_empty() {
+                        obj.insert("excludeUrls".to_string(), serde_json::json!(exclude_urls));
+                    }
+                }
+            }
+        }
         if let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) {
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("projectId".to_string(), serde_json::json!(pid));
@@ -1548,10 +1585,22 @@ impl TaskExecutor {
             .cloned()
             .unwrap_or_default();
 
-        let mut out = Vec::with_capacity(raw_items.len());
+        let mut out = Vec::with_capacity(raw_items.len().min(effective_limit as usize));
         for item in raw_items {
-            if let Some(cand) = parse_search_candidate_value(&item) {
+            if let Some(mut cand) = parse_search_candidate_value(&item) {
+                let hit = self
+                    .repo
+                    .find_creation_history_for_candidate(&cand.id, &cand.webpage_url)
+                    .ok()
+                    .flatten();
+                if hide_created && hit.is_some() {
+                    continue;
+                }
+                cand.created_history = hit;
                 out.push(cand);
+                if out.len() >= effective_limit as usize {
+                    break;
+                }
             }
         }
         Ok(out)
@@ -1619,12 +1668,19 @@ impl TaskExecutor {
             "unknown".to_string()
         };
 
+        let normalized_id = if id.is_empty() {
+            format!("yt-{}", &Uuid::new_v4().simple().to_string()[..8])
+        } else {
+            id
+        };
+        let created_history = self
+            .repo
+            .find_creation_history_for_candidate(&normalized_id, &webpage_url)
+            .ok()
+            .flatten();
+
         Ok(YoutubeCandidate {
-            id: if id.is_empty() {
-                format!("yt-{}", &Uuid::new_v4().simple().to_string()[..8])
-            } else {
-                id
-            },
+            id: normalized_id,
             title: result
                 .get("title")
                 .and_then(|v| v.as_str())
@@ -1652,7 +1708,546 @@ impl TaskExecutor {
                 .get("height")
                 .and_then(|v| v.as_u64())
                 .map(|n| n as u32),
+            similarity: None,
+            similarity_reason: None,
+            matched_queries: Vec::new(),
+            seed_index: None,
+            method: None,
+            confidence: None,
+            created_history,
         })
+    }
+
+    /// Searches YouTube for videos similar to one or more project seed videos (materials,
+    /// style-training reference videos, or newly selected local videos) via sidecar
+    /// `ingest.findSimilar`. Copies external paths into `<data_dir>/imports/references/`.
+    /// Never downloads candidate videos.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_similar_youtube<F>(
+        &self,
+        reference_paths: Option<&[String]>,
+        seed_paths: Option<&[String]>,
+        material_ids: Option<&[String]>,
+        reference_path: Option<&str>,
+        material_id: Option<&str>,
+        project_id: Option<&str>,
+        include_project_seeds: Option<bool>,
+        limit: Option<u32>,
+        queries: Option<&[String]>,
+        use_model: Option<bool>,
+        allow_fallback: Option<bool>,
+        hide_created_override: Option<bool>,
+        search_id: Option<&str>,
+        mut on_progress: F,
+    ) -> AppResult<SimilarSearchResult>
+    where
+        F: FnMut(SimilarSearchProgressEvent) + Send,
+    {
+        const MAX_SEEDS: usize = 5;
+        let effective_limit = limit.unwrap_or(10);
+        if !(1..=20).contains(&effective_limit) {
+            return Err(AppError::new(
+                crate::error::ErrorCode::BadRequest,
+                "搜索数量 limit 须在 1–20 之间",
+            ));
+        }
+
+        let cleaned_queries: Vec<String> = match queries {
+            Some(list) => {
+                let mut out = Vec::new();
+                for raw in list {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if trimmed.chars().count() > 200 {
+                        return Err(AppError::new(
+                            crate::error::ErrorCode::BadRequest,
+                            "附加关键词单条长度不能超过 200 个字符",
+                        ));
+                    }
+                    if !out.iter().any(|existing: &String| existing == trimmed) {
+                        out.push(trimmed.to_string());
+                    }
+                }
+                if out.len() > 8 {
+                    return Err(AppError::new(
+                        crate::error::ErrorCode::BadRequest,
+                        "附加关键词最多支持 8 条",
+                    ));
+                }
+                out
+            }
+            None => Vec::new(),
+        };
+
+        struct ResolvedSeed {
+            raw_path: String,
+            fallback_title: Option<String>,
+            fallback_duration: Option<f64>,
+            fallback_thumbnail: Option<String>,
+            source_kind: &'static str,
+        }
+
+        let mut raw_seeds: Vec<ResolvedSeed> = Vec::new();
+
+        // 1. Collect explicit material IDs (single + multi)
+        let mut mat_ids: Vec<String> = Vec::new();
+        if let Some(list) = material_ids {
+            for raw in list {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() && !mat_ids.iter().any(|x| x == trimmed) {
+                    mat_ids.push(trimmed.to_string());
+                }
+            }
+        }
+        if let Some(mid) = material_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if !mat_ids.iter().any(|x| x == mid) {
+                mat_ids.push(mid.to_string());
+            }
+        }
+        for mid in &mat_ids {
+            let mat = self.repo.get_material(mid)?;
+            let fp = mat
+                .file_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AppError::new(
+                        crate::error::ErrorCode::BadRequest,
+                        format!("素材「{}」尚未关联本地视频文件，请先下载或导入", mat.title),
+                    )
+                })?;
+            let thumb = if mat.thumbnail.trim().is_empty() {
+                None
+            } else {
+                Some(mat.thumbnail.clone())
+            };
+            let dur = if mat.duration_sec.is_finite() && mat.duration_sec > 0.0 {
+                Some(mat.duration_sec)
+            } else {
+                None
+            };
+            raw_seeds.push(ResolvedSeed {
+                raw_path: fp.to_string(),
+                fallback_title: Some(mat.title),
+                fallback_duration: dur,
+                fallback_thumbnail: thumb,
+                source_kind: "material",
+            });
+        }
+
+        // 2. Collect explicit reference/seed paths (single + multi)
+        let mut explicit_paths: Vec<String> = Vec::new();
+        for group in [reference_paths, seed_paths].into_iter().flatten() {
+            for raw in group {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() && !explicit_paths.iter().any(|x| x == trimmed) {
+                    explicit_paths.push(trimmed.to_string());
+                }
+            }
+        }
+        if let Some(p) = reference_path.map(str::trim).filter(|s| !s.is_empty()) {
+            if !explicit_paths.iter().any(|x| x == p) {
+                explicit_paths.push(p.to_string());
+            }
+        }
+        for path in explicit_paths {
+            let title = Path::new(&path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string());
+            raw_seeds.push(ResolvedSeed {
+                raw_path: path,
+                fallback_title: title,
+                fallback_duration: None,
+                fallback_thumbnail: None,
+                source_kind: "reference",
+            });
+        }
+
+        // 3. Optional auto-discovery from current project's ready/used materials & latest style refs
+        if raw_seeds.is_empty() && include_project_seeds.unwrap_or(false) {
+            if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(mats) = self.repo.list_materials(Some(pid), None) {
+                    for mat in mats {
+                        if raw_seeds.len() >= MAX_SEEDS {
+                            break;
+                        }
+                        if !matches!(mat.status, MaterialStatus::Ready | MaterialStatus::Used) {
+                            continue;
+                        }
+                        let Some(fp) = mat
+                            .file_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        if !Path::new(fp).is_file() {
+                            continue;
+                        }
+                        raw_seeds.push(ResolvedSeed {
+                            raw_path: fp.to_string(),
+                            fallback_title: Some(mat.title),
+                            fallback_duration: if mat.duration_sec.is_finite()
+                                && mat.duration_sec > 0.0
+                            {
+                                Some(mat.duration_sec)
+                            } else {
+                                None
+                            },
+                            fallback_thumbnail: if mat.thumbnail.trim().is_empty() {
+                                None
+                            } else {
+                                Some(mat.thumbnail)
+                            },
+                            source_kind: "material",
+                        });
+                    }
+                }
+                if raw_seeds.len() < MAX_SEEDS {
+                    if let Ok(profiles) = self.repo.list_style_profiles(pid) {
+                        for profile in profiles {
+                            for src in profile.source_videos {
+                                if raw_seeds.len() >= MAX_SEEDS {
+                                    break;
+                                }
+                                let trimmed = src.trim();
+                                if trimmed.is_empty() || !Path::new(trimmed).is_file() {
+                                    continue;
+                                }
+                                if raw_seeds.iter().any(|s| s.raw_path == trimmed) {
+                                    continue;
+                                }
+                                let title = Path::new(trimmed)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .map(|s| s.to_string());
+                                raw_seeds.push(ResolvedSeed {
+                                    raw_path: trimmed.to_string(),
+                                    fallback_title: title,
+                                    fallback_duration: None,
+                                    fallback_thumbnail: None,
+                                    source_kind: "style_reference",
+                                });
+                            }
+                            if raw_seeds.len() >= MAX_SEEDS {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if raw_seeds.is_empty() {
+            return Err(AppError::new(
+                crate::error::ErrorCode::BadRequest,
+                "请先选择至少 1 条项目视频（已就绪素材、风格参考视频或本地视频）",
+            ));
+        }
+
+        // Validate and deduplicate canonical source paths before importing
+        let refs_dir = self.data_dir.join("imports").join("references");
+        let mut seen_canonical = std::collections::HashSet::new();
+        let mut imported_seeds: Vec<(String, ResolvedSeed)> = Vec::new();
+        for seed in raw_seeds {
+            let trimmed = seed.raw_path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // Reject parent traversal / relative paths before checking duplicates
+            let src_path = Path::new(trimmed);
+            if src_path.is_absolute()
+                && !src_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                if let Ok(canon) = std::fs::canonicalize(src_path) {
+                    if !seen_canonical.insert(canon) {
+                        continue;
+                    }
+                }
+            }
+            if imported_seeds.len() >= MAX_SEEDS {
+                return Err(AppError::new(
+                    crate::error::ErrorCode::BadRequest,
+                    format!("每次最多支持选择 {MAX_SEEDS} 条种子视频进行相似推荐"),
+                ));
+            }
+            let imported_path = validate_and_import_media_file(
+                trimmed,
+                &refs_dir,
+                FilePickKind::Video,
+                MAX_VIDEO_IMPORT_BYTES,
+            )?;
+            imported_seeds.push((imported_path.display().to_string(), seed));
+        }
+
+        if imported_seeds.is_empty() {
+            return Err(AppError::new(
+                crate::error::ErrorCode::BadRequest,
+                "未解析出有效的参考视频种子路径",
+            ));
+        }
+
+        let task_id = match search_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_id) if is_valid_sidecar_task_id(raw_id) => raw_id.to_string(),
+            Some(_) => {
+                return Err(AppError::new(
+                    crate::error::ErrorCode::BadRequest,
+                    "任务 ID 格式不合法（仅允许字母、数字、下划线和连字符，长度 1–128）",
+                ));
+            }
+            None => format!("similar-{}", &Uuid::new_v4().simple().to_string()[..8]),
+        };
+
+        let imported_paths: Vec<String> = imported_seeds
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect();
+        let primary_path = imported_paths[0].clone();
+
+        let hide_created = hide_created_override.unwrap_or_else(|| {
+            self.repo
+                .get_settings()
+                .map(|s| s.hide_created_videos)
+                .unwrap_or(true)
+        });
+        let request_limit = if hide_created {
+            (effective_limit + 10).min(20)
+        } else {
+            effective_limit
+        };
+
+        let client = self.sidecar_client()?;
+        // NOTE: sidecar `ingest.findSimilar` forbids conflicting `referencePaths` + `referencePath`.
+        // Pass only `referencePaths` and forward creation history as `excludeIds`/`excludeUrls`.
+        let mut payload = serde_json::json!({
+            "referencePaths": imported_paths,
+            "limit": request_limit,
+            "useModel": use_model.unwrap_or(true),
+            "allowFallback": allow_fallback.unwrap_or(true),
+        });
+        if hide_created {
+            if let Ok((exclude_ids, exclude_urls)) = self.repo.list_excluded_youtube_ids_and_urls() {
+                if let Some(obj) = payload.as_object_mut() {
+                    if !exclude_ids.is_empty() {
+                        obj.insert("excludeIds".to_string(), serde_json::json!(exclude_ids));
+                    }
+                    if !exclude_urls.is_empty() {
+                        obj.insert("excludeUrls".to_string(), serde_json::json!(exclude_urls));
+                    }
+                }
+            }
+        }
+        if !cleaned_queries.is_empty() {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("queries".to_string(), serde_json::json!(cleaned_queries));
+            }
+        }
+
+        let snap = client
+            .submit_task(&task_id, "ingest.findSimilar", payload)
+            .await?;
+        on_progress(SimilarSearchProgressEvent {
+            task_id: snap.task_id.clone(),
+            stage: "ingest.findSimilar".to_string(),
+            progress: 5,
+            status: "running".to_string(),
+            message: format!(
+                "已提交 {} 条项目种子视频至相似视频推荐引擎…",
+                imported_paths.len()
+            ),
+        });
+
+        let timeout_secs = 180_u64;
+        let stream_res = tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs),
+            client.stream_events(&snap.task_id, 0, |evt| {
+                on_progress(SimilarSearchProgressEvent {
+                    task_id: evt.task_id.clone(),
+                    stage: evt.stage.clone(),
+                    progress: evt.progress,
+                    status: evt.status.clone(),
+                    message: evt.message.clone().unwrap_or_default(),
+                });
+            }),
+        )
+        .await;
+
+        let final_evt = match stream_res {
+            Ok(inner) => inner?,
+            Err(_) => {
+                let _ = client.cancel_task(&snap.task_id).await;
+                return Err(AppError::new(
+                    crate::error::ErrorCode::ProcessTimeout,
+                    format!("相似视频检索超时（{timeout_secs}s），已请求取消后台任务"),
+                ));
+            }
+        };
+
+        let evt = final_evt.ok_or_else(|| {
+            AppError::sidecar_unavailable("Sidecar 事件流在相似视频检索完成前关闭")
+        })?;
+        if evt.status == "failed" {
+            return Err(sidecar_event_error(&evt, "相似视频检索失败"));
+        }
+        if evt.status == "cancelled" {
+            return Err(
+                AppError::new(crate::error::ErrorCode::IngestFailed, "相似视频检索已取消")
+                    .with_details(serde_json::json!({ "cancelled": true })),
+            );
+        }
+
+        let result = evt.result.unwrap_or(serde_json::Value::Null);
+
+        let mut references_out: Vec<SimilarSearchReference> = Vec::new();
+        let sidecar_seeds = result
+            .get("seeds")
+            .or_else(|| result.get("references"))
+            .and_then(|v| v.as_array());
+        if let Some(arr) = sidecar_seeds {
+            for (idx, item) in arr.iter().enumerate() {
+                let seed_meta = imported_seeds.get(idx);
+                let mut ref_item = parse_similar_reference_value(
+                    Some(item),
+                    seed_meta
+                        .map(|(p, _)| p.as_str())
+                        .unwrap_or(primary_path.as_str()),
+                    seed_meta.and_then(|(_, s)| s.fallback_title.clone()),
+                    seed_meta.and_then(|(_, s)| s.fallback_duration),
+                    seed_meta.and_then(|(_, s)| s.fallback_thumbnail.clone()),
+                );
+                if let Some((_, seed)) = seed_meta {
+                    if let Some(obj) = ref_item.metadata.as_object_mut() {
+                        obj.entry("sourceKind".to_string())
+                            .or_insert_with(|| serde_json::json!(seed.source_kind));
+                    }
+                }
+                references_out.push(ref_item);
+            }
+        } else {
+            // Build per-seed summaries combining sidecar `reference` on the first item
+            let primary_raw = result.get("reference");
+            for (idx, (imp_path, seed)) in imported_seeds.iter().enumerate() {
+                let mut ref_item = parse_similar_reference_value(
+                    if idx == 0 { primary_raw } else { None },
+                    imp_path,
+                    seed.fallback_title.clone(),
+                    seed.fallback_duration,
+                    seed.fallback_thumbnail.clone(),
+                );
+                if let Some(obj) = ref_item.metadata.as_object_mut() {
+                    obj.entry("sourceKind".to_string())
+                        .or_insert_with(|| serde_json::json!(seed.source_kind));
+                }
+                references_out.push(ref_item);
+            }
+        }
+
+        let reference = references_out
+            .first()
+            .cloned()
+            .unwrap_or_else(|| SimilarSearchReference {
+                path: Some(primary_path),
+                ..Default::default()
+            });
+
+        let queries_out = parse_string_array(result.get("queries"));
+        let notes_out = match result.get("notes") {
+            Some(serde_json::Value::Array(_)) => parse_string_array(result.get("notes")),
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+                vec![s.trim().to_string()]
+            }
+            _ => Vec::new(),
+        };
+        let method = result
+            .get("method")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_string();
+        let used_fallback = result
+            .get("usedFallback")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| {
+                let m = method.to_ascii_lowercase();
+                m.contains("heuristic") || m.contains("fallback") || m == "mixed"
+            });
+
+        let sidecar_excluded_ids = parse_string_array(result.get("excludedIds"));
+        let sidecar_excluded_count = result
+            .get("excludedCount")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32)
+            .unwrap_or(sidecar_excluded_ids.len() as u32);
+        let timings_ms = result.get("timingsMs").cloned();
+        let raw_items = result
+            .get("candidates")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut candidates = Vec::with_capacity(raw_items.len().min(effective_limit as usize));
+        let mut local_excluded_ids = sidecar_excluded_ids;
+        let mut local_filtered_count: u32 = 0;
+        for item in raw_items {
+            if let Some(mut cand) = parse_search_candidate_value(&item) {
+                let hit = self
+                    .repo
+                    .find_creation_history_for_candidate(&cand.id, &cand.webpage_url)
+                    .ok()
+                    .flatten();
+                if hide_created && hit.is_some() {
+                    if !local_excluded_ids.iter().any(|x| x == &cand.id) {
+                        local_excluded_ids.push(cand.id.clone());
+                    }
+                    local_filtered_count += 1;
+                    continue;
+                }
+                cand.created_history = hit;
+                if candidates.len() < effective_limit as usize {
+                    candidates.push(cand);
+                }
+            }
+        }
+        let filtered_created_count = sidecar_excluded_count.max(local_excluded_ids.len() as u32).max(sidecar_excluded_count + local_filtered_count);
+
+        Ok(SimilarSearchResult {
+            task_id: snap.task_id,
+            reference,
+            references: references_out,
+            queries: queries_out,
+            candidates,
+            method,
+            used_fallback,
+            filtered_created_count,
+            excluded_ids: local_excluded_ids,
+            hide_created_applied: hide_created,
+            timings_ms,
+            notes: notes_out,
+        })
+    }
+
+    /// Best-effort cancellation for an in-flight interactive `ingest.findSimilar` sidecar task.
+    pub async fn cancel_similar_youtube_search(&self, task_id: &str) -> AppResult<()> {
+        let trimmed = task_id.trim();
+        if !is_valid_sidecar_task_id(trimmed) {
+            return Err(AppError::new(
+                crate::error::ErrorCode::BadRequest,
+                "任务 ID 格式不合法",
+            ));
+        }
+        let client = self.sidecar_client()?;
+        match client.cancel_task(trimmed).await {
+            Ok(_) => Ok(()),
+            Err(err) if err.code == crate::error::ErrorCode::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 
     /// NEW-03: Validates & copies local reference videos into `<data_dir>/imports/references/`,
@@ -3557,6 +4152,125 @@ fn sidecar_event_error(evt: &SidecarTaskEvent, fallback_msg: &str) -> AppError {
     AppError::sidecar_unavailable(evt.message.clone().unwrap_or_else(|| fallback_msg.to_string()))
 }
 
+fn is_valid_sidecar_task_id(raw: &str) -> bool {
+    let len = raw.len();
+    (1..=128).contains(&len)
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn parse_string_array(value: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(arr) = value.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// Sidecar `ingest.findSimilar` emits integer similarity scores directly in `[0, 100]`
+/// (heuristic caps at 50). Clamp without rescaling so `1` stays `1`, never `100`.
+fn normalize_similarity_score(raw: Option<&serde_json::Value>) -> Option<f64> {
+    let val = raw.and_then(|v| v.as_f64())?;
+    if !val.is_finite() {
+        return None;
+    }
+    Some(val.clamp(0.0, 100.0))
+}
+
+fn parse_similar_reference_value(
+    raw: Option<&serde_json::Value>,
+    imported_path: &str,
+    fallback_title: Option<String>,
+    fallback_duration: Option<f64>,
+    fallback_thumbnail: Option<String>,
+) -> SimilarSearchReference {
+    let obj = raw.and_then(|v| v.as_object());
+    let path = obj
+        .and_then(|m| m.get("path"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| Some(imported_path.to_string()));
+    let title = obj
+        .and_then(|m| m.get("title"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or(fallback_title);
+    let duration_sec = obj
+        .and_then(|m| m.get("durationSec").or_else(|| m.get("duration")))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .or(fallback_duration);
+    let width = obj
+        .and_then(|m| m.get("width"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32);
+    let height = obj
+        .and_then(|m| m.get("height"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32);
+
+    let frame_paths: Vec<String> = obj
+        .and_then(|m| {
+            m.get("framePaths")
+                .or_else(|| m.get("sampleFrames"))
+                .or_else(|| m.get("frames"))
+        })
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .or_else(|| item.get("path").and_then(|p| p.as_str()))
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let thumbnail = obj
+        .and_then(|m| m.get("thumbnail"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| frame_paths.first().cloned())
+        .or(fallback_thumbnail);
+
+    let summary = obj
+        .and_then(|m| m.get("summary").or_else(|| m.get("sceneSummary")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let metadata = raw
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+
+    SimilarSearchReference {
+        path,
+        title,
+        duration_sec,
+        width,
+        height,
+        thumbnail,
+        frame_paths,
+        summary,
+        metadata,
+    }
+}
+
 fn parse_search_candidate_value(item: &serde_json::Value) -> Option<YoutubeCandidate> {
     let id = item.get("id")?.as_str()?.to_string();
     let webpage_url = item
@@ -3595,6 +4309,32 @@ fn parse_search_candidate_value(item: &serde_json::Value) -> Option<YoutubeCandi
             .map(|s| s.to_string()),
         width: item.get("width").and_then(|v| v.as_u64()).map(|n| n as u32),
         height: item.get("height").and_then(|v| v.as_u64()).map(|n| n as u32),
+        similarity: normalize_similarity_score(item.get("similarity")),
+        similarity_reason: item
+            .get("similarityReason")
+            .or_else(|| item.get("reason"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string()),
+        matched_queries: parse_string_array(item.get("matchedQueries")),
+        seed_index: item
+            .get("seedIndex")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32),
+        method: item
+            .get("method")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string()),
+        confidence: item
+            .get("confidence")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string()),
+        created_history: None,
     })
 }
 

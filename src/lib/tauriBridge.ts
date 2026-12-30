@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import {
   EVENT_MODEL_PROGRESS,
   EVENT_SIDECAR_LOG,
+  EVENT_SIMILAR_SEARCH_PROGRESS,
   EVENT_STYLE_PROGRESS,
   EVENT_TASK_PROGRESS,
   type AddMaterialInput,
@@ -20,6 +21,7 @@ import {
   type CreateCategoryInput,
   type CreateEpisodeInput,
   type CreateProjectInput,
+  type CreationHistoryRecord,
   type CreationStatsSummary,
   type CreatorProfile,
   type DeviceInfo,
@@ -61,6 +63,8 @@ import {
   type SidecarHealth,
   type SidecarLogEvent,
   type SidecarStatusInfo,
+  type SimilarSearchProgressEvent,
+  type SimilarSearchResult,
   type SplitSegmentResult,
   type StorageSummary,
   type StyleManualScores,
@@ -182,8 +186,19 @@ export const tauriApi = {
       ...(projectId ? { projectId } : {}),
       ...(status ? { status } : {}),
     }),
-  addMaterialToPool: (input: AddMaterialInput): Promise<Material> =>
-    tauriInvoke('add_material_to_pool', { input }),
+  addMaterialToPool: (input: AddMaterialInput, force?: boolean): Promise<Material> =>
+    tauriInvoke('add_material_to_pool', force !== undefined ? { input, force } : { input }),
+  listCreationHistory: (params?: {
+    search?: string
+    status?: string
+    projectId?: string
+    limit?: number
+  }): Promise<CreationHistoryRecord[]> =>
+    tauriInvoke('list_creation_history', params ?? {}),
+  removeCreationHistory: (id: string): Promise<void> =>
+    tauriInvoke('remove_creation_history', { id }),
+  setHideCreatedVideos: (enabled: boolean): Promise<RustAppSettings> =>
+    tauriInvoke('set_hide_created_videos', { enabled }),
   importLocalMaterial: (params: {
     projectId: string
     filePath: string
@@ -204,15 +219,34 @@ export const tauriApi = {
   searchYoutubeCandidates: (
     query: string,
     limit?: number,
-    projectId?: string
+    projectId?: string,
+    hideCreated?: boolean
   ): Promise<YoutubeCandidate[]> =>
     tauriInvoke('search_youtube_candidates', {
       query,
       ...(limit !== undefined ? { limit } : {}),
       ...(projectId ? { projectId } : {}),
+      ...(hideCreated !== undefined ? { hideCreated } : {}),
     }),
   parseYoutubeUrl: (url: string): Promise<YoutubeCandidate> =>
     tauriInvoke('parse_youtube_url', { url }),
+  searchSimilarYoutube: (params: {
+    referencePaths?: string[]
+    seedPaths?: string[]
+    materialIds?: string[]
+    referencePath?: string
+    materialId?: string
+    projectId?: string
+    includeProjectSeeds?: boolean
+    limit?: number
+    queries?: string[]
+    useModel?: boolean
+    allowFallback?: boolean
+    hideCreated?: boolean
+    searchId?: string
+  }): Promise<SimilarSearchResult> => tauriInvoke('search_similar_youtube', params),
+  cancelSimilarYoutubeSearch: (taskId: string): Promise<void> =>
+    tauriInvoke('cancel_similar_youtube_search', { taskId }),
 
   // Native file picker (rfd)
   pickFiles: (
@@ -471,4 +505,10 @@ export const tauriApi = {
     listen<ModelProgressEvent>(EVENT_MODEL_PROGRESS, (evt) => handler(evt.payload)),
   onStyleProgress: (handler: (event: StyleProgressEvent) => void): Promise<UnlistenFn> =>
     listen<StyleProgressEvent>(EVENT_STYLE_PROGRESS, (evt) => handler(evt.payload)),
+  onSimilarSearchProgress: (
+    handler: (event: SimilarSearchProgressEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<SimilarSearchProgressEvent>(EVENT_SIMILAR_SEARCH_PROGRESS, (evt) =>
+      handler(evt.payload)
+    ),
 }

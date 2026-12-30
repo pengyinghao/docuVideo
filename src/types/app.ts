@@ -1,3 +1,5 @@
+import type { CreationHistoryMatch } from '@/lib/tauriBindings'
+
 export type PageId =
   | 'categories'
   | 'category-videos'
@@ -98,6 +100,27 @@ export interface CandidateVideoItem {
   thumbnail: string
   addedToPool?: boolean
   isDemo?: boolean
+  similarity?: number
+  similarityReason?: string
+  matchedQueries?: string[]
+  seedIndex?: number
+  method?: string
+  confidence?: string
+  createdHistory?: CreationHistoryMatch
+}
+
+export type SimilarSeedSource = 'material' | 'style_reference' | 'local'
+
+export interface SimilarSeedItem {
+  key: string
+  source: SimilarSeedSource
+  label: string
+  materialId?: string
+  filePath: string
+  duration?: string
+  durationSec?: number
+  thumbnail?: string
+  statusLabel: string
 }
 
 export interface CrawlTaskItem {
@@ -117,6 +140,7 @@ export interface CrawlTaskItem {
   categoryId?: string
   episodeId?: string
   sourceUrl?: string
+  filePath?: string
   videoOnly?: boolean
 }
 

@@ -12,3 +12,10 @@
 ## 来源
 - [A：修正稿摘要 (1)](https://chatgpt.com/share/6b33af14-5280-83ea-a991-d8b1e7ddc07b)
 - [B：v2.1补充规范](https://chatgpt.com/share/6b33af5e-3d68-83ea-9022-74bca36ab976)
+
+### 2026-12-30 需求纠偏：素材发现=从项目视频找相似 YouTube 视频
+- **主流程（素材发现默认）**：以项目内已有视频为种子（素材池 ready/used 且含本地文件的素材 + 风格训练参考视频 + 可选新上传本地视频，1–5 条）→ 本机 VLM 理解画面/主题生成中英文搜索词（模型不可用走离线 ASR 中文关键词/画面亮度启发式并标低置信；无语义信息且无自定义词时返回 `NEEDS_QUERIES` 要求用户补关键词）→ yt-dlp 召回候选（每 query 多取、汇总去重、排除已做过）→ 相似度重排（VLM 批量 4 候选/批打 0–100 分 + 理由；启发式仅兜底/补充）→ 推荐候选（相似度/理由/命中词/seedIndex/method/confidence，权利 unknown），可一键加入素材池。
+- **次要入口**：关键词搜索、粘贴链接解析保留为手动补充，不再作为默认主流程。
+- **已做过过滤**：`ingest.findSimilar`/`ingest.search` 接受 `excludeIds`/`excludeUrls`（制作历史），过滤在排序/缩略图前并适度扩召回；Rust 同时兜底过滤/标记。
+- sidecar 任务 `ingest.findSimilar` payload `{referencePath|referencePaths(1–5), limit(默认10上限20), queries≤8, useModel, allowFallback, excludeIds, excludeUrls}`；结果 `{seeds, reference, queries, candidates, method(vlm|heuristic|mixed), usedFallback, notes, timingsMs, excludedIds, excludedCount}`。
+- 真实联调（Downloads 拖拉机维修视频 + 本机 Qwen3-VL 2B + 真实 YouTube 搜索）：修复后 `method:vlm`、3 中文 3 英文 query（如「修理拖拉机发动机」/`repairing a tractor engine`）、前 5 条相关性明显（5/5 标题命中车辆机械主题，评分 72–91，86.98s；修复前 heuristic 25 分以下/无相关）。限制：前 5 条 4 条复用相同模型理由；离线 heuristic 召回质量有限；真实云端/模型版本差异需复核。

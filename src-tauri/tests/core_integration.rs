@@ -44,7 +44,7 @@ fn test_migrations_wal_foreign_keys_and_seed_idempotency() {
 
     assert_eq!(db.journal_mode().unwrap().to_lowercase(), "wal");
     assert!(db.foreign_keys_enabled().unwrap());
-    assert_eq!(db.schema_version().unwrap(), 12);
+    assert_eq!(db.schema_version().unwrap(), 13);
 
     assert!(seed_demo_data(&db).unwrap());
     assert!(!seed_demo_data(&db).unwrap(), "second seed must be a no-op");
@@ -1137,7 +1137,7 @@ fn test_rs04_wal_checkpoint_backup_and_restore_including_corruption_rejection() 
         .create_backup(Some("测试 WAL 检查点备份".to_string()), None)
         .unwrap();
     assert_eq!(bkp.integrity_status, "ok");
-    assert_eq!(bkp.schema_version, 12);
+    assert_eq!(bkp.schema_version, 13);
     assert!(bkp.size_bytes > 0);
     assert!(std::path::Path::new(&bkp.file_path).is_file());
 
@@ -1204,7 +1204,7 @@ fn test_rs04_wal_checkpoint_backup_and_restore_including_corruption_rejection() 
 
     // Restore valid backup -> data reverts to backup point, rollback snapshot created.
     let restored = backups.restore_backup(&bkp.id).unwrap();
-    assert_eq!(restored.schema_version, 12);
+    assert_eq!(restored.schema_version, 13);
     assert_eq!(repo.list_projects().unwrap().len(), 3);
     assert_eq!(
         repo.get_script("ws-1").unwrap().text,
@@ -5150,6 +5150,900 @@ async fn test_export_burn_subtitles_setting_and_payload_passthrough() {
     assert_eq!(payloads.len(), 2);
     assert_eq!(payloads[0]["render"]["burnSubtitles"], serde_json::json!(true));
     assert_eq!(payloads[1]["render"]["burnSubtitles"], serde_json::json!(false));
+
+    stub.abort();
+}
+
+#[tokio::test]
+async fn test_search_similar_youtube_with_stub_sidecar() {
+    use std::path::Path;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let tmp = TempDir::new().unwrap();
+    let db = Database::open_in_dir(tmp.path()).unwrap();
+    seed_demo_data(&db).unwrap();
+    let repo = Repository::new(db);
+    let emitter = Arc::new(RecordingEmitter::new());
+    let tasks = TaskService::new(repo.clone(), emitter);
+    let token = "similar-token-abc".to_string();
+
+    // Create sample local video files outside app data dir
+    let src_dir = tmp.path().join("user_videos");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let vid1 = src_dir.join("seed_one.mp4");
+    let vid2 = src_dir.join("seed_two.mp4");
+    let vid_style = src_dir.join("style_ref.mov");
+    let vid3 = src_dir.join("seed_three.mp4");
+    let vid4 = src_dir.join("seed_four.mp4");
+    let vid5 = src_dir.join("seed_five.mp4");
+    let vid6 = src_dir.join("seed_six.mp4");
+    for v in [&vid1, &vid2, &vid_style, &vid3, &vid4, &vid5, &vid6] {
+        std::fs::write(v, b"fake-video-bytes-for-stub").unwrap();
+    }
+    let bad_ext = src_dir.join("notes.txt");
+    std::fs::write(&bad_ext, b"not a video").unwrap();
+
+    // Register a ready material with local file, and one without local file
+    let mat_ready = repo
+        .add_material_to_pool(AddMaterialInput {
+            project_id: "proj-batie".to_string(),
+            category_id: None,
+            episode_id: None,
+            source_url: "https://www.youtube.com/watch?v=seedmat1".to_string(),
+            title: "重卡变速箱大修种子".to_string(),
+            duration_sec: Some(420.0),
+            thumbnail: Some("/demo/seed.jpg".to_string()),
+            status: Some(MaterialStatus::Ready),
+            rights_status: Some(RightsStatus::Authorized),
+            file_path: Some(vid1.display().to_string()),
+            metadata: None,
+        })
+        .unwrap();
+    let mat_no_file = repo
+        .add_material_to_pool(AddMaterialInput {
+            project_id: "proj-batie".to_string(),
+            category_id: None,
+            episode_id: None,
+            source_url: "https://www.youtube.com/watch?v=nofile".to_string(),
+            title: "尚未下载素材".to_string(),
+            duration_sec: Some(120.0),
+            thumbnail: None,
+            status: Some(MaterialStatus::Queued),
+            rights_status: Some(RightsStatus::Unknown),
+            file_path: None,
+            metadata: None,
+        })
+        .unwrap();
+
+    // Save a style profile referencing `vid_style`
+    let _ = repo
+        .save_style_profile(
+            "proj-batie",
+            serde_json::json!({"pacing": 70.0}),
+            serde_json::json!({}),
+            0.7,
+            "ffmpeg-heuristic",
+            vec![],
+            vec![],
+            vec![vid_style.display().to_string()],
+        )
+        .unwrap();
+
+    let captured_submissions = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let captured_cancel_ids = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let cancel_notify = Arc::new(tokio::sync::Notify::new());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let sub_clone = captured_submissions.clone();
+    let cancel_clone = captured_cancel_ids.clone();
+    let notify_clone = cancel_notify.clone();
+    let expected_token = token.clone();
+
+    let stub = tokio::spawn(async move {
+        let task_map = Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::<String, (String, serde_json::Value)>::new(),
+        ));
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let task_map = task_map.clone();
+            let sub_clone = sub_clone.clone();
+            let cancel_clone = cancel_clone.clone();
+            let notify_clone = notify_clone.clone();
+            let expected_token = expected_token.clone();
+
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let header_end = raw.find("\r\n\r\n").unwrap_or(raw.len());
+                let header_part = &raw[..header_end];
+                let body = raw[header_end.min(raw.len())..].trim_start_matches("\r\n");
+                let first_line = header_part.lines().next().unwrap_or("");
+
+                // Enforce X-Internal-Token
+                let has_token = header_part
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("x-internal-token:") && l.contains(&expected_token));
+                if !has_token {
+                    let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                if first_line.starts_with("POST /tasks ") {
+                    let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                    let tid = parsed["taskId"].as_str().unwrap_or("").to_string();
+                    let kind = parsed["kind"].as_str().unwrap_or("").to_string();
+                    let payload = parsed["payload"].clone();
+                    sub_clone.lock().unwrap().push(parsed.clone());
+                    task_map.lock().unwrap().insert(tid.clone(), (kind.clone(), payload));
+                    let snap = serde_json::json!({
+                        "taskId": tid, "kind": kind, "status": "queued", "progress": 0
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{snap}",
+                        snap.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                if first_line.starts_with("POST /tasks/") && first_line.contains("/cancel") {
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                    let tid = path
+                        .trim_start_matches("/tasks/")
+                        .split('/')
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    cancel_clone.lock().unwrap().push(tid.clone());
+                    notify_clone.notify_waiters();
+                    let snap = serde_json::json!({
+                        "taskId": tid, "kind": "ingest.findSimilar", "status": "cancelled", "progress": 30
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{snap}",
+                        snap.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                if first_line.starts_with("GET /tasks/") && first_line.contains("/events") {
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                    let tid = path
+                        .trim_start_matches("/tasks/")
+                        .split('/')
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    let (_kind, payload) = task_map
+                        .lock()
+                        .unwrap()
+                        .get(&tid)
+                        .cloned()
+                        .unwrap_or_default();
+                    let first_q = payload
+                        .get("queries")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+
+                    if tid == "similar-cancel-test" {
+                        let start = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n{}\n",
+                            serde_json::json!({
+                                "taskId": tid, "seq": 1, "status": "running",
+                                "stage": "understand", "progress": 25, "message": "正在理解画面…"
+                            })
+                        );
+                        let _ = socket.write_all(start.as_bytes()).await;
+                        notify_clone.notified().await;
+                        let cancelled = format!(
+                            "{}\n",
+                            serde_json::json!({
+                                "taskId": tid, "seq": 2, "status": "cancelled",
+                                "stage": "cancelled", "progress": 25, "message": "已取消",
+                                "error": {"code": "CANCELLED", "message": "Task cancelled"}
+                            })
+                        );
+                        let _ = socket.write_all(cancelled.as_bytes()).await;
+                        return;
+                    }
+
+                    let ndjson = match first_q {
+                        "__model_missing__" => serde_json::json!({
+                            "taskId": tid, "seq": 2, "status": "failed",
+                            "stage": "understand", "progress": 100,
+                            "error": {"code": "MODEL_MISSING", "message": "VLM model not installed"}
+                        })
+                        .to_string() + "\n",
+                        "__rate_limit__" => serde_json::json!({
+                            "taskId": tid, "seq": 2, "status": "failed",
+                            "stage": "search", "progress": 100,
+                            "error": {"code": "INGEST_RATE_LIMITED", "message": "HTTP 429"}
+                        })
+                        .to_string() + "\n",
+                        "__heuristic__" => serde_json::json!({
+                            "taskId": tid, "seq": 2, "status": "completed",
+                            "stage": "completed", "progress": 100,
+                            "result": {
+                                "reference": {"summary": "未启用视觉模型，基于文件名推断"},
+                                "queries": ["seed two"],
+                                "method": "heuristic",
+                                "notes": ["未配置本地视觉模型，已降级为启发式匹配"],
+                                "candidates": [{
+                                    "id": "heur0001",
+                                    "title": "Low Confidence Heuristic Hit",
+                                    "durationSec": 240.0,
+                                    "uploader": "FallbackChan",
+                                    "webpageUrl": "https://www.youtube.com/watch?v=heur0001",
+                                    "similarity": 42,
+                                    "similarityReason": "仅文件名关键词重合",
+                                    "matchedQueries": ["seed two"],
+                                    "seedIndex": 0,
+                                    "method": "heuristic",
+                                    "confidence": "low"
+                                }]
+                            }
+                        })
+                        .to_string() + "\n",
+                        _ => {
+                            let ref_paths = payload["referencePaths"].clone();
+                            serde_json::json!({
+                                "taskId": tid, "seq": 1, "status": "running",
+                                "stage": "understand", "progress": 30, "message": "理解参考视频画面"
+                            })
+                            .to_string() + "\n" + &serde_json::json!({
+                                "taskId": tid, "seq": 2, "status": "running",
+                                "stage": "search", "progress": 65, "message": "检索 YouTube 候选"
+                            })
+                            .to_string() + "\n" + &serde_json::json!({
+                                "taskId": tid, "seq": 3, "status": "completed",
+                                "stage": "completed", "progress": 100,
+                                "result": {
+                                    "reference": {
+                                        "path": ref_paths[0],
+                                        "summary": "重卡维修实拍与车间拆解镜头",
+                                        "framePaths": ["/tmp/frame1.jpg"]
+                                    },
+                                    "queries": ["truck gearbox repair", "diesel workshop overhaul"],
+                                    "method": "vlm+search",
+                                    "notes": ["已综合 2 条种子视频特征"],
+                                    "candidates": [
+                                        {
+                                            "id": "simA1234",
+                                            "title": "Diesel Gearbox Complete Overhaul",
+                                            "durationSec": 780.0,
+                                            "thumbnail": "https://i.ytimg.com/vi/simA1234/hqdefault.jpg",
+                                            "uploader": "HeavyMech",
+                                            "webpageUrl": "https://www.youtube.com/watch?v=simA1234",
+                                            "rightsStatus": "unknown",
+                                            "similarity": 87,
+                                            "similarityReason": "场景均为重卡齿轮箱拆解与检修",
+                                            "matchedQueries": ["truck gearbox repair"],
+                                            "seedIndex": 0,
+                                            "method": "vlm",
+                                            "confidence": "medium"
+                                        },
+                                        {
+                                            "id": "simB5678",
+                                            "title": "Workshop Engine Rebuild",
+                                            "durationSec": 510.0,
+                                            "uploader": "GaragePro",
+                                            "webpageUrl": "https://www.youtube.com/watch?v=simB5678",
+                                            "similarity": 1,
+                                            "reason": "车间风格与时长接近",
+                                            "matchedQueries": ["diesel workshop overhaul"],
+                                            "seedIndex": 1,
+                                            "method": "heuristic",
+                                            "confidence": "low"
+                                        }
+                                    ],
+                                    "timingsMs": {"analyze": 120, "search": 450, "rerank": 80}
+                                }
+                            })
+                            .to_string() + "\n"
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ndjson}",
+                        ndjson.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let exec = TaskExecutor::new(repo.clone(), tasks, tmp.path().to_path_buf(), token)
+        .with_base_url(base_url);
+    let refs_dir = tmp.path().join("imports").join("references");
+
+    // 1) Multi-seed search combining material_ids + reference_paths (with dedup)
+    let mut progress_events = Vec::new();
+    let res = exec
+        .search_similar_youtube(
+            Some(&[vid2.display().to_string(), vid1.display().to_string()]),
+            None,
+            Some(std::slice::from_ref(&mat_ready.id)),
+            None,
+            None,
+            Some("proj-batie"),
+            Some(false),
+            Some(8),
+            Some(&["重卡变速箱".to_string()]),
+            Some(true),
+            Some(true),
+            Some(true),
+            None,
+            |evt| progress_events.push(evt),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.method, "vlm+search");
+    assert_eq!(res.queries, vec!["truck gearbox repair", "diesel workshop overhaul"]);
+    assert_eq!(res.notes, vec!["已综合 2 条种子视频特征"]);
+    assert_eq!(res.references.len(), 2);
+    assert_eq!(res.references[0].title.as_deref(), Some("重卡变速箱大修种子"));
+    assert_eq!(res.references[0].duration_sec, Some(420.0));
+    assert_eq!(res.references[1].title.as_deref(), Some("seed_two.mp4"));
+    assert_eq!(res.candidates.len(), 2);
+    assert_eq!(res.candidates[0].similarity, Some(87.0));
+    assert_eq!(res.candidates[0].rights_status, "unknown");
+    assert_eq!(res.candidates[0].matched_queries, vec!["truck gearbox repair"]);
+    assert_eq!(res.candidates[0].seed_index, Some(0));
+    assert_eq!(res.candidates[0].method.as_deref(), Some("vlm"));
+    assert_eq!(res.candidates[0].confidence.as_deref(), Some("medium"));
+    // CRITICAL: similarity `1` stays `1.0` (never treated as 0..=1 fraction and turned into 100!)
+    assert_eq!(res.candidates[1].similarity, Some(1.0));
+    assert_eq!(res.candidates[1].similarity_reason.as_deref(), Some("车间风格与时长接近"));
+    assert_eq!(res.candidates[1].seed_index, Some(1));
+    assert_eq!(res.candidates[1].method.as_deref(), Some("heuristic"));
+    assert_eq!(res.candidates[1].confidence.as_deref(), Some("low"));
+    assert_eq!(res.candidates[1].rights_status, "unknown");
+    assert_eq!(res.timings_ms.as_ref().and_then(|t| t.get("search")).and_then(|v| v.as_u64()), Some(450));
+    assert!(progress_events.len() >= 3);
+
+    // Verify submitted payload and copied files live under `<data_dir>/imports/references/`
+    {
+        let subs = captured_submissions.lock().unwrap();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0]["kind"], "ingest.findSimilar");
+        assert!(
+            subs[0]["payload"].get("referencePath").is_none(),
+            "must NOT send both referencePaths and referencePath per sidecar contract"
+        );
+        let sent_paths = subs[0]["payload"]["referencePaths"].as_array().unwrap();
+        assert_eq!(sent_paths.len(), 2);
+        let canon_refs_dir = std::fs::canonicalize(&refs_dir).unwrap_or_else(|_| refs_dir.clone());
+        for p in sent_paths {
+            let path_str = p.as_str().unwrap();
+            assert!(
+                Path::new(path_str).starts_with(&canon_refs_dir),
+                "expected copied path under {canon_refs_dir:?}, got {path_str}"
+            );
+            assert!(Path::new(path_str).is_file());
+        }
+        assert_eq!(subs[0]["payload"]["limit"], 18); // over-fetched for creation_history filter
+        assert_eq!(subs[0]["payload"]["queries"], serde_json::json!(["重卡变速箱"]));
+    }
+
+    // 2) Auto-discovery via include_project_seeds (picks ready material + style profile ref)
+    let auto_res = exec
+        .search_similar_youtube(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("proj-batie"),
+            Some(true),
+            Some(5),
+            None,
+            Some(true),
+            Some(true),
+            Some(true),
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(auto_res.references.len(), 2);
+    assert_eq!(auto_res.references[0].title.as_deref(), Some("重卡变速箱大修种子"));
+    assert_eq!(auto_res.references[1].title.as_deref(), Some("style_ref.mov"));
+
+    // 3) Heuristic fallback succeeds with method & notes preserved
+    let heur = exec
+        .search_similar_youtube(
+            Some(&[vid2.display().to_string()]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(5),
+            Some(&["__heuristic__".to_string()]),
+            Some(true),
+            Some(true),
+            Some(true),
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(heur.method, "heuristic");
+    assert_eq!(heur.candidates[0].similarity, Some(42.0));
+    assert_eq!(heur.candidates[0].confidence.as_deref(), Some("low"));
+    assert_eq!(heur.candidates[0].seed_index, Some(0));
+    assert!(heur.used_fallback);
+    assert!(!heur.notes.is_empty());
+
+    // 4) Validation & error mappings
+    assert_eq!(
+        exec.search_similar_youtube(None, None, None, None, None, None, None, None, None, None, None, None, None, |_| {})
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::BadRequest
+    );
+    assert_eq!(
+        exec.search_similar_youtube(
+            Some(&[vid1.display().to_string()]),
+            None, None, None, None, None, None, Some(25), None, None, None, None, None, |_| {}
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::BadRequest
+    );
+    assert_eq!(
+        exec.search_similar_youtube(
+            Some(&[
+                vid1.display().to_string(),
+                vid2.display().to_string(),
+                vid3.display().to_string(),
+                vid4.display().to_string(),
+                vid5.display().to_string(),
+                vid6.display().to_string(),
+            ]),
+            None, None, None, None, None, None, Some(5), None, None, None, None, None, |_| {}
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::BadRequest
+    );
+    assert_eq!(
+        exec.search_similar_youtube(
+            Some(&["/tmp/../etc/passwd.mp4".to_string()]),
+            None, None, None, None, None, None, None, None, None, None, None, None, |_| {}
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::ValidationError
+    );
+    assert_eq!(
+        exec.search_similar_youtube(
+            Some(&[bad_ext.display().to_string()]),
+            None, None, None, None, None, None, None, None, None, None, None, None, |_| {}
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::ValidationError
+    );
+    assert_eq!(
+        exec.search_similar_youtube(
+            Some(&["/nonexistent/path/video.mp4".to_string()]),
+            None, None, None, None, None, None, None, None, None, None, None, None, |_| {}
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        exec.search_similar_youtube(
+            None, None, Some(std::slice::from_ref(&mat_no_file.id)), None, None, None, None, None, None, None, None, None, None, |_| {}
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::BadRequest
+    );
+    assert_eq!(
+        exec.search_similar_youtube(
+            Some(&[vid1.display().to_string()]),
+            None, None, None, None, None, None, None,
+            Some(&["__model_missing__".to_string()]), None, None, None, None, |_| {}
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::ModelMissing
+    );
+    assert_eq!(
+        exec.search_similar_youtube(
+            Some(&[vid1.display().to_string()]),
+            None, None, None, None, None, None, None,
+            Some(&["__rate_limit__".to_string()]), None, None, None, None, |_| {}
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::IngestRateLimited
+    );
+
+    // 5) Cancellation path
+    let exec_cancel = exec.clone();
+    let cancel_task = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        exec_cancel
+            .cancel_similar_youtube_search("similar-cancel-test")
+            .await
+            .unwrap();
+    });
+    let cancel_err = exec
+        .search_similar_youtube(
+            Some(&[vid1.display().to_string()]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(5),
+            None,
+            Some(true),
+            Some(true),
+            Some(true),
+            Some("similar-cancel-test"),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+    cancel_task.await.unwrap();
+    assert_eq!(cancel_err.code, ErrorCode::IngestFailed);
+    assert_eq!(
+        cancel_err.details.as_ref().and_then(|d| d.get("cancelled")).and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert!(captured_cancel_ids
+        .lock()
+        .unwrap()
+        .contains(&"similar-cancel-test".to_string()));
+
+    stub.abort();
+}
+
+#[tokio::test]
+async fn test_creation_history_migration_filtering_force_and_persistence() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("docuvideo.db");
+
+    // Verify URL normalization & 11-char YouTube ID extraction
+    assert_eq!(
+        docuvideo_lib::creation_history::extract_youtube_video_id("https://youtu.be/dQw4w9WgXcQ?t=42"),
+        Some("dQw4w9WgXcQ".to_string())
+    );
+    assert_eq!(
+        docuvideo_lib::creation_history::extract_youtube_video_id("https://www.youtube.com/shorts/AbCdEfGhIjK"),
+        Some("AbCdEfGhIjK".to_string())
+    );
+    let norm = docuvideo_lib::creation_history::normalize_source_identity(
+        "https://m.youtube.com/watch?v=dQw4w9WgXcQ&feature=share",
+        None,
+    );
+    assert_eq!(norm.source_kind, "youtube");
+    assert_eq!(norm.video_id.as_deref(), Some("dQw4w9WgXcQ"));
+    assert_eq!(norm.canonical_url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+
+    // Open DB, seed, verify v13 migration backfills used/discarded but NOT style_profiles
+    let db = Database::open(&db_path).unwrap();
+    seed_demo_data(&db).unwrap();
+    let repo = Repository::new(db);
+    let emitter = Arc::new(RecordingEmitter::new());
+    let tasks = TaskService::new(repo.clone(), emitter);
+    let token = "hist-token".to_string();
+
+    // Add a style reference video (must NOT appear in creation_history!)
+    let style_vid = tmp.path().join("style-only-ref.mp4");
+    std::fs::write(&style_vid, b"style-video-bytes").unwrap();
+    let _ = repo
+        .save_style_profile(
+            "proj-batie",
+            serde_json::json!({"pacing": 75.0}),
+            serde_json::json!({}),
+            0.8,
+            "ffmpeg-heuristic",
+            vec![],
+            vec![],
+            vec![style_vid.display().to_string()],
+        )
+        .unwrap();
+    assert!(repo
+        .list_creation_history(Some("style-only-ref"), None, None, None)
+        .unwrap()
+        .is_empty());
+
+    // Create material with YouTube ID `simHist0001`, transition ready -> used -> records history
+    let seed_file = tmp.path().join("hist_seed.mp4");
+    std::fs::write(&seed_file, b"hist-seed-bytes").unwrap();
+    let mat_used = repo
+        .add_material_to_pool(AddMaterialInput {
+            project_id: "proj-batie".to_string(),
+            category_id: None,
+            episode_id: None,
+            source_url: "https://youtu.be/simHist0001?t=15".to_string(),
+            title: "历史做过的重卡视频".to_string(),
+            duration_sec: Some(360.0),
+            thumbnail: Some("https://i.ytimg.com/vi/simHist0001/hqdefault.jpg".to_string()),
+            status: Some(MaterialStatus::Ready),
+            rights_status: Some(RightsStatus::Authorized),
+            file_path: Some(seed_file.display().to_string()),
+            metadata: None,
+        })
+        .unwrap();
+    let _ = repo
+        .update_material_status(UpdateMaterialStatusInput {
+            material_id: mat_used.id.clone(),
+            status: MaterialStatus::Used,
+            progress: Some(100),
+            error_message: None,
+        })
+        .unwrap();
+
+    // Complete a real export on `mat_used` -> status upgrades to `exported`, export_count = 1
+    let pkg_dir = tmp.path().join("pkg-simHist0001");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    std::fs::write(pkg_dir.join("video.mp4"), b"rendered-mp4").unwrap();
+    let exp = repo
+        .create_export_record(
+            "proj-batie",
+            &mat_used.id,
+            None,
+            pkg_dir.to_str().unwrap(),
+            None,
+            serde_json::json!({}),
+        )
+        .unwrap();
+    let _ = repo
+        .apply_export_result(
+            &exp.id,
+            docuvideo_lib::models::ExportResultCallback {
+                task_id: None,
+                status: "completed".to_string(),
+                package_path: Some(pkg_dir.display().to_string()),
+                metadata: Some(serde_json::json!({"isPlaceholder": false})),
+            },
+        )
+        .unwrap();
+
+    let hits = repo
+        .list_creation_history(Some("simHist0001"), None, None, None)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].source_kind, "youtube");
+    assert_eq!(hits[0].video_id.as_deref(), Some("simHist0001"));
+    assert_eq!(hits[0].canonical_url, "https://www.youtube.com/watch?v=simHist0001");
+    assert_eq!(hits[0].status, "exported");
+    assert_eq!(hits[0].export_count, 1);
+    assert_eq!(hits[0].last_export_path.as_deref(), Some(pkg_dir.to_str().unwrap()));
+    assert_eq!(hits[0].last_project_name.as_deref(), Some("巴铁维修号"));
+
+    // Duplicate check on add_material_to_pool with a different YouTube URL shape
+    let dup_err = repo
+        .add_material_to_pool_with_options(
+            AddMaterialInput {
+                project_id: "proj-batie".to_string(),
+                category_id: None,
+                episode_id: None,
+                source_url: "https://www.youtube.com/watch?v=simHist0001&ab_channel=Other".to_string(),
+                title: "重复添加尝试".to_string(),
+                duration_sec: Some(360.0),
+                thumbnail: None,
+                status: Some(MaterialStatus::Queued),
+                rights_status: Some(RightsStatus::Unknown),
+                file_path: None,
+                metadata: None,
+            },
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(dup_err.code, ErrorCode::DuplicateAsset);
+    assert_eq!(
+        dup_err.details.as_ref().and_then(|d| d.get("reason")).and_then(|v| v.as_str()),
+        Some("creation_history")
+    );
+    assert!(dup_err.message.contains("巴铁维修号"));
+
+    // force = true allows explicit re-add
+    let forced = repo
+        .add_material_to_pool_with_options(
+            AddMaterialInput {
+                project_id: "proj-batie".to_string(),
+                category_id: None,
+                episode_id: None,
+                source_url: "https://www.youtube.com/watch?v=simHist0001".to_string(),
+                title: "确认覆盖再次加入".to_string(),
+                duration_sec: Some(360.0),
+                thumbnail: None,
+                status: Some(MaterialStatus::Queued),
+                rights_status: Some(RightsStatus::Unknown),
+                file_path: None,
+                metadata: None,
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(forced.title, "确认覆盖再次加入");
+
+    // Stub sidecar returning one already-created video (`simHist0001`) and one fresh video (`freshVid002`)
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let stub = tokio::spawn(async move {
+        let task_map = Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::<String, String>::new(),
+        ));
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let task_map = task_map.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32768];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let header_end = raw.find("\r\n\r\n").unwrap_or(raw.len());
+                let first_line = raw.lines().next().unwrap_or("");
+                let body = raw[header_end.min(raw.len())..].trim_start_matches("\r\n");
+
+                if first_line.starts_with("POST /tasks ") {
+                    let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                    let tid = parsed["taskId"].as_str().unwrap_or("").to_string();
+                    let kind = parsed["kind"].as_str().unwrap_or("").to_string();
+                    task_map.lock().unwrap().insert(tid.clone(), kind.clone());
+                    let snap = serde_json::json!({"taskId": tid, "kind": kind, "status": "queued", "progress": 0}).to_string();
+                    let resp = format!("HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{snap}", snap.len());
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if first_line.starts_with("GET /tasks/") && first_line.contains("/events") {
+                    let tid = first_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("")
+                        .trim_start_matches("/tasks/")
+                        .split('/')
+                        .next()
+                        .unwrap_or("");
+                    let kind = task_map.lock().unwrap().get(tid).cloned().unwrap_or_default();
+                    let candidates = serde_json::json!([
+                        {
+                            "id": "simHist0001",
+                            "title": "Already Created Truck Video",
+                            "durationSec": 360.0,
+                            "uploader": "OldChan",
+                            "webpageUrl": "https://www.youtube.com/watch?v=simHist0001",
+                            "rightsStatus": "unknown",
+                            "similarity": 92
+                        },
+                        {
+                            "id": "freshVid002",
+                            "title": "Brand New Truck Video",
+                            "durationSec": 480.0,
+                            "uploader": "NewChan",
+                            "webpageUrl": "https://www.youtube.com/watch?v=freshVid002",
+                            "rightsStatus": "unknown",
+                            "similarity": 81
+                        }
+                    ]);
+                    let ndjson = if kind == "ingest.findSimilar" {
+                        serde_json::json!({
+                            "taskId": tid, "seq": 1, "status": "completed", "stage": "completed", "progress": 100,
+                            "result": {
+                                "reference": {"durationSec": 360.0, "seedCount": 1},
+                                "seeds": [{"durationSec": 360.0, "sampleFrames": ["/tmp/f.jpg"]}],
+                                "queries": ["truck repair"],
+                                "method": "vlm",
+                                "usedFallback": false,
+                                "candidates": candidates,
+                                "notes": []
+                            }
+                        }).to_string() + "\n"
+                    } else {
+                        serde_json::json!({
+                            "taskId": tid, "seq": 1, "status": "completed", "stage": "completed", "progress": 100,
+                            "result": {"candidates": candidates}
+                        }).to_string() + "\n"
+                    };
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ndjson}", ndjson.len());
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let exec = TaskExecutor::new(repo.clone(), tasks, tmp.path().to_path_buf(), token)
+        .with_base_url(base_url);
+
+    // Verify excluded ID helper returns the 11-char YouTube ID for sidecar payload
+    let (exc_ids, _exc_urls) = repo.list_excluded_youtube_ids_and_urls().unwrap();
+    assert!(exc_ids.contains(&"simHist0001".to_string()));
+
+    // Default `hideCreatedVideos = true`: filters out `simHist0001`
+    assert!(repo.get_settings().unwrap().hide_created_videos);
+    let filtered = exec
+        .search_similar_youtube(
+            Some(&[seed_file.display().to_string()]),
+            None, None, None, None, None, None, Some(5), None, Some(true), Some(true), None, None, |_| {},
+        )
+        .await
+        .unwrap();
+    assert!(filtered.hide_created_applied);
+    assert_eq!(filtered.filtered_created_count, 1);
+    assert_eq!(filtered.candidates.len(), 1);
+    assert_eq!(filtered.candidates[0].id, "freshVid002");
+    assert!(filtered.candidates[0].created_history.is_none());
+
+    // Keyword search also filters by default
+    let kw_filtered = exec
+        .search_youtube_candidates("truck repair", Some(5), Some("proj-batie"))
+        .await
+        .unwrap();
+    assert_eq!(kw_filtered.len(), 1);
+    assert_eq!(kw_filtered[0].id, "freshVid002");
+
+    // Persist setting hideCreatedVideos = false -> keeps both & attaches created_history badge info
+    let updated_settings = repo.set_hide_created_videos(false).unwrap();
+    assert!(!updated_settings.hide_created_videos);
+    assert!(!repo.get_settings().unwrap().hide_created_videos);
+
+    let unfiltered = exec
+        .search_similar_youtube(
+            Some(&[seed_file.display().to_string()]),
+            None, None, None, None, None, None, Some(5), None, Some(true), Some(true), None, None, |_| {},
+        )
+        .await
+        .unwrap();
+    assert!(!unfiltered.hide_created_applied);
+    assert_eq!(unfiltered.filtered_created_count, 0);
+    assert_eq!(unfiltered.candidates.len(), 2);
+    assert!(unfiltered.candidates[0].created_history.is_some());
+    assert_eq!(
+        unfiltered.candidates[0].created_history.as_ref().unwrap().export_count,
+        1
+    );
+    assert!(!unfiltered.used_fallback);
+
+    // Removing history entry allows clean re-add without force
+    repo.remove_creation_history(&hits[0].id).unwrap();
+    assert!(repo
+        .list_creation_history(Some("simHist0001"), None, None, None)
+        .unwrap()
+        .is_empty());
 
     stub.abort();
 }

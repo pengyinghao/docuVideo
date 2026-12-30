@@ -1338,7 +1338,72 @@ pub struct ExportOptionsInput {
     pub crf: Option<i64>,
 }
 
-/// Normalized YouTube candidate returned by `search_youtube_candidates` / `parse_youtube_url` (IN-03).
+/// Compact match summary attached to candidates or returned inside `DUPLICATE_ASSET` errors
+/// when a source video already exists in cross-project `creation_history`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CreationHistoryMatch {
+    pub history_id: String,
+    pub source_kind: String,
+    #[serde(default)]
+    pub video_id: Option<String>,
+    pub canonical_url: String,
+    pub title: String,
+    pub status: String,
+    #[serde(default)]
+    pub last_project_id: Option<String>,
+    #[serde(default)]
+    pub last_project_name: Option<String>,
+    pub last_used_at: String,
+    pub export_count: i64,
+    #[serde(default)]
+    pub last_export_path: Option<String>,
+}
+
+/// Persistent cross-project record of a source video that has been used, exported, or discarded.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CreationHistoryRecord {
+    pub id: String,
+    pub source_kind: String,
+    #[serde(default)]
+    pub video_id: Option<String>,
+    pub canonical_url: String,
+    pub title: String,
+    pub duration_sec: f64,
+    pub thumbnail: String,
+    #[serde(default)]
+    pub raw_fingerprint: Option<String>,
+    #[serde(default)]
+    pub published_fingerprint: Option<String>,
+    #[serde(default)]
+    pub first_project_id: Option<String>,
+    #[serde(default)]
+    pub first_project_name: Option<String>,
+    #[serde(default)]
+    pub last_project_id: Option<String>,
+    #[serde(default)]
+    pub last_project_name: Option<String>,
+    #[serde(default)]
+    pub last_episode_id: Option<String>,
+    #[serde(default)]
+    pub last_material_id: Option<String>,
+    pub first_used_at: String,
+    pub last_used_at: String,
+    pub export_count: i64,
+    #[serde(default)]
+    pub last_export_id: Option<String>,
+    #[serde(default)]
+    pub last_export_path: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub notes: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Normalized YouTube candidate returned by `search_youtube_candidates` / `parse_youtube_url` /
+/// `search_similar_youtube` (IN-03 & find-similar).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct YoutubeCandidate {
@@ -1355,6 +1420,89 @@ pub struct YoutubeCandidate {
     pub width: Option<u32>,
     #[serde(default)]
     pub height: Option<u32>,
+    /// Similarity score in `[0, 100]` returned by `ingest.findSimilar` (heuristic caps at 50).
+    #[serde(default)]
+    pub similarity: Option<f64>,
+    /// Human-readable reason explaining why this candidate matches the reference video.
+    #[serde(default)]
+    pub similarity_reason: Option<String>,
+    /// Search queries that matched this candidate.
+    #[serde(default)]
+    pub matched_queries: Vec<String>,
+    /// Zero-based index into `SimilarSearchResult.references` for the closest seed video.
+    #[serde(default)]
+    pub seed_index: Option<u32>,
+    /// Per-candidate scoring method (`"vlm"` or `"heuristic"`).
+    #[serde(default)]
+    pub method: Option<String>,
+    /// Per-candidate confidence (`"medium"` or `"low"`).
+    #[serde(default)]
+    pub confidence: Option<String>,
+    /// Populated when this candidate already exists in `creation_history`.
+    #[serde(default)]
+    pub created_history: Option<CreationHistoryMatch>,
+}
+
+/// Reference video metadata returned alongside `search_similar_youtube` results.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SimilarSearchReference {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub duration_sec: Option<f64>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub thumbnail: Option<String>,
+    #[serde(default)]
+    pub frame_paths: Vec<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+}
+
+/// Result returned by `search_similar_youtube` via sidecar `ingest.findSimilar`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SimilarSearchResult {
+    pub task_id: String,
+    pub reference: SimilarSearchReference,
+    #[serde(default)]
+    pub references: Vec<SimilarSearchReference>,
+    #[serde(default)]
+    pub queries: Vec<String>,
+    #[serde(default)]
+    pub candidates: Vec<YoutubeCandidate>,
+    pub method: String,
+    #[serde(default)]
+    pub used_fallback: bool,
+    #[serde(default)]
+    pub filtered_created_count: u32,
+    #[serde(default)]
+    pub excluded_ids: Vec<String>,
+    #[serde(default)]
+    pub hide_created_applied: bool,
+    #[serde(default)]
+    pub timings_ms: Option<serde_json::Value>,
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+/// Progress event payload emitted on `similar://progress` during `search_similar_youtube`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimilarSearchProgressEvent {
+    pub task_id: String,
+    pub stage: String,
+    pub progress: i32,
+    pub status: String,
+    pub message: String,
 }
 
 /// Lifecycle status of a style profile (docs/04).
@@ -1692,6 +1840,8 @@ pub struct AppSettings {
     pub show_codex_quota: bool,
     #[serde(default = "default_true")]
     pub show_gemini_quota: bool,
+    #[serde(default = "default_true")]
+    pub hide_created_videos: bool,
 }
 
 impl Default for AppSettings {
@@ -1784,6 +1934,7 @@ impl Default for AppSettings {
             active_asr_model_id: None,
             show_codex_quota: true,
             show_gemini_quota: true,
+            hide_created_videos: true,
         }
     }
 }

@@ -39,6 +39,7 @@ FFmpeg 测试需要 `libx264`、AAC 与 libass（烧录字幕）。测试生成�
 | `DOCUVIDEO_ASR_PERSISTENT`、`DOCUVIDEO_PIPER_PERSISTENT`、`DOCUVIDEO_KOKORO_PERSISTENT` | 默认 `1`，各自设为 `0` 可使用单次进程 |
 | `DOCUVIDEO_STYLE_CONCURRENCY` | 每个风格任务同时预处理的视频数，默认 `2`，可设为 `1`。同一 ASR 模型逐条推理 |
 | `DOCUVIDEO_VLM_CONCURRENCY` | 本地视觉窗口并发数，默认 `1`，可设为 `2`。在引擎和桥中设置相同的值，并给支持并行的 Ollama 配置 `OLLAMA_NUM_PARALLEL=2` |
+| `DOCUVIDEO_SIMILAR_THUMB_CONCURRENCY` | 素材发现的缩略图拉取及解码并发，默认 `2`，可设为 `1`。视觉模型按批串行调用 |
 | `DOCUVIDEO_VLM_FRAME_EDGE` | VLM JPEG 最长边，默认 320，可设 64–960。按原纵横比缩放，尺寸对齐偶数 |
 | `DOCUVIDEO_WORK_DIR` | 运行目录，默认启动目录下 `.tmp`。同卷暂存使用 `<work>/tmp/task-*`，跨卷暂存使用产物同卷目录，以便原子发布 |
 | `DOCUVIDEO_CACHE_MAX_MIB`、`DOCUVIDEO_CACHE_RETENTION_DAYS` | 本地推理缓存合计默认 256 MiB，最近使用后保留 7 天。任一设为 0 停用 |
@@ -50,7 +51,7 @@ FFmpeg 测试需要 `libx264`、AAC 与 libass（烧录字幕）。测试生成�
 
 ## Rust HTTP 契约
 
-安装后提供 Rust 默认查找的 `docuvideo-engine` 命令，开发联调可将 sidecar 可执行路径设为 `sidecar/.venv/bin/docuvideo-engine`。服务仅监听 `127.0.0.1`。请求使用 camelCase。除健康检查外均须发送 `X-Internal-Token`，缺少配置或凭据错误返回 HTTP 401。请求体使用 `Content-Type: application/json`。Rust 启动 sidecar 时，应设置 `DOCUVIDEO_ALLOWED_ROOTS` 为允许访问的媒体库、项目、导出及任务临时目录，任务调用者传入这些目录下的绝对路径。sidecar 在受理和执行时解析并校验 `path,sourcePath,dest,outPath,outputDir,audioPath,render.narrationPath,render.bgmPath,videoPaths[]`，越出允许根返回 `PATH_FORBIDDEN`。Rust 管理这些目录的写权限及项目归属，并校验文件权利和声线授权。关联 ID（`taskId,projectId,materialId,exportId`）若传入，须符合 `[A-Za-z0-9_-]{1,128}`。队列、历史及待补发回调保存在内存，重启恢复由 Rust 负责。
+安装后提供 Rust 默认查找的 `docuvideo-engine` 命令，开发联调可将 sidecar 可执行路径设为 `sidecar/.venv/bin/docuvideo-engine`。服务仅监听 `127.0.0.1`。请求使用 camelCase。除健康检查外均须发送 `X-Internal-Token`，缺少配置或凭据错误返回 HTTP 401。请求体使用 `Content-Type: application/json`。Rust 启动 sidecar 时，应设置 `DOCUVIDEO_ALLOWED_ROOTS` 为允许访问的媒体库、项目、导出及任务临时目录，任务调用者传入这些目录下的绝对路径。sidecar 在受理和执行时解析并校验 `path,sourcePath,dest,outPath,outputDir,audioPath,referencePath,referencePaths[],render.narrationPath,render.bgmPath,videoPaths[]`，越出允许根返回 `PATH_FORBIDDEN`。Rust 管理这些目录的写权限及项目归属，并校验文件权利和声线授权。关联 ID（`taskId,projectId,materialId,exportId`）若传入，须符合 `[A-Za-z0-9_-]{1,128}`。队列、历史及待补发回调保存在内存，重启恢复由 Rust 负责。
 
 | 路径 | 返回 |
 |---|---|
@@ -87,7 +88,8 @@ FFmpeg 测试需要 `libx264`、AAC 与 libass（烧录字幕）。测试生成�
 | `media.peaks` | `{path,buckets}`，终态返回 `{peaks:[...]}`，无音轨返回 `{peaks:[]}` |
 | `edl.preview` | `sourceDuration,segments` 或 Rust `originalDurationSec,clips`，可选 `fullFidelity,sourceTimes,outputTimes`，返回摘要、连续 `clips` 和双向 seek 查询结果 |
 | `ingest.parse` | `url`，返回白名单中的候选元数据 |
-| `ingest.search` | `query`，可选 `limit,projectId`，返回 `{candidates:[...]}` |
+| `ingest.search` | `query`，可选 `limit,projectId,excludeIds,excludeUrls`，返回 `{candidates:[...]}` |
+| `ingest.findSimilar` | `referencePath` 或 `referencePaths`，可选 `limit,queries,useModel,allowFallback,excludeIds,excludeUrls`，返回项目种子摘要、搜索词和相似 YouTube 视频候选 |
 | `ingest.download` | `url,dest,rights`，`dest` 使用新 `.mkv` 路径，可选 `materialId,knownSourceIds,knownFingerprints,knownRawFingerprints,resumeIdentity,quality,manualFallback,maxConcurrency` |
 | `ingest.importLocal` | `path,dest,rights`，可选 `materialId,knownFingerprints`，校验并复制本地文件 |
 | `pipeline.style` | `videoPaths`，可选 `sampleText,useModel,useVisualModel,allowFallback,sceneThreshold,silenceDb,silenceMinSec,speechSampleSec,fullAsr`，返回 `{styleProfile:{...}}` |
@@ -103,6 +105,46 @@ FFmpeg 测试需要 `libx264`、AAC 与 libass（烧录字幕）。测试生成�
 EDL 段为 `{id,srcIn,srcOut,order,status}`。按 `order` 排列 `keep/pending`，`removed/deleted/delete` 表示确认删减。Rust `EdlDocument` 使用 `originalDurationSec` 和 `clips[].{segmentId,order,srcInSec,srcOutSec}`。支持 `srcIn/srcOut` 简写。全部 clips 均省略 `order` 时按数组顺序，全部提供时按唯一非负整数排序，允许跳号。示例 `clips:[{srcIn:4,srcOut:8,order:1},{srcIn:0,srcOut:4,order:2}]` 的成片先播放 4–8 秒，然后播放 0–4 秒。源区间单独校验无重叠、无越界且 `srcIn < srcOut`。预览的 `timelineIn/timelineOut`（兼容别名 `outputIn/outputOut`）、成片时长和双向映射均由时间线重算。时间为秒，按微秒取整并用半开区间，落在删除段或最终边界时返回 `null`。未覆盖源区间计入删减。 `fullFidelity:true` 恢复整段源时间线。
 
 `ingest.search` 接收去除首尾空白后 1–200 个可打印字符，`limit` 为 1–20 的整数，默认 10。yt-dlp 在 30 秒内进行 YouTube flat 搜索，只输出候选字段。每项为 `{id,title,durationSec,thumbnail,uploader,webpageUrl,rightsStatus}`，缺少标题、时长或频道时对应字段为 `null`，缩略图可用标准 YouTube 缩略图地址回填。空搜索返回 `{candidates:[]}`，权利状态始终为 `"unknown"`。发现阶段不下载视频、不读取或写出描述及字幕，也不创建素材。本任务通过 NDJSON 终态及任务完成回调返回结果。参数错误为 `BAD_REQUEST`，平台或传输失败为 `INGEST_NETWORK`（含超时）、`INGEST_RATE_LIMITED`、`INGEST_UNAVAILABLE` 或 `INGEST_FAILED`，本机工具缺失为 `YTDLP_NOT_FOUND`。
+
+`ingest.search` 和 `ingest.findSimilar` 都可以传入项目或全局制作历史。使用 `excludeIds` 传 11 字符的 YouTube video ID 数组，或使用 `excludeUrls` 传 HTTPS 视频 URL 数组。两者可同时提供，URL 归一化为 ID 后取并集。过滤在排序和缩略图请求前完成。每条检索最多额外召回 20 条，尽量补足返回数量。排除列表非空时，`excludedIds` 与 `excludedCount` 只报告本次召回中实际命中的唯一 ID。发送完整制作历史与保存记录由 Rust 负责。
+
+### 用项目视频发现 YouTube 素材
+
+调用鉴权的 `POST /tasks`，从 NDJSON 完成事件读取推荐结果。下例以两条项目视频为种子。单条上传视频可以直接用 `referencePath`。
+
+```json
+{
+  "kind": "ingest.findSimilar",
+  "payload": {
+    "referencePaths": ["/project/media/river.mp4", "/project/media/valley.mp4"],
+    "limit": 10,
+    "queries": ["river valley documentary"],
+    "useModel": true,
+    "allowFallback": true,
+    "excludeIds": ["ABCDEFGHIJK"]
+  }
+}
+```
+
+- `referencePaths` 接受 1–5 条允许根目录内的可读本地视频绝对路径。兼容调用同时填写两个路径字段时，`referencePath` 必须匹配第一条种子。
+- `limit` 接受 1–20，默认 10。`queries` 最多附加 8 条，每条去掉首尾空白后须为 1–200 个可打印字符。用户可省略该字段，由种子画面或音频生成检索词。
+- `useModel` 与 `allowFallback` 默认均为 `true`。优先通过本机推理桥调用 Qwen3-VL，结合各条种子画面生成至多 6 条中英文查询。格式异常、超时或缺少一种语言时，可用每条种子的一张图重试一次，并保留已获得的有效查询。关闭 VLM 或推理不可用时，可用本机 faster-whisper 从每条种子最多 20 秒音频中提取重复出现的中英文关键词。长视频分三处采样。缺少可靠词时沿用调用方关键词。无可用词时返回 `NEEDS_QUERIES`，调用方可填写查询后重试。`useModel:false` 需要允许回退。`allowFallback:false` 要求使用视觉模型，结果只包含模型实际评估的候选，可能少于 `limit`。
+- 每条视频抽取最多 3 帧。每条查询保留最多 10 个候选，按各 query 的召回顺序交错合并，按视频 ID 去重后最多 30 条进入重排。候选图只请求固定 `https://i.ytimg.com` 地址，不跟随跳转。每张图限制 512 KiB、4 秒下载和 4 秒解码。视觉模型最多重排 4 批，每批最多 4 张候选图，总共最多 8 张图，包含每条种子的 1 张参考图。重排最多评估 `limit` 两倍或一批容量中的较大值，并保留有效的部分评分。缩略图缺失时允许以其余证据提供低置信度结果。
+- 通过 `analyze`、`search`、`rerank` 报告进度，`timingsMs` 记录各阶段耗时。任务运行上限 165 秒。查询首轮最多 75 秒，单帧（每种子一张图）重试最多 45 秒，重排单批最多 65 秒。每条 YouTube 检索最多 12 秒，单条种子的短音频转写允许最多 150 秒。支持 `POST /tasks/{id}/cancel`。搜索全失败时沿用 `INGEST_NETWORK`、`INGEST_UNAVAILABLE`、`INGEST_RATE_LIMITED` 等原有错误码。部分召回失败且仍有候选时在 `notes` 留下错误码。任务超时返回 `PROCESS_TIMEOUT`。
+
+结果的 `reference` 包含总 `durationSec`、`seedCount`，可含 `topics` 和 `visualStyleNotes`。单种子还会在 `reference.sampleFrames` 返回抽帧时间。逐条种子位于 `seeds`（`references` 为兼容字段）。每个种子含 `path,durationSec,sampleFrames`，抽帧记录只有 `time`。候选保留 `ingest.search` 白名单字段，增加以下字段，并按相似度降序排列：
+
+| 字段 | 含义 |
+|---|---|
+| `similarity` | 0–100 的排序分。启发式最多 50 分，使用缩略图颜色直方图、时长比、查询命中和标题词重合 |
+| `similarityReason` | 视觉模型比较理由或启发式证据摘要 |
+| `matchedQueries` | 实际召回此候选的查询 |
+| `seedIndex` | 候选最接近的参考种子在 `seeds` 中的零基位置 |
+| `method`、`confidence` | 候选为 `vlm` / `medium` 或 `heuristic` / `low`。顶层 `method` 可为 `mixed`，`usedFallback` 标记使用降级分析或评分 |
+
+`queries`、`notes`、候选及排除统计与种子摘要一起返回。推荐仅提供入池所需的元数据，`rightsStatus` 为 `unknown`，后续抓取仍须符合权利审核要求。任务不会抓取候选视频、字幕、描述或源文案。
+
+参考视频、抽帧和音频只在本机处理。此任务只调用 loopback VLM，即使启用了云推理也不会将参考媒体发给云模型。抽帧和音频使用任务暂存区，结束后清理。ASR 原文不写入缓存、结果或创作文案。发送给 YouTube 的内容包括搜索词，其中可能包含参考视频里识别出的主题词或重复语音关键词。候选缩略图请求只包含候选 ID。
 
 抓取、导入和导出接收由 Rust 核验的快照 `rights:{status,evidenceRef,scopeApproved,validNow}`。状态只允许 `authorized,owned,licensed,cc`（大小写不敏感），需要非空字符串证据引用，以及 `scopeApproved:true,validNow:true`。 `unknown` 会阻断，平台下载另需 `platformPathApproved:true`。导出在 `meta.json` 保存权限快照与 `rightsSnapshotSha256`，摘要覆盖 `rights`、存在的关联 ID 和 `editPlanVersion`，供追溯 Rust 审核输入。
 

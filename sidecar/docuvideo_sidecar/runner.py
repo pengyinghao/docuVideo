@@ -38,7 +38,8 @@ class ProcessRunner:
     """Drain both subprocess pipes and terminate the entire process group on interruption."""
 
     def __call__(self, argv, *, cancel_event=None, on_line=None, cwd=None,
-                 missing_code="FFMPEG_NOT_FOUND", timeout=3600, env=None, stderr_output=False):
+                 missing_code="FFMPEG_NOT_FOUND", timeout=3600, env=None, stderr_output=False,
+                 max_output_bytes=None):
         check_cancel(cancel_event)
         stall_timeout = (float(os.environ.get("DOCUVIDEO_PROCESS_STALL_SECONDS", "120"))
                          if on_line is not None else 0)
@@ -55,13 +56,14 @@ class ProcessRunner:
         try:
             ffmpeg_progress = on_line is not None and "-progress" in argv
             return self._collect(child, cancel_event, on_line, timeout, stall_timeout, ffmpeg_progress,
-                                 stderr_output)
+                                 stderr_output, max_output_bytes)
         finally:
             with _active_changed:
                 _active.discard(child)
                 _active_changed.notify_all()
 
-    def _collect(self, child, cancel_event, on_line, timeout, stall_timeout, ffmpeg_progress, stderr_output):
+    def _collect(self, child, cancel_event, on_line, timeout, stall_timeout, ffmpeg_progress, stderr_output,
+                 max_output_bytes):
         messages = queue.Queue(maxsize=128)
         stderr = bytearray()
 
@@ -119,6 +121,8 @@ class ProcessRunner:
                 if data is None:
                     break
                 if on_line is None:
+                    if max_output_bytes is not None and len(output) + len(data) > max_output_bytes:
+                        raise SidecarError("PROCESS_OUTPUT_LIMIT", "Media command output exceeded its limit")
                     output.extend(data)
                 else:
                     line = data.decode("utf-8", errors="replace").strip()

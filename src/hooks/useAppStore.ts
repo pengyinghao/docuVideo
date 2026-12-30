@@ -18,6 +18,7 @@ import type {
   BatchSummary,
   BudgetSummary,
   CliQuotasResponse,
+  CreationHistoryRecord,
   DeviceInfo,
   ExportOptionsInput,
   ExportQualityReport,
@@ -33,6 +34,8 @@ import type {
   SidecarHealth,
   SidecarLogEvent,
   SidecarStatusInfo,
+  SimilarSearchProgressEvent,
+  SimilarSearchResult,
   StyleManualScores,
   StyleProfile,
   StyleProgressEvent,
@@ -42,9 +45,13 @@ import type {
   WorkbenchSummary,
 } from '@/lib/tauriBindings'
 import {
+  extractCreatedHistoryFromError,
   formatAppError,
+  formatHistoryStatusLabel,
+  formatShortHistoryDate,
   isAppError,
   isModelMissingError,
+  isSimilarSearchCancelledError,
   mapCategoryFromRust,
   mapChaptersToSnapshotInputs,
   mapEpisodeFromRust,
@@ -144,6 +151,21 @@ export function useAppStore() {
   const [isParsingUrl, setIsParsingUrl] = React.useState(false)
   const [candidateError, setCandidateError] = React.useState<string | null>(null)
   const lastSearchQueryRef = React.useRef<string>('')
+
+  // Find-similar YouTube discovery state (seed-driven primary discovery flow)
+  const [similarResult, setSimilarResult] = React.useState<SimilarSearchResult | null>(null)
+  const [similarCandidates, setSimilarCandidates] = React.useState<CandidateVideoItem[]>([])
+  const [isFindingSimilar, setIsFindingSimilar] = React.useState(false)
+  const [similarProgress, setSimilarProgress] = React.useState<SimilarSearchProgressEvent | null>(
+    null
+  )
+  const [similarError, setSimilarError] = React.useState<string | null>(null)
+  const [similarErrorCode, setSimilarErrorCode] = React.useState<string | null>(null)
+  const [localSeedPaths, setLocalSeedPaths] = React.useState<string[]>([])
+  const [creationHistory, setCreationHistory] = React.useState<CreationHistoryRecord[]>([])
+  const [isLoadingHistory, setIsLoadingHistory] = React.useState(false)
+  const [hideCreatedVideos, setHideCreatedVideos] = React.useState(true)
+  const activeSimilarTaskIdRef = React.useRef<string | null>(null)
 
   // NEW-03 Style Training state
   const [selectedRefVideoPaths, setSelectedRefVideoPaths] = React.useState<string[]>([])
@@ -588,6 +610,8 @@ export function useAppStore() {
 
         if (settingsRes.status === 'fulfilled') {
           rustSettingsRef.current = settingsRes.value
+          setHideCreatedVideos(settingsRes.value.hideCreatedVideos ?? true)
+          void refreshCreationHistory()
           setSettings((prev) =>
             mapSettingsFromRust(settingsRes.value, prev, {
               deviceProfile: deviceLabel,
@@ -806,6 +830,20 @@ export function useAppStore() {
       } catch {
         // Non-fatal if emitter unavailable
       }
+
+      try {
+        const unlistenSimilar = await tauriApi.onSimilarSearchProgress((evt) => {
+          if (
+            !activeSimilarTaskIdRef.current ||
+            evt.taskId === activeSimilarTaskIdRef.current
+          ) {
+            setSimilarProgress(evt)
+          }
+        })
+        unlisteners.push(unlistenSimilar)
+      } catch {
+        // Non-fatal if emitter unavailable
+      }
     }
 
     void bootstrap()
@@ -832,6 +870,11 @@ export function useAppStore() {
   const selectProject = (id: string) => {
     setActiveProjectId(id)
     activeProjectIdRef.current = id
+    setSimilarResult(null)
+    setSimilarCandidates([])
+    setSimilarError(null)
+    setSimilarErrorCode(null)
+    setLocalSeedPaths([])
     const found = projects.find((p) => p.id === id)
     if (found) notify(`已切换至项目「${found.name}」`)
     if (isTauri) {
@@ -1713,15 +1756,221 @@ export function useAppStore() {
     [isTauri, notify, notifyError]
   )
 
+  const pickLocalSeedVideos = React.useCallback(async () => {
+    if (!isTauri) return
+    try {
+      const picked = await tauriApi.pickFiles('video', true)
+      if (!picked || picked.length === 0) return
+      setLocalSeedPaths((prev) => {
+        const next = [...prev]
+        for (const p of picked) {
+          const trimmed = p.trim()
+          if (trimmed && !next.includes(trimmed)) {
+            next.push(trimmed)
+          }
+        }
+        return next.slice(0, 5)
+      })
+      notify(`已添加 ${picked.length} 条本地视频作为推荐种子`)
+    } catch (err) {
+      notifyError(err, '选择本地种子视频失败')
+    }
+  }, [isTauri, notify, notifyError])
+
+  const removeLocalSeedVideo = React.useCallback((filePath: string) => {
+    setLocalSeedPaths((prev) => prev.filter((p) => p !== filePath))
+  }, [])
+
+  const refreshCreationHistory = React.useCallback(
+    async (search?: string) => {
+      if (!isTauri) return
+      setIsLoadingHistory(true)
+      try {
+        const list = await tauriApi.listCreationHistory(
+          search?.trim() ? { search: search.trim() } : {}
+        )
+        setCreationHistory(list)
+      } catch {
+        // Keep previous history silently if unavailable during background refresh
+      } finally {
+        setIsLoadingHistory(false)
+      }
+    },
+    [isTauri]
+  )
+
+  const toggleHideCreatedVideos = React.useCallback(
+    async (enabled: boolean) => {
+      setHideCreatedVideos(enabled)
+      if (!isTauri) return
+      try {
+        const updated = await tauriApi.setHideCreatedVideos(enabled)
+        rustSettingsRef.current = updated
+        notify(enabled ? '已开启：自动过滤已做过的视频' : '已关闭：推荐结果将显示已做过的视频')
+      } catch (err) {
+        setHideCreatedVideos(!enabled)
+        notifyError(err, '更新过滤设置失败')
+      }
+    },
+    [isTauri, notify, notifyError]
+  )
+
+  const removeCreationHistoryItem = React.useCallback(
+    async (id: string) => {
+      if (!isTauri) return
+      try {
+        await tauriApi.removeCreationHistory(id)
+        setCreationHistory((prev) => prev.filter((r) => r.id !== id))
+        notify('已移除该条制作历史记录')
+      } catch (err) {
+        notifyError(err, '移除制作历史记录失败')
+      }
+    },
+    [isTauri, notify, notifyError]
+  )
+
+  const findSimilarYoutube = React.useCallback(
+    async (params: {
+      materialIds: string[]
+      referencePaths: string[]
+      limit: number
+      queries: string[]
+      hideCreated?: boolean
+    }) => {
+      if (!isTauri) return
+      const searchId = `similar-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+      activeSimilarTaskIdRef.current = searchId
+      setIsFindingSimilar(true)
+      setSimilarError(null)
+      setSimilarErrorCode(null)
+      setSimilarProgress({
+        taskId: searchId,
+        stage: 'analyze',
+        progress: 5,
+        status: 'running',
+        message: '正在校验并提交项目种子视频…',
+      })
+      try {
+        const existingUrls = new Set(
+          Array.from(rustMaterialsRef.current.values())
+            .map((m) => m.sourceUrl)
+            .filter(Boolean)
+        )
+        const res = await tauriApi.searchSimilarYoutube({
+          materialIds: params.materialIds.length > 0 ? params.materialIds : undefined,
+          referencePaths: params.referencePaths.length > 0 ? params.referencePaths : undefined,
+          projectId: activeProjectIdRef.current,
+          limit: params.limit,
+          queries: params.queries.length > 0 ? params.queries : undefined,
+          useModel: true,
+          allowFallback: true,
+          hideCreated: params.hideCreated ?? hideCreatedVideos,
+          searchId,
+        })
+        const mapped = res.candidates.map((c) => mapYoutubeCandidateToItem(c, existingUrls))
+        setSimilarResult(res)
+        setSimilarCandidates(mapped)
+        void refreshCreationHistory()
+        if (mapped.length === 0) {
+          const filteredNote =
+            res.filteredCreatedCount && res.filteredCreatedCount > 0
+              ? `（已自动过滤 ${res.filteredCreatedCount} 条已做过的视频）`
+              : ''
+          notify(`未找到匹配的相似 YouTube 视频${filteredNote}`, 'info')
+        } else {
+          const filteredNote =
+            res.filteredCreatedCount && res.filteredCreatedCount > 0
+              ? `，已过滤 ${res.filteredCreatedCount} 条已做过的`
+              : ''
+          notify(
+            `已基于 ${res.references?.length || 1} 条项目种子视频推荐 ${mapped.length} 条相似候选${filteredNote}`
+          )
+        }
+      } catch (err) {
+        if (isSimilarSearchCancelledError(err)) {
+          notify('已取消本次相似视频推荐任务', 'info')
+        } else {
+          const code = isAppError(err) ? err.code : null
+          const msg = formatAppError(err, '相似视频推荐失败')
+          setSimilarError(msg)
+          setSimilarErrorCode(code)
+          notifyError(err, '相似视频推荐失败')
+        }
+      } finally {
+        if (activeSimilarTaskIdRef.current === searchId) {
+          activeSimilarTaskIdRef.current = null
+        }
+        setIsFindingSimilar(false)
+        setSimilarProgress(null)
+      }
+    },
+    [hideCreatedVideos, isTauri, notify, notifyError, refreshCreationHistory]
+  )
+
+  const cancelSimilarYoutube = React.useCallback(async () => {
+    const taskId = activeSimilarTaskIdRef.current
+    if (!isTauri || !taskId) return
+    try {
+      await tauriApi.cancelSimilarYoutubeSearch(taskId)
+      notify('正在取消相似视频推荐…', 'info')
+    } catch (err) {
+      notifyError(err, '取消相似视频推荐失败')
+    }
+  }, [isTauri, notify, notifyError])
+
+  const resetSimilarResults = React.useCallback(() => {
+    setSimilarResult(null)
+    setSimilarCandidates([])
+    setSimilarError(null)
+    setSimilarErrorCode(null)
+  }, [])
+
+  const refreshCandidateDedup = React.useCallback(() => {
+    const existingUrls = new Set(
+      Array.from(rustMaterialsRef.current.values())
+        .map((m) => m.sourceUrl)
+        .filter(Boolean)
+    )
+    const syncList = (list: CandidateVideoItem[]) =>
+      list.map((item) => {
+        const dup =
+          existingUrls.has(item.sourceUrl) ||
+          Array.from(existingUrls).some((url) => {
+            const rawId = item.id.startsWith('yt-') ? item.id.slice(3) : item.id
+            return Boolean(rawId) && url.includes(rawId)
+          })
+        return {
+          ...item,
+          addedToPool: dup || item.addedToPool,
+          dedupHint: dup
+            ? '检测到素材池已存在相同链接或视频 ID'
+            : '未在当前项目素材池中发现重复记录',
+        }
+      })
+    setCandidateVideos(syncList)
+    setSimilarCandidates(syncList)
+  }, [])
+
   const addCandidateToPool = (candidateId: string, collection?: string) => {
-    const target = candidateVideos.find((c) => c.id === candidateId)
+    const target =
+      candidateVideos.find((c) => c.id === candidateId) ??
+      similarCandidates.find((c) => c.id === candidateId)
     if (!target || target.addedToPool) return
     const collName = collection ?? activeCategory.name
 
+    const markAdded = (id: string, sourceUrl: string) => {
+      const updater = (prev: CandidateVideoItem[]) =>
+        prev.map((c) =>
+          c.id === id || c.sourceUrl === sourceUrl
+            ? { ...c, addedToPool: true, dedupHint: '检测到素材池已存在相同链接或视频 ID' }
+            : c
+        )
+      setCandidateVideos(updater)
+      setSimilarCandidates(updater)
+    }
+
     if (!isTauri) {
-      setCandidateVideos((prev) =>
-        prev.map((c) => (c.id === candidateId ? { ...c, addedToPool: true } : c))
-      )
+      markAdded(candidateId, target.sourceUrl)
       const createdTask: CrawlTaskItem = {
         id: `crawl-${Date.now()}`,
         title: target.title,
@@ -1743,32 +1992,68 @@ export function useAppStore() {
       return
     }
 
-    tauriApi
-      .addMaterialToPool({
-        projectId: activeProjectIdRef.current,
-        sourceUrl: target.sourceUrl,
-        title: target.title,
-        durationSec: parseClockDurationSec(target.duration),
-        thumbnail: target.thumbnail,
-        status: 'queued',
-        rightsStatus: target.rightsStatus,
-        metadata: {
-          channel: target.channel,
-          viewsLabel: target.viewsLabel,
-          resolution: target.resolution,
-          collection: collName,
-          videoOnly: true,
-        },
-      })
-      .then((mat) => {
-        rustMaterialsRef.current.set(mat.id, mat)
-        setCandidateVideos((prev) =>
-          prev.map((c) => (c.id === candidateId ? { ...c, addedToPool: true } : c))
+    const alreadyInPool = Array.from(rustMaterialsRef.current.values()).some(
+      (m) => m.sourceUrl && m.sourceUrl === target.sourceUrl
+    )
+    if (alreadyInPool) {
+      markAdded(candidateId, target.sourceUrl)
+      notify(`素材池已存在「${target.title}」，已跳过重复入池`, 'info')
+      return
+    }
+
+    const submitAdd = (force: boolean) =>
+      tauriApi
+        .addMaterialToPool(
+          {
+            projectId: activeProjectIdRef.current,
+            sourceUrl: target.sourceUrl,
+            title: target.title,
+            durationSec: parseClockDurationSec(target.duration),
+            thumbnail: target.thumbnail,
+            status: 'queued',
+            rightsStatus: target.rightsStatus,
+            metadata: {
+              channel: target.channel,
+              viewsLabel: target.viewsLabel,
+              resolution: target.resolution,
+              collection: collName,
+              videoOnly: true,
+              ...(target.similarity !== undefined ? { similarity: target.similarity } : {}),
+              ...(target.similarityReason ? { similarityReason: target.similarityReason } : {}),
+              ...(target.matchedQueries ? { matchedQueries: target.matchedQueries } : {}),
+            },
+          },
+          force
         )
-        setCrawlTasks((prev) => [mapMaterialFromRust(mat), ...prev])
-        notify(`已将「${mat.title}」写入 SQLite 素材池`)
-      })
-      .catch((err) => notify(formatAppError(err, '加入素材池失败'), 'error'))
+        .then((mat) => {
+          rustMaterialsRef.current.set(mat.id, mat)
+          markAdded(candidateId, target.sourceUrl)
+          setCrawlTasks((prev) => [mapMaterialFromRust(mat), ...prev])
+          notify(`已将「${mat.title}」写入 SQLite 素材池`)
+        })
+
+    submitAdd(false).catch((err) => {
+      const hit = extractCreatedHistoryFromError(err)
+      if (hit) {
+        const exportLine = hit.lastExportPath ? `\n最近导出：${hit.lastExportPath}` : ''
+        const confirmed = window.confirm(
+          `该视频已在制作历史中：\n\n` +
+            `标题：${hit.title}\n` +
+            `状态：${formatHistoryStatusLabel(hit.status)}${hit.exportCount > 0 ? `（导出 ${hit.exportCount} 次）` : ''}\n` +
+            `项目：${hit.lastProjectName || hit.lastProjectId || '未知'}\n` +
+            `最近时间：${formatShortHistoryDate(hit.lastUsedAt)}\n` +
+            `来源地址：${hit.canonicalUrl}${exportLine}\n\n` +
+            `是否仍要再次加入素材池？`
+        )
+        if (confirmed) {
+          submitAdd(true).catch((err2) =>
+            notify(formatAppError(err2, '再次加入素材池失败'), 'error')
+          )
+        }
+        return
+      }
+      notify(formatAppError(err, '加入素材池失败'), 'error')
+    })
   }
 
   const startPoolCrawl = (id: string) => {
@@ -3227,10 +3512,29 @@ export function useAppStore() {
     categoryEpisodes,
     referenceVideos,
     candidateVideos,
+    similarResult,
+    similarCandidates,
+    isFindingSimilar,
+    similarProgress,
+    similarError,
+    similarErrorCode,
+    localSeedPaths,
+    creationHistory,
+    isLoadingHistory,
+    hideCreatedVideos,
     isSearchingCandidates,
     isParsingUrl,
     candidateError,
     retryLastSearch,
+    pickLocalSeedVideos,
+    removeLocalSeedVideo,
+    findSimilarYoutube,
+    cancelSimilarYoutube,
+    resetSimilarResults,
+    refreshCandidateDedup,
+    refreshCreationHistory,
+    toggleHideCreatedVideos,
+    removeCreationHistoryItem,
     selectedRefVideoPaths,
     styleProfiles,
     selectedStyleProfile,

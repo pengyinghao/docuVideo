@@ -2,6 +2,7 @@ pub mod backup;
 pub mod callback;
 pub mod cloud_api;
 pub mod commands;
+pub mod creation_history;
 pub mod db;
 pub mod device;
 pub mod edl;
@@ -196,11 +197,16 @@ pub fn run() {
             commands::list_materials,
             commands::add_material_to_pool,
             commands::import_local_material,
+            commands::list_creation_history,
+            commands::remove_creation_history,
+            commands::set_hide_created_videos,
             commands::update_material_status,
             commands::update_material_metadata,
             commands::retry_crawl,
             commands::search_youtube_candidates,
             commands::parse_youtube_url,
+            commands::search_similar_youtube,
+            commands::cancel_similar_youtube_search,
             commands::pick_files,
             commands::pick_file,
             commands::run_style_training,

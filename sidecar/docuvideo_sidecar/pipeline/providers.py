@@ -16,7 +16,18 @@ class Provider(Protocol):
 def provider_error(exc):
     if isinstance(exc, HTTPError):
         code = exc.code
-        body = exc.read(8192).decode(errors="replace").lower()
+        raw = exc.read(8192).decode(errors="replace")
+        if code == 502:
+            try:
+                error = json.loads(raw)
+            except ValueError:
+                error = None
+            if isinstance(error, dict) and error.get("code") == "INFERENCE_RESULT_INVALID":
+                detail = error.get("detail")
+                if detail in ("message.content", "queries", "ranks"):
+                    return SidecarError("INFERENCE_RESULT_INVALID",
+                                        f"Model response field failed validation: {detail}", detail)
+        body = raw.lower()
     else:
         code, body = None, str(exc).lower()
     if isinstance(exc, MemoryError) or code == 507 or any(

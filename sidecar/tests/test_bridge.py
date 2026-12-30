@@ -72,3 +72,49 @@ def test_review_uses_word_anchors_for_two_clauses_in_one_asr_segment():
     assert review["matchedCueCount"] == 2 and review["baselineMaxErrorMs"] == 600
     assert review["segmentComparisonCount"] == 0 and not review["hardThresholdExceeded"]
     assert [cue["end"] for cue in cues] == [1.2, 2.4]
+
+
+def test_discovery_model_error_names_field_without_returning_model_content(tmp_path, monkeypatch):
+    from docuvideo_sidecar.pipeline.similar import QUERY_OPERATION
+
+    monkeypatch.setenv("DOCUVIDEO_WORK_DIR", str(tmp_path))
+    bridge = OllamaBridge()
+    monkeypatch.setattr(bridge, "installed", lambda: ["local:2b"])
+    monkeypatch.setattr("docuvideo_sidecar.bridge.local_request", lambda *args, **kwargs: {
+        "message": {"content": 'Model text: {"queries": [null]}'},
+    })
+    with pytest.raises(SidecarError) as caught:
+        bridge.infer(QUERY_OPERATION, "local:2b", {
+            "frames": [{"time": 0, "seedIndex": 0, "jpegBase64": "/9j/2Q=="}],
+        }, Event())
+    assert caught.value.as_dict() == {
+        "code": "INFERENCE_RESULT_INVALID", "message": "Model returned no usable queries",
+        "detail": "queries",
+    }
+
+
+def test_discovery_rank_maps_candidate_index_to_id(tmp_path, monkeypatch):
+    from docuvideo_sidecar.pipeline.similar import RANK_OPERATION
+
+    monkeypatch.setenv("DOCUVIDEO_WORK_DIR", str(tmp_path))
+    bridge = OllamaBridge()
+    monkeypatch.setattr(bridge, "installed", lambda: ["local:2b"])
+
+    def request(_url, payload, **options):
+        assert options["timeout"] == 70
+        ranks = payload["format"]["properties"]["ranks"]
+        assert ranks["minItems"] == ranks["maxItems"] == 1
+        assert ranks["items"]["properties"]["candidateIndex"]["enum"] == [0]
+        return {"message": {"content": '''{"ranks":[
+            {"candidateIndex":0,"seedIndex":0,"score":80,"reason":"同样在室外维修发动机"},
+            {"candidateIndex":42,"seedIndex":0,"score":99,"reason":"无效索引"}
+        ]}'''}}
+
+    monkeypatch.setattr("docuvideo_sidecar.bridge.local_request", request)
+    frame = {"time": 0, "jpegBase64": "/9j/2Q=="}
+    result = bridge.infer(RANK_OPERATION, "local:2b", {
+        "frames": [frame, frame], "seedCount": 1,
+        "candidates": [{"id": "AAAAAAAAAAA", "title": "Engine repair"}],
+    }, Event())
+    assert result["ranks"] == [{"candidateIndex": 0, "id": "AAAAAAAAAAA",
+                                "seedIndex": 0, "score": 80, "reason": "同样在室外维修发动机"}]
